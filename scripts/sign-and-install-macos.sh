@@ -79,7 +79,6 @@ ensure_keychain_and_password() {
   fi
 
   # Disable auto-lock on this dedicated dev keychain and unlock it.
-  security set-keychain-settings "${KEYCHAIN_PATH}"
   security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
 
   # Append dedicated keychain to user search list if not already listed,
