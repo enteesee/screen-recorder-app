@@ -142,7 +142,7 @@ export default function App() {
         if (r.events.length) setEvents(r.events);
         setDuration(Math.max(1, r.duration_ms / 1000));
         setTime(0);
-        setStatus(`Đã quay xong: ${r.video_path} · metadata click: ${r.metadata_path}`);
+        setStatus(`Quay xong, đã tự nạp vào editor để chỉnh zoom/highlight. File video: ${r.video_path}`);
       } catch (e) {
         setRecording(false);
         setStatus("Lỗi khi dừng quay: " + String(e));
@@ -207,6 +207,7 @@ export default function App() {
             {recording ? `■ Dừng quay ${fmt(recSecs)}` : "● Quay màn hình"}
           </button>
           <button className="btn primary" onClick={exportVideo} disabled={!!busy}>Xuất video</button>
+          <button className="btn ghost" onClick={() => invoke<string>("open_recordings_folder").then((d) => setStatus("Thư mục video đã quay: " + d)).catch((e) => setStatus(String(e)))}>Mở thư mục video</button>
         </div>
       </header>
 
@@ -314,6 +315,13 @@ export default function App() {
           <div className="note">Chạy được trên Mac và Windows: giao diện dùng chung, lõi quay tách riêng từng hệ điều hành.</div>
         </aside>
       </main>
+      {recording && (
+        <div className="rec-bar">
+          <span className="rec-dot" />
+          <b>Đang quay {fmt(recSecs)}</b>
+          <button className="btn danger big-stop" onClick={toggleRecord} disabled={!!busy}>■ DỪNG QUAY VÀ EDIT NGAY</button>
+        </div>
+      )}
     </div>
   );
 }

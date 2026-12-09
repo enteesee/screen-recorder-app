@@ -201,6 +201,18 @@ fn start_recording() -> Result<String, String> {
         return Err("Quay màn hình Windows (Windows Graphics Capture) là bước tiếp theo; bản này quay thật trên macOS.".into());
     };
 
+    // Kiểm tra tiến trình quay còn sống sau khi khởi động; nếu helper
+    // chết ngay (thường do chưa cấp quyền Screen Recording) thì báo lỗi
+    // rõ ràng thay vì để giao diện tưởng đang quay.
+    std::thread::sleep(Duration::from_millis(900));
+    let mut child = child;
+    if let Ok(Some(status)) = child.try_wait() {
+        let log = std::fs::read_to_string(work_dir().join("sck-record.log")).unwrap_or_default();
+        return Err(format!(
+            "Quay màn hình chưa chạy được (mã {status}). Hãy cấp quyền Screen Recording cho app trong System Settings > Privacy & Security > Screen Recording, mở lại app rồi quay lại. Chi tiết: {}",
+            log.trim()
+        ));
+    }
     let (w, h) = screen_size();
     let stop_flag = Arc::new(AtomicBool::new(false));
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -254,6 +266,16 @@ fn stop_recording() -> Result<RecordResult, String> {
         duration_ms,
         events,
     })
+}
+
+#[tauri::command]
+fn open_recordings_folder() -> Result<String, String> {
+    let dir = work_dir();
+    #[cfg(target_os = "macos")]
+    Command::new("open").arg(&dir).spawn().map_err(|e| e.to_string())?;
+    #[cfg(target_os = "windows")]
+    Command::new("explorer").arg(&dir).spawn().map_err(|e| e.to_string())?;
+    Ok(dir.to_string_lossy().to_string())
 }
 
 #[tauri::command]
@@ -362,7 +384,8 @@ pub fn run() {
             start_recording,
             stop_recording,
             create_sample_video,
-            export_video
+            export_video,
+            open_recordings_folder
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
