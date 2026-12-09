@@ -27,7 +27,7 @@ function buildSegments(events: CursorEvent[], hold: number): Segment[] {
   const segs: Segment[] = [];
   for (const c of clicks) {
     const last = segs[segs.length - 1];
-    if (last && c.t / 1000 - (last.end - hold) < 2.0) {
+    if (last && c.t / 1000 - (last.end - hold) < 2.0 && Math.hypot(last.cx - c.x, last.cy - c.y) < 0.25) {
       last.end = c.t / 1000 + hold;
       last.cx = (last.cx + c.x) / 2; last.cy = (last.cy + c.y) / 2;
     } else {
@@ -39,17 +39,26 @@ function buildSegments(events: CursorEvent[], hold: number): Segment[] {
 const smooth = (v: number) => { v = Math.min(1, Math.max(0, v)); return v * v * (3 - 2 * v); };
 
 function cursorAt(events: CursorEvent[], t: number, smoothing: number) {
-  const moves = events.filter((e) => e.kind === "move" || e.kind === "click");
+  const moves = events;
   if (!moves.length) return { x: .5, y: .5 };
-  const win = 0.08 + smoothing * 0.5;
-  let sx = 0, sy = 0, sw = 0;
-  for (const e of moves) {
-    const dt = Math.abs(e.t / 1000 - t);
-    if (dt < win) { const w = 1 - dt / win; sx += e.x * w; sy += e.y * w; sw += w; }
-  }
-  if (sw > 0) return { x: sx / sw, y: sy / sw };
-  const before = [...moves].reverse().find((e) => e.t / 1000 <= t) || moves[0];
-  return { x: before.x, y: before.y };
+  const interp = (tt: number) => {
+    if (tt <= moves[0].t / 1000) return { x: moves[0].x, y: moves[0].y };
+    for (let i = 1; i < moves.length; i++) {
+      const b = moves[i], a = moves[i - 1];
+      if (tt <= b.t / 1000) {
+        const span = Math.max(1, b.t - a.t);
+        const f = (tt * 1000 - a.t) / span;
+        return { x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f };
+      }
+    }
+    const last = moves[moves.length - 1];
+    return { x: last.x, y: last.y };
+  };
+  // Làm mượt nhẹ: trộn vị trí thật với vị trí cách đây tối đa 60ms,
+  // không bịa đường đi và không trễ thấy rõ.
+  const lag = smoothing * 0.06;
+  const now = interp(t), before = interp(Math.max(0, t - lag));
+  return { x: now.x * 0.65 + before.x * 0.35, y: now.y * 0.65 + before.y * 0.35 };
 }
 
 export default function App() {
@@ -67,6 +76,7 @@ export default function App() {
   const [hold, setHold] = useState(1.4);
   const [highlight, setHighlight] = useState(64);
   const [smoothing, setSmoothing] = useState(0.55);
+  const [aspect, setAspect] = useState(16 / 10);
   const [bg, setBg] = useState("linear-gradient(135deg,#312e81,#7c3aed 55%,#db2777)");
   const [busy, setBusy] = useState("");
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -115,10 +125,6 @@ export default function App() {
   const cx = seg ? 0.5 + (seg.cx - 0.5) * k : 0.5;
   const cy = seg ? 0.5 + (seg.cy - 0.5) * k : 0.5;
   const cur = cursorAt(events, time, smoothing);
-  const curScreen = {
-    x: 0.5 + (cur.x - cx) * scale,
-    y: 0.5 + (cur.y - cy) * scale,
-  };
   const activeClick = clicks.find((c) => Math.abs(c.t / 1000 - time) < 0.55);
   const ripple = activeClick ? 1 - Math.abs(activeClick.t / 1000 - time) / 0.55 : 0;
 
@@ -139,10 +145,13 @@ export default function App() {
         setRecording(false);
         setVideoPath(r.video_path);
         setVideoUrl(convertFileSrc(r.video_path));
-        if (r.events.length) setEvents(r.events);
+        setEvents(r.events);
         setDuration(Math.max(1, r.duration_ms / 1000));
         setTime(0);
-        setStatus(`Quay xong, đã tự nạp vào editor để chỉnh zoom/highlight. File video: ${r.video_path}`);
+        const nClick = r.events.filter((e) => e.kind === "click").length;
+        setStatus(nClick
+          ? `Quay xong: ghi được ${r.events.length} mẫu chuột thật, ${nClick} cú click — zoom sẽ follow đúng các cú click đó. File: ${r.video_path}`
+          : `Quay xong nhưng không ghi được cú click nào (${r.events.length} mẫu chuột). File: ${r.video_path}`);
       } catch (e) {
         setRecording(false);
         setStatus("Lỗi khi dừng quay: " + String(e));
@@ -153,6 +162,7 @@ export default function App() {
   function importVideo(f: File) {
     setVideoUrl(URL.createObjectURL(f));
     setVideoPath("");
+    setEvents([]);
     setStatus(`Đã nạp video ${f.name}. Hiệu ứng zoom/highlight áp theo mốc click trên timeline.`);
   }
 
@@ -213,11 +223,11 @@ export default function App() {
 
       <main className="layout">
         <section className="stage-wrap">
-          <div className="stage" style={{ background: bg }}>
+          <div className="stage" style={{ background: bg, aspectRatio: String(aspect) }}>
             <div className="screen" style={{ transform: `scale(${scale}) translate(${(0.5 - cx) * 100}%, ${(0.5 - cy) * 100}%)` }}>
               {videoUrl ? (
                 <video ref={videoRef} src={videoUrl} muted playsInline
-                  onLoadedMetadata={(e) => { if (e.currentTarget.duration) setDuration(e.currentTarget.duration); }} />
+                  onLoadedMetadata={(e) => { const v = e.currentTarget; if (v.duration) setDuration(v.duration); if (v.videoWidth) setAspect(v.videoWidth / v.videoHeight); }} />
               ) : (
                 <div className="mock">
                   <div className="mock-bar"><i /><i /><i /><span>Trang bán hàng — bản mẫu</span></div>
@@ -235,15 +245,19 @@ export default function App() {
                   </div>
                 </div>
               )}
+              {ripple > 0 && (
+                <div className="ripple" style={{
+                  left: `${cur.x * 100}%`, top: `${cur.y * 100}%`,
+                  width: highlight * (1.6 - ripple * 0.6) / scale, height: highlight * (1.6 - ripple * 0.6) / scale,
+                  opacity: ripple,
+                }} />
+              )}
+              {events.length > 0 && (
+                <div className="cursor" style={{ left: `${cur.x * 100}%`, top: `${cur.y * 100}%`, transform: `translate(-18%,-8%) scale(${1 / scale})`, transformOrigin: "18% 8%" }}>
+                  <svg width="26" height="26" viewBox="0 0 24 24"><path d="M4 2 L20 12 L12.5 13.5 L9 21 Z" fill="#fff" stroke="#111" strokeWidth="1.6"/></svg>
+                </div>
+              )}
             </div>
-            {ripple > 0 && (
-              <div className="ripple" style={{
-                left: `${curScreen.x * 100}%`, top: `${curScreen.y * 100}%`,
-                width: highlight * (1.6 - ripple * 0.6), height: highlight * (1.6 - ripple * 0.6),
-                opacity: ripple,
-              }} />
-            )}
-            <div className="cursor" style={{ left: `${curScreen.x * 100}%`, top: `${curScreen.y * 100}%` }}><svg width="26" height="26" viewBox="0 0 24 24"><path d="M4 2 L20 12 L12.5 13.5 L9 21 Z" fill="#fff" stroke="#111" strokeWidth="1.6"/></svg></div>
             {seg && k > 0.05 && <div className="zoom-tag">Zoom {scale.toFixed(2)}×</div>}
           </div>
 

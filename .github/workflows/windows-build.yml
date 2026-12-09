@@ -1,0 +1,50 @@
+# LƯU Ý:
+# Module capture cho Windows (`src-tauri/src/capture/windows.rs`) hiện mới là
+# stub kiến trúc, chưa triển khai Windows Graphics Capture / Raw Input / WASAPI.
+# Do đó workflow này chỉ xác nhận bản Windows biên dịch và đóng gói được bộ cài
+# NSIS (.exe); ứng dụng trên Windows hiện chưa quay màn hình thật được.
+
+name: Windows Build (NSIS)
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build Windows NSIS installer
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ./src-tauri -> target
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Tauri app (NSIS bundle)
+        run: npm run tauri build -- --bundles nsis
+
+      - name: Upload NSIS installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-nsis-installer
+          path: src-tauri/target/release/bundle/nsis/*.exe
+          if-no-files-found: error
