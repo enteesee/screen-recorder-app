@@ -1,0 +1,9 @@
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+recordings/
+*.mp4
+*.mov
+.DS_Store
+src-tauri/helper/sck-record
