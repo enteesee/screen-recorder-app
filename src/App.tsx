@@ -3,6 +3,7 @@ import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 
 type CursorEvent = { t: number; x: number; y: number; kind: string };
 type ClickPoint = { t: number; x: number; y: number };
+type PanStep = { start: number; dur: number; dx: number; dy: number };
 type ZoomCluster = {
   id: number;
   enterStart: number;
@@ -10,13 +11,25 @@ type ZoomCluster = {
   exitStart: number;
   exitEnd: number;
   points: ClickPoint[];
+  initX: number;
+  initY: number;
+  pans: PanStep[];
 };
 type CameraConfig = {
   zoom: number;
   zoomIn: number;
   zoomOut: number;
   hold: number;
+  stability: number;
 };
+type ExportAspect = "original" | "16:9" | "9:16" | "1:1";
+type ExportFormat = "mp4" | "gif";
+const ASPECT_OPTIONS: { id: ExportAspect; label: string }[] = [
+  { id: "original", label: "Gốc" },
+  { id: "16:9", label: "16:9" },
+  { id: "9:16", label: "9:16" },
+  { id: "1:1", label: "1:1" },
+];
 type PlatformInfo = {
   os: string;
   arch: string;
@@ -101,12 +114,138 @@ function sanitizeCam(cfg: CameraConfig): CameraConfig {
     zoomIn: Math.min(2.5, Math.max(0.25, cfg.zoomIn)),
     zoomOut: Math.min(3.0, Math.max(0.3, cfg.zoomOut)),
     hold: Math.min(5.0, Math.max(0.4, cfg.hold)),
+    stability: Math.min(1.0, Math.max(0.0, cfg.stability)),
   };
 }
 
 /**
- * Gom click thành cụm zoom không chồng lấn — đồng nhất `export.rs::build_clusters`.
- * Các click gần nhau giữ nguyên độ zoom và pan mượt sang điểm tiếp theo.
+ * Tính chuỗi bước pan ổn định — đồng nhất từng dòng với `export.rs::build_stabilized_pans`.
+ * - Dead zone 50–68% khung nhìn (mặc định ~63.5% ở stability=0.75): click trong vùng an toàn -> giữ yên tâm.
+ * - Chống lia qua lại tạm thời (detour) và gộp click luân phiên vào cùng 1 khung tĩnh nếu vừa.
+ * - Hysteresis + pan quintic chậm (0.90–1.40s ở mặc định), không chồng lấn.
+ */
+function buildStabilizedPans(points: ClickPoint[], cfg: CameraConfig) {
+  if (!points.length) return { initX: 0.5, initY: 0.5, pans: [] as PanStep[] };
+  const s = Math.min(1, Math.max(0, cfg.stability));
+  const viewW = 1 / Math.max(1, cfg.zoom);
+  const minC = 0.5 * viewW;
+  const maxC = 1 - minC;
+  const clampC = (v: number) => Math.min(maxC, Math.max(minC, v));
+
+  const deadZoneFrac = 0.5 + 0.18 * s;
+  const halfDz = 0.5 * deadZoneFrac * viewW;
+  const fitHalf = 0.5 * Math.min(0.8, deadZoneFrac + 0.12) * viewW;
+  const comfortHalf = 0.5 * (0.28 + 0.1 * s) * viewW;
+  const hystMin = (0.04 + 0.08 * s) * viewW;
+  const lookaheadSec = 1.4 + 2.2 * s;
+  const detourSec = 0.6 + 1.4 * s;
+  const visibleHalf = 0.45 * viewW;
+
+  const groupFrom = (startIdx: number) => {
+    let bx0 = points[startIdx].x;
+    let bx1 = bx0;
+    let by0 = points[startIdx].y;
+    let by1 = by0;
+    let endIdx = startIdx;
+    const t0 = points[startIdx].t;
+
+    for (let j = startIdx + 1; j < points.length; j++) {
+      if (points[j].t - t0 > lookaheadSec) break;
+      const nbx0 = Math.min(bx0, points[j].x);
+      const nbx1 = Math.max(bx1, points[j].x);
+      const nby0 = Math.min(by0, points[j].y);
+      const nby1 = Math.max(by1, points[j].y);
+      const mx = clampC(0.5 * (nbx0 + nbx1));
+      const my = clampC(0.5 * (nby0 + nby1));
+      let ok = true;
+      for (let k = startIdx; k <= j; k++) {
+        if (Math.abs(points[k].x - mx) > fitHalf || Math.abs(points[k].y - my) > fitHalf) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) {
+        bx0 = nbx0;
+        bx1 = nbx1;
+        by0 = nby0;
+        by1 = nby1;
+        endIdx = j;
+      } else {
+        break;
+      }
+    }
+    return { endIdx, bx0, bx1, by0, by1 };
+  };
+
+  const g0 = groupFrom(0);
+  const initX = clampC(0.5 * (g0.bx0 + g0.bx1));
+  const initY = clampC(0.5 * (g0.by0 + g0.by1));
+  let curTx = initX;
+  let curTy = initY;
+  const pans: PanStep[] = [];
+  let lastPanEnd = points[0].t + 0.12;
+  let i = g0.endIdx + 1;
+
+  while (i < points.length) {
+    const pt = points[i];
+    if (Math.abs(pt.x - curTx) <= halfDz && Math.abs(pt.y - curTy) <= halfDz) {
+      i += 1;
+      continue;
+    }
+
+    if (
+      Math.abs(pt.x - curTx) <= visibleHalf &&
+      Math.abs(pt.y - curTy) <= visibleHalf &&
+      i + 1 < points.length &&
+      points[i + 1].t - pt.t <= detourSec &&
+      Math.abs(points[i + 1].x - curTx) <= halfDz &&
+      Math.abs(points[i + 1].y - curTy) <= halfDz
+    ) {
+      i += 1;
+      continue;
+    }
+
+    const gi = groupFrom(i);
+    const loX = Math.max(minC, gi.bx1 - comfortHalf);
+    const hiX = Math.min(maxC, gi.bx0 + comfortHalf);
+    const candX =
+      loX <= hiX ? Math.min(hiX, Math.max(loX, curTx)) : clampC(0.5 * (gi.bx0 + gi.bx1));
+
+    const loY = Math.max(minC, gi.by1 - comfortHalf);
+    const hiY = Math.min(maxC, gi.by0 + comfortHalf);
+    const candY =
+      loY <= hiY ? Math.min(hiY, Math.max(loY, curTy)) : clampC(0.5 * (gi.by0 + gi.by1));
+
+    const dist = Math.hypot(candX - curTx, candY - curTy);
+    if (dist < hystMin) {
+      i += 1;
+      continue;
+    }
+
+    const minDur = 0.75 + 0.2 * s;
+    const maxDur = 1.1 + 0.4 * s;
+    const distNorm = Math.min(1, Math.max(0, dist / Math.max(0.15, viewW * 0.85)));
+    const panDur = minDur + (maxDur - minDur) * distNorm;
+
+    const idealStart = pt.t - panDur * 0.48;
+    const panStart = Math.max(lastPanEnd + 0.08, idealStart);
+    pans.push({
+      start: panStart,
+      dur: panDur,
+      dx: candX - curTx,
+      dy: candY - curTy,
+    });
+    curTx = candX;
+    curTy = candY;
+    lastPanEnd = panStart + panDur;
+    i = gi.endIdx + 1;
+  }
+
+  return { initX, initY, pans };
+}
+
+/**
+ * Gom click thành cụm zoom không chồng lấn + quỹ đạo pan ổn định — đồng nhất `export.rs::build_clusters`.
  */
 function buildClusters(events: CursorEvent[], rawCfg: CameraConfig): ZoomCluster[] {
   const cfg = sanitizeCam(rawCfg);
@@ -126,13 +265,7 @@ function buildClusters(events: CursorEvent[], rawCfg: CameraConfig): ZoomCluster
     if (last && nextEnterStart <= last.exitEnd + minRest) {
       last.exitStart = Math.max(last.exitStart, nextExitStart);
       last.exitEnd = last.exitStart + cfg.zoomOut;
-      const prev = last.points[last.points.length - 1];
-      const keepPrev = prev && Math.hypot(prev.x - c.x, prev.y - c.y) < 0.025;
-      last.points.push({
-        t: ct,
-        x: keepPrev ? prev.x : c.x,
-        y: keepPrev ? prev.y : c.y,
-      });
+      last.points.push({ t: ct, x: c.x, y: c.y });
     } else {
       clusters.push({
         id: clusters.length,
@@ -141,38 +274,46 @@ function buildClusters(events: CursorEvent[], rawCfg: CameraConfig): ZoomCluster
         exitStart: nextExitStart,
         exitEnd: nextExitEnd,
         points: [{ t: ct, x: c.x, y: c.y }],
+        initX: 0.5,
+        initY: 0.5,
+        pans: [],
       });
     }
   }
+
+  for (let idx = 0; idx < clusters.length; idx++) {
+    const { initX, initY, pans } = buildStabilizedPans(clusters[idx].points, cfg);
+    clusters[idx].initX = initX;
+    clusters[idx].initY = initY;
+    if (pans.length > 0) {
+      const lastPan = pans[pans.length - 1];
+      const panEnd = lastPan.start + lastPan.dur;
+      const maxExitStart =
+        idx + 1 < clusters.length
+          ? Math.max(clusters[idx].exitStart, clusters[idx + 1].enterStart - cfg.zoomOut - 0.05)
+          : Infinity;
+      clusters[idx].exitStart = Math.min(
+        maxExitStart,
+        Math.max(clusters[idx].exitStart, panEnd + 0.15)
+      );
+      clusters[idx].exitEnd = clusters[idx].exitStart + cfg.zoomOut;
+    }
+    clusters[idx].pans = pans;
+  }
+
   return clusters;
 }
 
 function clusterTargetAt(cluster: ZoomCluster, t: number, cfg: CameraConfig) {
-  const pts = cluster.points;
-  if (!pts.length) return { tx: 0.5, ty: 0.5 };
   const minC = 0.5 / cfg.zoom;
   const maxC = 1 - minC;
   const clampC = (v: number) => Math.min(maxC, Math.max(minC, v));
-  let prevX = clampC(pts[0].x);
-  let prevY = clampC(pts[0].y);
-  let tx = prevX;
-  let ty = prevY;
-  const basePan = Math.min(1.2, Math.max(0.65, cfg.zoomIn * 0.9));
-
-  for (let i = 1; i < pts.length; i++) {
-    const curX = clampC(pts[i].x);
-    const curY = clampC(pts[i].y);
-    const dx = curX - prevX;
-    const dy = curY - prevY;
-    prevX = curX;
-    prevY = curY;
-    if (Math.hypot(dx, dy) < 1e-6) continue;
-    const gap = Math.max(0.15, pts[i].t - pts[i - 1].t);
-    const panDur = Math.min(basePan, Math.max(0.45, gap * 0.9));
-    const panStart = Math.max(pts[i - 1].t + 0.1, pts[i].t - panDur * 0.45);
-    const w = smootherstep01((t - panStart) / panDur);
-    tx += dx * w;
-    ty += dy * w;
+  let tx = cluster.initX;
+  let ty = cluster.initY;
+  for (const p of cluster.pans) {
+    const w = smootherstep01((t - p.start) / Math.max(0.05, p.dur));
+    tx += p.dx * w;
+    ty += p.dy * w;
   }
   return { tx: clampC(tx), ty: clampC(ty) };
 }
@@ -333,8 +474,9 @@ export default function App() {
   });
   const [platform, setPlatform] = useState<PlatformInfo | null>(null);
 
-  // Cấu hình camera mặc định theo spec: zoom vừa phải (1.65x), vào chậm 1.0s, ra chậm hơn 1.35s, giữ 1.8s.
+  // Cấu hình camera mặc định: zoom vừa phải (1.65x), ổn định pan cao (75%), vào chậm 1.0s, ra chậm 1.35s, giữ 1.8s.
   const [zoom, setZoom] = useState(1.65);
+  const [stability, setStability] = useState(0.75);
   const [zoomIn, setZoomIn] = useState(1.0);
   const [zoomOut, setZoomOut] = useState(1.35);
   const [hold, setHold] = useState(1.8);
@@ -342,7 +484,11 @@ export default function App() {
   const [smoothing, setSmoothing] = useState(0.55);
   const [paddingPct, setPaddingPct] = useState(5.0);
   const [borderRadius, setBorderRadius] = useState(16);
-  const [aspect, setAspect] = useState(16 / 10);
+  const [sourceAspect, setSourceAspect] = useState(16 / 10);
+  const [exportAspect, setExportAspect] = useState<ExportAspect>("original");
+  const [exportFormat, setExportFormat] = useState<ExportFormat>("mp4");
+  const [trimStart, setTrimStart] = useState(0);
+  const [trimEnd, setTrimEnd] = useState(0);
   const [bg, setBg] = useState(BG_PRESETS[0].css);
   const [selectedClick, setSelectedClick] = useState<CursorEvent | null>(null);
   const [busy, setBusy] = useState("");
@@ -351,15 +497,41 @@ export default function App() {
   const rafRef = useRef(0);
   const objectUrlRef = useRef<string | null>(null);
   const trackRef = useRef<HTMLDivElement>(null);
-  const scrubbingRef = useRef(false);
+  const dragModeRef = useRef<"none" | "scrub" | "trim-start" | "trim-end">("none");
+
+  const activeTrimEnd =
+    duration > 0 ? Math.min(duration, trimEnd > 0 ? Math.max(0.2, trimEnd) : duration) : 0;
+  const activeTrimStart =
+    duration > 0 ? Math.max(0, Math.min(trimStart, Math.max(0, activeTrimEnd - 0.2))) : 0;
+  const trimmedDuration = Math.max(0, activeTrimEnd - activeTrimStart);
+  const isTrimmed =
+    duration > 0 && (activeTrimStart > 0.05 || activeTrimEnd < duration - 0.05);
+
+  const stageAspect =
+    exportAspect === "16:9"
+      ? 16 / 9
+      : exportAspect === "9:16"
+      ? 9 / 16
+      : exportAspect === "1:1"
+      ? 1
+      : sourceAspect;
 
   const camCfg = useMemo<CameraConfig>(
-    () => ({ zoom, zoomIn, zoomOut, hold }),
-    [zoom, zoomIn, zoomOut, hold]
+    () => ({ zoom, zoomIn, zoomOut, hold, stability }),
+    [zoom, zoomIn, zoomOut, hold, stability]
   );
   const sortedEvents = useMemo(() => [...events].sort((a, b) => a.t - b.t), [events]);
-  const clusters = useMemo(() => buildClusters(sortedEvents, camCfg), [sortedEvents, camCfg]);
+  const activeEvents = useMemo(() => {
+    if (duration <= 0) return sortedEvents;
+    return sortedEvents.filter((e) => {
+      if (e.kind !== "click") return true;
+      const ct = e.t / 1000;
+      return ct >= activeTrimStart - 0.001 && ct <= activeTrimEnd + 0.001;
+    });
+  }, [sortedEvents, duration, activeTrimStart, activeTrimEnd]);
+  const clusters = useMemo(() => buildClusters(activeEvents, camCfg), [activeEvents, camCfg]);
   const clicks = useMemo(() => sortedEvents.filter((e) => e.kind === "click"), [sortedEvents]);
+  const activeClicks = useMemo(() => activeEvents.filter((e) => e.kind === "click"), [activeEvents]);
 
   useEffect(() => {
     invoke<PlatformInfo>("platform_info").then(setPlatform).catch(() => setPlatform(null));
@@ -379,7 +551,9 @@ export default function App() {
       if (e.code === "Space" && videoUrl) {
         e.preventDefault();
         setPlaying((p) => {
-          if (!p && time >= duration && duration > 0) seekTo(0);
+          if (!p && duration > 0 && (time < activeTrimStart || time >= activeTrimEnd - 0.03)) {
+            seekTo(activeTrimStart);
+          }
           return !p;
         });
       } else if ((e.key === "Backspace" || e.key === "Delete") && selectedClick) {
@@ -390,9 +564,9 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [videoUrl, time, duration, selectedClick]);
+  }, [videoUrl, time, duration, selectedClick, activeTrimStart, activeTrimEnd]);
 
-  // Đồng bộ playhead trực tiếp từ video.currentTime ở 60fps.
+  // Đồng bộ playhead trực tiếp từ video.currentTime ở 60fps (tôn trọng trim in/out).
   useEffect(() => {
     if (!playing) {
       const v = videoRef.current;
@@ -401,12 +575,18 @@ export default function App() {
     }
     const v = videoRef.current;
     if (v && videoUrl) {
-      if (Math.abs(v.currentTime - time) > 0.04) v.currentTime = time;
+      const startPos =
+        duration > 0 && (time < activeTrimStart || time >= activeTrimEnd - 0.03)
+          ? activeTrimStart
+          : time;
+      if (Math.abs(v.currentTime - startPos) > 0.04) v.currentTime = startPos;
       v.play().catch(() => {});
       const tickVideo = () => {
         const curT = v.currentTime;
-        if (v.ended || (duration > 0 && curT >= duration)) {
-          setTime(duration);
+        const stopAt = duration > 0 ? activeTrimEnd : duration;
+        if (v.ended || (stopAt > 0 && curT >= stopAt)) {
+          setTime(stopAt);
+          v.currentTime = stopAt;
           setPlaying(false);
           return;
         }
@@ -420,7 +600,7 @@ export default function App() {
       };
     }
     setPlaying(false);
-  }, [playing, duration, videoUrl]);
+  }, [playing, duration, videoUrl, activeTrimStart, activeTrimEnd]);
 
   useEffect(() => {
     if (!recording) return;
@@ -438,25 +618,47 @@ export default function App() {
     }
   }
 
-  function scrubFromClientX(clientX: number) {
+  function timeFromClientX(clientX: number) {
     const el = trackRef.current;
-    if (!el || duration <= 0) return;
+    if (!el || duration <= 0) return 0;
     const r = el.getBoundingClientRect();
     const padLeft = 16 + 58; // padding-left (16px) + lane-label (58px)
     const padRight = 16;
     const usable = Math.max(1, r.width - padLeft - padRight);
     const ratio = Math.min(1, Math.max(0, (clientX - r.left - padLeft) / usable));
-    seekTo(ratio * duration);
+    return ratio * duration;
+  }
+
+  function applyTimelineDrag(clientX: number) {
+    if (duration <= 0) return;
+    const t = timeFromClientX(clientX);
+    const mode = dragModeRef.current;
+    if (mode === "trim-start") {
+      const next = Math.min(activeTrimEnd - 0.3, Math.max(0, t));
+      setTrimStart(next);
+      seekTo(next);
+    } else if (mode === "trim-end") {
+      const next = Math.max(activeTrimStart + 0.3, Math.min(duration, t));
+      setTrimEnd(next);
+      seekTo(next);
+    } else if (mode === "scrub") {
+      seekTo(t);
+    }
+  }
+
+  function resetTrimForDuration(dur: number) {
+    setTrimStart(0);
+    setTrimEnd(dur);
   }
 
   const cam = cameraAt(clusters, time, camCfg);
   const { scale, cxEff, cyEff, k } = cam;
-  const cur = cursorAt(sortedEvents, clicks, time, smoothing);
+  const cur = cursorAt(sortedEvents, activeClicks, time, smoothing);
 
-  // Ripple preview: chỉ hiện khi dt >= 0, neo đúng điểm click, hỗ trợ nhiều click chồng nhau.
+  // Ripple preview: chỉ hiện khi dt >= 0, neo đúng điểm click trong đoạn cắt.
   const activeRipples =
     highlight > 0
-      ? clicks
+      ? activeClicks
           .map((c, idx) => {
             const dt = time - c.t / 1000;
             if (dt < 0 || dt > RIPPLE_DURATION) return null;
@@ -474,7 +676,7 @@ export default function App() {
       : [];
 
   let pressScale = 1;
-  for (const c of clicks) {
+  for (const c of activeClicks) {
     const dt = time - c.t / 1000;
     if (dt >= 0 && dt <= CLICK_PRESS_DURATION) {
       const s = 1 - 0.16 * Math.sin((dt / CLICK_PRESS_DURATION) * Math.PI);
@@ -515,7 +717,9 @@ export default function App() {
         setVideoUrl(convertFileSrc(r.video_path));
         setEvents(r.events);
         setSelectedClick(null);
-        setDuration(Math.max(1, r.duration_ms / 1000));
+        const nextDur = Math.max(1, r.duration_ms / 1000);
+        setDuration(nextDur);
+        resetTrimForDuration(nextDur);
         setTime(0);
         const nClick = r.events.filter((e) => e.kind === "click").length;
         setStatus({
@@ -539,6 +743,8 @@ export default function App() {
     setVideoPath("");
     setEvents([]);
     setSelectedClick(null);
+    setTrimStart(0);
+    setTrimEnd(0);
     setTime(0);
     setPlaying(false);
     setStatus({
@@ -560,6 +766,7 @@ export default function App() {
       setEvents(sampleEvents());
       setSelectedClick(null);
       setDuration(SAMPLE_DURATION);
+      resetTrimForDuration(SAMPLE_DURATION);
       setTime(0);
       setPlaying(false);
       setStatus({ text: "Đã tạo clip kiểm thử 14s: " + p, tone: "ok" });
@@ -578,7 +785,9 @@ export default function App() {
       });
       return;
     }
-    setBusy("Đang kết xuất video 60fps mượt (sub-pixel zoom, nền, bo góc, chuột)…");
+    const fmtLabel = exportFormat === "gif" ? "GIF (15fps, palette tối ưu)" : "MP4 60fps";
+    const ratioLabel = exportAspect === "original" ? "tỉ lệ gốc" : exportAspect;
+    setBusy(`Đang kết xuất ${fmtLabel} · ${ratioLabel}…`);
     try {
       const out = await invoke<string>("export_video", {
         inputPath: videoPath,
@@ -592,10 +801,15 @@ export default function App() {
         zoomOut,
         paddingPct,
         borderRadius,
+        stability,
+        aspectRatio: exportAspect,
+        format: exportFormat,
+        trimStart: isTrimmed ? activeTrimStart : null,
+        trimEnd: isTrimmed ? activeTrimEnd : null,
       });
-      setStatus({ text: "Xuất video hoàn tất: " + out, tone: "ok" });
+      setStatus({ text: `Xuất ${exportFormat.toUpperCase()} hoàn tất: ` + out, tone: "ok" });
     } catch (e) {
-      setStatus({ text: "Xuất video thất bại: " + String(e), tone: "err" });
+      setStatus({ text: "Xuất tệp thất bại: " + String(e), tone: "err" });
     } finally {
       setBusy("");
     }
@@ -720,7 +934,7 @@ export default function App() {
                 <line x1="12" y1="15" x2="12" y2="3" />
               </svg>
             )}
-            <span>Xuất video</span>
+            <span>{exportFormat === "gif" ? "Xuất GIF" : "Xuất MP4"}</span>
           </button>
         </div>
       </header>
@@ -730,36 +944,47 @@ export default function App() {
         {/* LEFT COLUMN: STAGE + TIMELINE */}
         <section className="editor-col">
           <div className="canvas-area">
-            <div
-              className="stage"
-              style={{
-                background: bg,
-                aspectRatio: String(aspect),
-                padding: `${paddingPct}%`,
-              }}
-            >
+            <div className="canvas-inner">
               <div
-                className="screen"
-                style={{ borderRadius: `${borderRadius}px` }}
+                className="stage"
+                style={{
+                  background: bg,
+                  ["--stage-ar" as string]: String(stageAspect),
+                  padding: `${paddingPct}%`,
+                }}
               >
-                {videoUrl ? (
+                <div className="stage-pad">
                   <div
-                    className="screen-viewport"
+                    className="screen"
                     style={{
-                      transform: `scale(${scale}) translate(${(0.5 - cxEff) * 100}%, ${(0.5 - cyEff) * 100}%)`,
+                      borderRadius: `${borderRadius}px`,
+                      ["--src-ar" as string]: String(sourceAspect),
                     }}
                   >
-                    <video
-                      ref={videoRef}
-                      src={videoUrl}
-                      muted
-                      playsInline
-                      onLoadedMetadata={(e) => {
-                        const v = e.currentTarget;
-                        if (v.duration) setDuration(v.duration);
-                        if (v.videoWidth && v.videoHeight) setAspect(v.videoWidth / v.videoHeight);
-                      }}
-                    />
+                    {videoUrl ? (
+                      <div
+                        className="screen-viewport"
+                        style={{
+                          transform: `scale(${scale}) translate(${(0.5 - cxEff) * 100}%, ${(0.5 - cyEff) * 100}%)`,
+                        }}
+                      >
+                        <video
+                          ref={videoRef}
+                          src={videoUrl}
+                          muted
+                          playsInline
+                          onLoadedMetadata={(e) => {
+                            const v = e.currentTarget;
+                            if (v.duration && isFinite(v.duration)) {
+                              setDuration(v.duration);
+                              setTrimStart(0);
+                              setTrimEnd(v.duration);
+                            }
+                            if (v.videoWidth && v.videoHeight) {
+                              setSourceAspect(v.videoWidth / v.videoHeight);
+                            }
+                          }}
+                        />
                     {activeRipples.map((rp) => (
                       <div
                         key={rp.key}
@@ -845,14 +1070,16 @@ export default function App() {
                     )}
                   </div>
                 )}
-              </div>
-
-              {videoUrl && k > 0.03 && (
-                <div className="hud-zoom">
-                  <span className="hud-dot" />
-                  {scale.toFixed(2)}×
+                  </div>
                 </div>
-              )}
+
+                {videoUrl && k > 0.03 && (
+                  <div className="hud-zoom">
+                    <span className="hud-dot" />
+                    {scale.toFixed(2)}×
+                  </div>
+                )}
+              </div>
             </div>
           </div>
 
@@ -865,7 +1092,9 @@ export default function App() {
                   disabled={!videoUrl}
                   title="Phát / Tạm dừng (Space)"
                   onClick={() => {
-                    if (time >= duration && duration > 0) seekTo(0);
+                    if (!playing && duration > 0 && (time < activeTrimStart || time >= activeTrimEnd - 0.03)) {
+                      seekTo(activeTrimStart);
+                    }
                     setPlaying(!playing);
                   }}
                 >
@@ -883,8 +1112,8 @@ export default function App() {
                 <button
                   className="icon-btn"
                   disabled={!videoUrl}
-                  title="Về đầu video"
-                  onClick={() => seekTo(0)}
+                  title="Về đầu đoạn cắt"
+                  onClick={() => seekTo(activeTrimStart)}
                 >
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                     <polygon points="19 20 9 12 19 4 19 20" />
@@ -896,21 +1125,57 @@ export default function App() {
                   <span className="tc-sep">/</span>
                   <span>{fmtTimecode(duration)}</span>
                 </span>
+                {isTrimmed && (
+                  <span className="meta-chip trim-chip">
+                    Cắt: {fmtTimecode(activeTrimStart)}–{fmtTimecode(activeTrimEnd)} ({trimmedDuration.toFixed(1)}s)
+                  </span>
+                )}
               </div>
 
               <div className="tl-meta">
-                <span className="meta-chip">{clicks.length} click</span>
-                <span className="meta-chip">{clusters.length} cụm zoom</span>
+                <span className="meta-chip">{activeClicks.length} click</span>
+                <span className="meta-chip">{clusters.length} cụm</span>
+                <button
+                  className="mini-btn"
+                  disabled={!videoUrl || duration <= 0}
+                  title="Đặt điểm cắt đầu tại vị trí thanh phát hiện tại"
+                  onClick={() => {
+                    const next = Math.min(activeTrimEnd - 0.3, Math.max(0, time));
+                    setTrimStart(next);
+                  }}
+                >
+                  Đặt đầu
+                </button>
+                <button
+                  className="mini-btn"
+                  disabled={!videoUrl || duration <= 0}
+                  title="Đặt điểm cắt cuối tại vị trí thanh phát hiện tại"
+                  onClick={() => {
+                    const next = Math.max(activeTrimStart + 0.3, Math.min(duration, time));
+                    setTrimEnd(next);
+                  }}
+                >
+                  Đặt cuối
+                </button>
+                {isTrimmed && (
+                  <button
+                    className="mini-btn"
+                    title="Khôi phục toàn bộ thời lượng video"
+                    onClick={() => resetTrimForDuration(duration)}
+                  >
+                    Bỏ cắt
+                  </button>
+                )}
                 <button
                   className="mini-btn"
                   disabled={!videoUrl}
                   onClick={addZoomPoint}
                 >
-                  + Thêm mốc zoom
+                  + Mốc zoom
                 </button>
                 {selectedClick && (
                   <button className="mini-btn danger" onClick={deleteSelectedClick}>
-                    Xóa mốc ({fmtTimecode(selectedClick.t / 1000)})
+                    Xóa ({fmtTimecode(selectedClick.t / 1000)})
                   </button>
                 )}
               </div>
@@ -921,16 +1186,16 @@ export default function App() {
               className={"tl-body" + (!videoUrl ? " empty" : "")}
               onPointerDown={(e) => {
                 if (!videoUrl || duration <= 0) return;
-                scrubbingRef.current = true;
+                dragModeRef.current = "scrub";
                 e.currentTarget.setPointerCapture(e.pointerId);
-                scrubFromClientX(e.clientX);
+                applyTimelineDrag(e.clientX);
               }}
               onPointerMove={(e) => {
-                if (!scrubbingRef.current) return;
-                scrubFromClientX(e.clientX);
+                if (dragModeRef.current === "none") return;
+                applyTimelineDrag(e.clientX);
               }}
               onPointerUp={() => {
-                scrubbingRef.current = false;
+                dragModeRef.current = "none";
               }}
             >
               {/* Ruler */}
@@ -946,6 +1211,53 @@ export default function App() {
                     </span>
                   ))}
               </div>
+
+              {/* Trim overlay & draggable handles */}
+              {duration > 0 && (
+                <div className="tl-trim-layer">
+                  {activeTrimStart > 0.01 && (
+                    <div
+                      className="tl-trim-shade left"
+                      style={{ width: `${(activeTrimStart / duration) * 100}%` }}
+                    />
+                  )}
+                  {activeTrimEnd < duration - 0.01 && (
+                    <div
+                      className="tl-trim-shade right"
+                      style={{
+                        left: `${(activeTrimEnd / duration) * 100}%`,
+                        width: `${((duration - activeTrimEnd) / duration) * 100}%`,
+                      }}
+                    />
+                  )}
+                  <div
+                    className={"tl-trim-frame" + (isTrimmed ? " trimmed" : "")}
+                    style={{
+                      left: `${(activeTrimStart / duration) * 100}%`,
+                      width: `${((activeTrimEnd - activeTrimStart) / duration) * 100}%`,
+                    }}
+                  >
+                    <div
+                      className="tl-trim-handle start"
+                      title={`Kéo để cắt đầu (${fmtTimecode(activeTrimStart)})`}
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        dragModeRef.current = "trim-start";
+                        trackRef.current?.setPointerCapture(e.pointerId);
+                      }}
+                    />
+                    <div
+                      className="tl-trim-handle end"
+                      title={`Kéo để cắt cuối (${fmtTimecode(activeTrimEnd)})`}
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        dragModeRef.current = "trim-end";
+                        trackRef.current?.setPointerCapture(e.pointerId);
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
 
               {/* Lane 1: Zoom & Pan clusters */}
               <div className="tl-lane">
@@ -1046,6 +1358,15 @@ export default function App() {
               onChange={setZoom}
             />
             <SliderRow
+              label="Độ ổn định camera"
+              valueText={`${Math.round(stability * 100)}% · an toàn ${Math.round((0.5 + 0.18 * stability) * 100)}%`}
+              min={0}
+              max={1}
+              step={0.05}
+              value={stability}
+              onChange={setStability}
+            />
+            <SliderRow
               label="Thời gian zoom vào"
               valueText={`${zoomIn.toFixed(2)}s`}
               min={0.4}
@@ -1097,7 +1418,48 @@ export default function App() {
           </div>
 
           <div className="insp-section">
-            <div className="insp-title">Khung hình & Nền xuất</div>
+            <div className="insp-title">Khung hình & Xuất tệp</div>
+            <div className="ctrl-row">
+              <div className="ctrl-head">
+                <span>Tỉ lệ khung xuất</span>
+                <span className="ctrl-val">
+                  {exportAspect === "original" ? "Gốc" : exportAspect}
+                </span>
+              </div>
+              <div className="seg-grid cols-4">
+                {ASPECT_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.id}
+                    className={"seg-btn" + (exportAspect === opt.id ? " on" : "")}
+                    onClick={() => setExportAspect(opt.id)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="ctrl-row">
+              <div className="ctrl-head">
+                <span>Định dạng xuất</span>
+                <span className="ctrl-val">
+                  {exportFormat === "gif" ? "GIF · 15fps" : "MP4 · 60fps"}
+                </span>
+              </div>
+              <div className="seg-grid cols-2">
+                <button
+                  className={"seg-btn" + (exportFormat === "mp4" ? " on" : "")}
+                  onClick={() => setExportFormat("mp4")}
+                >
+                  MP4 (Video)
+                </button>
+                <button
+                  className={"seg-btn" + (exportFormat === "gif" ? " on" : "")}
+                  onClick={() => setExportFormat("gif")}
+                >
+                  GIF (Ảnh động)
+                </button>
+              </div>
+            </div>
             <div className="swatch-grid">
               {BG_PRESETS.map((preset) => (
                 <button
@@ -1131,16 +1493,29 @@ export default function App() {
 
           <div className="insp-section specs-card">
             <div className="spec-row">
-              <span>Nội suy camera</span>
-              <b>Quintic C2 · Sub-pixel</b>
+              <span>Ổn định pan</span>
+              <b>Dead zone · Hysteresis</b>
             </div>
             <div className="spec-row">
-              <span>Khung hình xuất</span>
-              <b>60 fps (tự động)</b>
+              <span>Định dạng & tỉ lệ</span>
+              <b>
+                {exportFormat.toUpperCase()} {exportFormat === "gif" ? "15fps" : "60fps"} ·{" "}
+                {exportAspect === "original" ? "Gốc" : exportAspect}
+              </b>
             </div>
             <div className="spec-row">
-              <span>Âm thanh gốc</span>
-              <b>Giữ nguyên (AAC)</b>
+              <span>Đoạn xuất</span>
+              <b>
+                {duration > 0
+                  ? isTrimmed
+                    ? `Đã cắt (${trimmedDuration.toFixed(1)}s)`
+                    : `Toàn bộ (${duration.toFixed(1)}s)`
+                  : "Chưa nạp video"}
+              </b>
+            </div>
+            <div className="spec-row">
+              <span>Âm thanh</span>
+              <b>{exportFormat === "gif" ? "Không (GIF)" : "Giữ nguyên (AAC)"}</b>
             </div>
           </div>
         </aside>

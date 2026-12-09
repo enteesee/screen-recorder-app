@@ -7,6 +7,8 @@ recordings/
 *.mov
 .DS_Store
 src-tauri/helper/sck-record
+src-tauri/resources/ffmpeg.exe
+src-tauri/resources/FFMPEG-GPL-LICENSE.txt
 
 .env
 .env.*

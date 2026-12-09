@@ -1,12 +1,12 @@
-//! Pipeline xuất video sub-pixel 60fps đa luồng bằng Rust compositor + FFmpeg pipe:
-//! - Cùng công thức camera C2 liên tục (`build_clusters`, `camera_at`, quintic smootherstep,
-//!   nội suy không gian viewport kẹp biên không giật cục, pan mượt trong cụm click) như preview React.
+//! Pipeline xuất video/GIF sub-pixel 60fps đa luồng bằng Rust compositor + FFmpeg pipe:
+//! - Cùng công thức camera C2 liên tục + ổn định pan (`build_clusters`, `build_stabilized_pans`,
+//!   `camera_at`, dead zone 55-65%, hysteresis, chống lia qua lại, quintic smootherstep 0.9-1.4s) như preview React.
 //! - Lấy mẫu bilinear sub-pixel theo từng khung hình (không lượng tử hóa `trunc/2*2` như FFmpeg scale+crop).
-//! - Xuất 60fps khi video nguồn đủ (fps >= 48 hoặc tbr >= 50), 30fps với nguồn 30fps.
-//! - Nền gradient 135° + padding + bóng đổ mềm + viền kính mỏng + mặt nạ bo góc anti-aliased.
+//! - Hỗ trợ tỉ lệ khung xuất: Gốc / 16:9 / 9:16 / 1:1 (nền gradient lấp đầy, giữ nguyên tỉ lệ màn hình không méo).
+//! - Hỗ trợ xuất MP4 (H.264 60fps/30fps + giữ âm thanh AAC) và xuất GIF (15fps, palettegen/paletteuse tối ưu).
+//! - Hỗ trợ cắt đầu/cuối video (trim in/out chính xác theo khung hình, đồng bộ chuột/camera/âm thanh).
 //! - Vòng tròn ripple click nở mượt + mờ dần bám theo camera tại từng khung hình.
 //! - Con trỏ macOS 128x128 vẽ supersampling 4x sắc nét, đặt vị trí sub-pixel + nhún khi click.
-//! - Giữ nguyên track âm thanh gốc nếu có (`-map 1:a?`).
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -25,6 +25,10 @@ pub struct CameraConfig {
     pub zoom_in: f64,
     pub zoom_out: f64,
     pub hold: f64,
+    /// Độ ổn định camera pan (`0.0..=1.0`, mặc định `0.75`):
+    /// điều khiển độ rộng vùng an toàn (dead zone ~50-68% khung nhìn),
+    /// ngưỡng hysteresis, cửa sổ gộp click luân phiên và tốc độ pan quintic chậm (0.9-1.4s).
+    pub stability: f64,
 }
 
 impl Default for CameraConfig {
@@ -34,6 +38,7 @@ impl Default for CameraConfig {
             zoom_in: 1.0,
             zoom_out: 1.35,
             hold: 1.8,
+            stability: 0.75,
         }
     }
 }
@@ -45,6 +50,41 @@ impl CameraConfig {
             zoom_in: self.zoom_in.clamp(0.25, 2.5),
             zoom_out: self.zoom_out.clamp(0.30, 3.0),
             hold: self.hold.clamp(0.4, 5.0),
+            stability: self.stability.clamp(0.0, 1.0),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AspectRatio {
+    Original,
+    Ratio16x9,
+    Ratio9x16,
+    Ratio1x1,
+}
+
+impl AspectRatio {
+    pub fn from_str_opt(s: Option<&str>) -> Self {
+        match s.unwrap_or("original").trim().to_lowercase().as_str() {
+            "16:9" | "16x9" => Self::Ratio16x9,
+            "9:16" | "9x16" => Self::Ratio9x16,
+            "1:1" | "1x1" => Self::Ratio1x1,
+            _ => Self::Original,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportFormat {
+    Mp4,
+    Gif,
+}
+
+impl ExportFormat {
+    pub fn from_str_opt(s: Option<&str>) -> Self {
+        match s.unwrap_or("mp4").trim().to_lowercase().as_str() {
+            "gif" => Self::Gif,
+            _ => Self::Mp4,
         }
     }
 }
@@ -57,6 +97,10 @@ pub struct ExportOptions {
     pub bg: String,
     pub padding_pct: f64,
     pub border_radius: f64,
+    pub aspect_ratio: AspectRatio,
+    pub format: ExportFormat,
+    pub trim_start: Option<f64>,
+    pub trim_end: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -66,6 +110,15 @@ pub struct ClickPoint {
     pub y: f64,
 }
 
+/// Một bước pan đã được ổn định (chỉ sinh ra khi click vượt khỏi dead zone + đạt ngưỡng hysteresis).
+#[derive(Clone, Debug)]
+pub struct PanStep {
+    pub start: f64,
+    pub dur: f64,
+    pub dx: f64,
+    pub dy: f64,
+}
+
 #[derive(Clone, Debug)]
 pub struct ZoomCluster {
     pub enter_start: f64,
@@ -73,6 +126,9 @@ pub struct ZoomCluster {
     pub exit_start: f64,
     pub exit_end: f64,
     pub points: Vec<ClickPoint>,
+    pub init_x: f64,
+    pub init_y: f64,
+    pub pans: Vec<PanStep>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -94,9 +150,154 @@ pub fn smootherstep_01(v: f64) -> f64 {
     c * c * c * (c * (c * 6.0 - 15.0) + 10.0)
 }
 
-/// Gom các cú click gần nhau thành cụm zoom không chồng lấn.
-/// Khi các cú click gần nhau (không đủ khoảng nghỉ để zoom ra rồi vào lại),
-/// camera giữ nguyên độ zoom và pan mượt sang điểm click tiếp theo.
+/// Tính chuỗi bước pan ổn định cho một cụm click:
+/// 1. Dead zone 50–68% khung nhìn (mặc định ~63.5% ở stability=0.75): click trong vùng an toàn -> giữ nguyên tâm.
+/// 2. Chống đảo hướng tạm thời (detour suppression): click sát mép nhưng vẫn trong khung và click kế quay lại dead zone -> giữ yên.
+/// 3. Lookahead gộp click luân phiên/gần nhau trong một khung nhìn chung nếu vừa `fit_half`.
+/// 4. Hysteresis: chỉ pan khi độ lệch tâm mới đạt ngưỡng `hyst_min`, dịch chuyển tối thiểu vào vùng thoải mái (`comfort_half`).
+/// 5. Pan quintic chậm (0.90–1.40s ở mặc định), không bao giờ chồng lấn hai bước pan.
+/// Đồng nhất từng dòng công thức với `App.tsx::buildStabilizedPans`.
+fn build_stabilized_pans(points: &[ClickPoint], cfg: &CameraConfig) -> (f64, f64, Vec<PanStep>) {
+    if points.is_empty() {
+        return (0.5, 0.5, Vec::new());
+    }
+    let s = cfg.stability.clamp(0.0, 1.0);
+    let view_w = 1.0 / cfg.zoom.max(1.0);
+    let min_c = 0.5 * view_w;
+    let max_c = 1.0 - min_c;
+    let clamp_c = |v: f64| v.clamp(min_c, max_c);
+
+    // Vùng an toàn 50%..68% khung nhìn (s=0.75 -> 63.5%, nằm trọn khoảng 55-65%)
+    let dead_zone_frac = 0.50 + 0.18 * s;
+    let half_dz = 0.5 * dead_zone_frac * view_w;
+    // Khung bao chung để gộp click luân phiên hai phía gần nhau thành một khung tĩnh
+    let fit_half = 0.5 * (dead_zone_frac + 0.12).min(0.80) * view_w;
+    // Vùng định tâm thoải mái (nhỏ hơn dead zone để tạo biên hysteresis tự nhiên)
+    let comfort_half = 0.5 * (0.28 + 0.10 * s) * view_w;
+    // Ngưỡng hysteresis tối thiểu cho độ dời tâm camera
+    let hyst_min = (0.04 + 0.08 * s) * view_w;
+    // Cửa sổ nhìn trước để gộp các click gần nhau/luân phiên
+    let lookahead_sec = 1.4 + 2.2 * s;
+    // Cửa sổ giữ khung khi có 1 click lệch nhẹ nhưng click ngay sau quay lại vùng an toàn
+    let detour_sec = 0.6 + 1.4 * s;
+    let visible_half = 0.45 * view_w;
+
+    let group_from = |start_idx: usize| -> (usize, (f64, f64, f64, f64)) {
+        let mut bx0 = points[start_idx].x;
+        let mut bx1 = bx0;
+        let mut by0 = points[start_idx].y;
+        let mut by1 = by0;
+        let mut end_idx = start_idx;
+        let t0 = points[start_idx].t;
+
+        for j in (start_idx + 1)..points.len() {
+            if points[j].t - t0 > lookahead_sec {
+                break;
+            }
+            let nbx0 = bx0.min(points[j].x);
+            let nbx1 = bx1.max(points[j].x);
+            let nby0 = by0.min(points[j].y);
+            let nby1 = by1.max(points[j].y);
+            let mx = clamp_c(0.5 * (nbx0 + nbx1));
+            let my = clamp_c(0.5 * (nby0 + nby1));
+            let mut ok = true;
+            for pt in &points[start_idx..=j] {
+                if (pt.x - mx).abs() > fit_half || (pt.y - my).abs() > fit_half {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                bx0 = nbx0;
+                bx1 = nbx1;
+                by0 = nby0;
+                by1 = nby1;
+                end_idx = j;
+            } else {
+                break;
+            }
+        }
+        (end_idx, (bx0, bx1, by0, by1))
+    };
+
+    let (end0, (bx0, bx1, by0, by1)) = group_from(0);
+    let init_x = clamp_c(0.5 * (bx0 + bx1));
+    let init_y = clamp_c(0.5 * (by0 + by1));
+    let mut cur_tx = init_x;
+    let mut cur_ty = init_y;
+    let mut pans: Vec<PanStep> = Vec::new();
+    let mut last_pan_end = points[0].t + 0.12;
+    let mut i = end0 + 1;
+
+    while i < points.len() {
+        let pt = &points[i];
+        // 1. Dead zone: click nằm trong vùng an toàn -> giữ nguyên tâm, không pan.
+        if (pt.x - cur_tx).abs() <= half_dz && (pt.y - cur_ty).abs() <= half_dz {
+            i += 1;
+            continue;
+        }
+
+        // 2. Chống lia qua lại tạm thời: click vẫn nằm trong khung nhìn và click kế tiếp quay lại dead zone.
+        if (pt.x - cur_tx).abs() <= visible_half
+            && (pt.y - cur_ty).abs() <= visible_half
+            && i + 1 < points.len()
+            && (points[i + 1].t - pt.t) <= detour_sec
+            && (points[i + 1].x - cur_tx).abs() <= half_dz
+            && (points[i + 1].y - cur_ty).abs() <= half_dz
+        {
+            i += 1;
+            continue;
+        }
+
+        // 3. Lookahead gộp các click gần nhau/luân phiên vào cùng một khung nhìn.
+        let (end_i, (gbx0, gbx1, gby0, gby1)) = group_from(i);
+        let lo_x = min_c.max(gbx1 - comfort_half);
+        let hi_x = max_c.min(gbx0 + comfort_half);
+        let cand_x = if lo_x <= hi_x {
+            cur_tx.clamp(lo_x, hi_x)
+        } else {
+            clamp_c(0.5 * (gbx0 + gbx1))
+        };
+
+        let lo_y = min_c.max(gby1 - comfort_half);
+        let hi_y = max_c.min(gby0 + comfort_half);
+        let cand_y = if lo_y <= hi_y {
+            cur_ty.clamp(lo_y, hi_y)
+        } else {
+            clamp_c(0.5 * (gby0 + gby1))
+        };
+
+        // 4. Hysteresis: tâm mới phải lệch đủ ngưỡng mới thực hiện pan.
+        let dist = (cand_x - cur_tx).hypot(cand_y - cur_ty);
+        if dist < hyst_min {
+            i += 1;
+            continue;
+        }
+
+        // 5. Pan quintic chậm (~0.90–1.40s ở stability=0.75) tỉ lệ mượt theo khoảng cách.
+        let min_dur = 0.75 + 0.20 * s;
+        let max_dur = 1.10 + 0.40 * s;
+        let dist_norm = (dist / (view_w * 0.85).max(0.15)).clamp(0.0, 1.0);
+        let pan_dur = min_dur + (max_dur - min_dur) * dist_norm;
+
+        let ideal_start = pt.t - pan_dur * 0.48;
+        let pan_start = (last_pan_end + 0.08).max(ideal_start);
+        pans.push(PanStep {
+            start: pan_start,
+            dur: pan_dur,
+            dx: cand_x - cur_tx,
+            dy: cand_y - cur_ty,
+        });
+        cur_tx = cand_x;
+        cur_ty = cand_y;
+        last_pan_end = pan_start + pan_dur;
+        i = end_i + 1;
+    }
+
+    (init_x, init_y, pans)
+}
+
+/// Gom các cú click gần nhau thành cụm zoom không chồng lấn + tính sẵn quỹ đạo pan ổn định.
 /// Đồng nhất thuật toán với `App.tsx::buildClusters`.
 pub fn build_clusters(events: &[CursorEvent], cfg: &CameraConfig) -> Vec<ZoomCluster> {
     let cfg = cfg.sanitized();
@@ -115,17 +316,11 @@ pub fn build_clusters(events: &[CursorEvent], cfg: &CameraConfig) -> Vec<ZoomClu
             if next_enter_start <= last.exit_end + min_rest {
                 last.exit_start = last.exit_start.max(next_exit_start);
                 last.exit_end = last.exit_start + cfg.zoom_out;
-                // Dead-zone nhỏ tránh rung khi double-click tại cùng một vị trí.
-                let (px, py) = if let Some(prev) = last.points.last() {
-                    if (prev.x - c.x).hypot(prev.y - c.y) < 0.025 {
-                        (prev.x, prev.y)
-                    } else {
-                        (c.x, c.y)
-                    }
-                } else {
-                    (c.x, c.y)
-                };
-                last.points.push(ClickPoint { t: ct, x: px, y: py });
+                last.points.push(ClickPoint {
+                    t: ct,
+                    x: c.x,
+                    y: c.y,
+                });
                 continue;
             }
         }
@@ -140,44 +335,46 @@ pub fn build_clusters(events: &[CursorEvent], cfg: &CameraConfig) -> Vec<ZoomClu
                 x: c.x,
                 y: c.y,
             }],
+            init_x: 0.5,
+            init_y: 0.5,
+            pans: Vec::new(),
         });
+    }
+
+    for idx in 0..clusters.len() {
+        let (init_x, init_y, pans) = build_stabilized_pans(&clusters[idx].points, &cfg);
+        clusters[idx].init_x = init_x;
+        clusters[idx].init_y = init_y;
+        if let Some(last_pan) = pans.last() {
+            let pan_end = last_pan.start + last_pan.dur;
+            let max_exit_start = if idx + 1 < clusters.len() {
+                (clusters[idx + 1].enter_start - cfg.zoom_out - 0.05)
+                    .max(clusters[idx].exit_start)
+            } else {
+                f64::INFINITY
+            };
+            clusters[idx].exit_start = clusters[idx]
+                .exit_start
+                .max(pan_end + 0.15)
+                .min(max_exit_start);
+            clusters[idx].exit_end = clusters[idx].exit_start + cfg.zoom_out;
+        }
+        clusters[idx].pans = pans;
     }
 
     clusters
 }
 
-/// Nội suy tâm mục tiêu liên tục C2 giữa các cú click trong cùng một cụm.
-/// Kẹp từng điểm click vào `[min_c, max_c]` TRƯỚC khi nội suy để pan không bị "đập tường" mép.
+/// Nội suy tâm mục tiêu liên tục C2 theo danh sách `PanStep` đã ổn định của cụm.
 fn cluster_target_at(cluster: &ZoomCluster, t: f64, cfg: &CameraConfig) -> (f64, f64) {
-    let pts = &cluster.points;
-    if pts.is_empty() {
-        return (0.5, 0.5);
-    }
     let min_c = 0.5 / cfg.zoom;
     let max_c = 1.0 - min_c;
-    let mut prev_x = pts[0].x.clamp(min_c, max_c);
-    let mut prev_y = pts[0].y.clamp(min_c, max_c);
-    let mut tx = prev_x;
-    let mut ty = prev_y;
-    let base_pan = (cfg.zoom_in * 0.90).clamp(0.65, 1.20);
-
-    for i in 1..pts.len() {
-        let cur_x = pts[i].x.clamp(min_c, max_c);
-        let cur_y = pts[i].y.clamp(min_c, max_c);
-        let dx = cur_x - prev_x;
-        let dy = cur_y - prev_y;
-        prev_x = cur_x;
-        prev_y = cur_y;
-        if dx.hypot(dy) < 1e-6 {
-            continue;
-        }
-        let gap = (pts[i].t - pts[i - 1].t).max(0.15);
-        let pan_dur = base_pan.min((gap * 0.90).max(0.45));
-        let pan_start = (pts[i].t - pan_dur * 0.45).max(pts[i - 1].t + 0.10);
-        let u = (t - pan_start) / pan_dur;
-        let w = smootherstep_01(u);
-        tx += dx * w;
-        ty += dy * w;
+    let mut tx = cluster.init_x;
+    let mut ty = cluster.init_y;
+    for p in &cluster.pans {
+        let w = smootherstep_01((t - p.start) / p.dur.max(0.05));
+        tx += p.dx * w;
+        ty += p.dy * w;
     }
     (tx.clamp(min_c, max_c), ty.clamp(min_c, max_c))
 }
@@ -949,6 +1146,69 @@ fn render_screen_parallel(
     });
 }
 
+/// Tính kích thước canvas và khung màn hình bên trong sao cho:
+/// - Không bao giờ méo hình (giữ đúng tỉ lệ `src_w / src_h`).
+/// - Nền gradient lấp đầy canvas theo tỉ lệ chọn (`Gốc`, `16:9`, `9:16`, `1:1`).
+/// - Mọi kích thước đều chẵn (tương thích `yuv420p` / H.264).
+/// - Với GIF: giới hạn độ phân giải hợp lý để dung lượng nhỏ mà chữ vẫn sắc nét.
+pub fn compute_layout(
+    src_w: u32,
+    src_h: u32,
+    padding_pct: f64,
+    aspect_ratio: AspectRatio,
+    format: ExportFormat,
+) -> (usize, usize, usize, usize, usize, usize) {
+    let is_gif = format == ExportFormat::Gif;
+    let pad_ratio = padding_pct.clamp(0.0, 12.0) / 100.0;
+    let src_ar = (src_w as f64) / (src_h.max(1) as f64);
+
+    match aspect_ratio {
+        AspectRatio::Original => {
+            let max_w = if is_gif { 720 } else { 1280 };
+            let inner_w = (src_w.min(max_w) & !1).max(320) as usize;
+            let inner_h = ((((inner_w as f64) / src_ar).round() as u32) & !1).max(180) as usize;
+            let pad_x = if pad_ratio > 0.001 {
+                (((inner_w as f64) * pad_ratio).round() as usize & !1).max(if is_gif { 8 } else { 12 })
+            } else {
+                0
+            };
+            let pad_y = if pad_ratio > 0.001 {
+                (((inner_h as f64) * pad_ratio).round() as usize & !1).max(if is_gif { 8 } else { 12 })
+            } else {
+                0
+            };
+            let canvas_w = (inner_w + pad_x * 2) & !1;
+            let canvas_h = (inner_h + pad_y * 2) & !1;
+            (canvas_w, canvas_h, pad_x, pad_y, inner_w, inner_h)
+        }
+        AspectRatio::Ratio16x9 | AspectRatio::Ratio9x16 | AspectRatio::Ratio1x1 => {
+            let (canvas_w, canvas_h): (usize, usize) = match (aspect_ratio, is_gif) {
+                (AspectRatio::Ratio16x9, false) => (1280, 720),
+                (AspectRatio::Ratio16x9, true) => (768, 432),
+                (AspectRatio::Ratio9x16, false) => (720, 1280),
+                (AspectRatio::Ratio9x16, true) => (432, 768),
+                (AspectRatio::Ratio1x1, false) => (1080, 1080),
+                (AspectRatio::Ratio1x1, true) => (640, 640),
+                _ => unreachable!(),
+            };
+            let margin_x = ((canvas_w as f64) * pad_ratio).round() as usize;
+            let margin_y = ((canvas_h as f64) * pad_ratio).round() as usize;
+            let avail_w = canvas_w.saturating_sub(margin_x * 2).max(160) as f64;
+            let avail_h = canvas_h.saturating_sub(margin_y * 2).max(160) as f64;
+            let (fit_w, fit_h) = if avail_w / avail_h > src_ar {
+                (avail_h * src_ar, avail_h)
+            } else {
+                (avail_w, avail_w / src_ar)
+            };
+            let inner_w = ((fit_w.round() as usize) & !1).clamp(160, canvas_w);
+            let inner_h = ((fit_h.round() as usize) & !1).clamp(120, canvas_h);
+            let pad_x = (canvas_w - inner_w) / 2;
+            let pad_y = (canvas_h - inner_h) / 2;
+            (canvas_w, canvas_h, pad_x, pad_y, inner_w, inner_h)
+        }
+    }
+}
+
 pub fn run_export(
     ffmpeg: &Path,
     work_dir: &Path,
@@ -960,41 +1220,64 @@ pub fn run_export(
         return Err(format!("Không thấy file video: {input_path}"));
     }
 
+    let (src_w, src_h, probed_dur, avg_fps, tbr) = probe_video(ffmpeg, &input_path);
+
+    // Chuẩn hóa khoảng cắt đầu/cuối (trim in/out).
+    let mut trim_start = opts.trim_start.unwrap_or(0.0).max(0.0);
+    if probed_dur > 0.25 {
+        trim_start = trim_start.min((probed_dur - 0.15).max(0.0));
+    }
+    let trim_end: Option<f64> = opts.trim_end.map(|v| {
+        if probed_dur > 0.25 {
+            v.clamp(trim_start + 0.15, probed_dur)
+        } else {
+            v.max(trim_start + 0.15)
+        }
+    });
+    let clip_dur: Option<f64> = trim_end.map(|te| (te - trim_start).max(0.15));
+
     let mut moves = events;
     moves.sort_by_key(|e| e.t);
-    let clicks: Vec<&CursorEvent> = moves.iter().filter(|e| e.kind == "click").collect();
+    // Lọc click nằm trong đoạn cắt để cụm camera không bị kéo về các click đã cắt bỏ.
+    let active_events: Vec<CursorEvent> = moves
+        .iter()
+        .filter(|e| {
+            if e.kind != "click" {
+                return true;
+            }
+            let ct = e.t as f64 / 1000.0;
+            ct >= trim_start - 0.001 && trim_end.map(|te| ct <= te + 0.001).unwrap_or(true)
+        })
+        .cloned()
+        .collect();
+    let clicks: Vec<&CursorEvent> = active_events
+        .iter()
+        .filter(|e| e.kind == "click")
+        .collect();
     let cam_cfg = opts.camera.sanitized();
-    let clusters = build_clusters(&moves, &cam_cfg);
+    let clusters = build_clusters(&active_events, &cam_cfg);
     let smoothing = opts.smoothing.clamp(0.0, 1.0);
 
-    let (src_w, src_h, _probed_dur, avg_fps, tbr) = probe_video(ffmpeg, &input_path);
-    // Xuất 60fps nếu nguồn đủ mượt (ScreenCaptureKit tbr=60 hoặc nguồn >= 48fps).
-    let export_fps: u32 = if avg_fps >= 48.0 || tbr >= 50.0 {
+    let is_gif = opts.format == ExportFormat::Gif;
+    // MP4: 60fps nếu nguồn đủ mượt; GIF: 15fps tối ưu độ mượt và dung lượng.
+    let export_fps: u32 = if is_gif {
+        15
+    } else if avg_fps >= 48.0 || tbr >= 50.0 {
         60
     } else {
         30
     };
 
-    // Kích thước khung video bên trong tối đa 1280px (số chẵn) giữ nguyên tỉ lệ gốc.
-    let inner_w = (src_w.min(1280) & !1).max(320) as usize;
-    let inner_h =
-        ((((inner_w as f64) * (src_h as f64) / (src_w as f64)).round() as u32) & !1).max(180)
-            as usize;
-
-    let pad_ratio = (opts.padding_pct.clamp(0.0, 12.0)) / 100.0;
-    let pad_x = if pad_ratio > 0.001 {
-        (((inner_w as f64) * pad_ratio).round() as usize & !1).max(12)
-    } else {
-        0
-    };
-    let pad_y = if pad_ratio > 0.001 {
-        (((inner_h as f64) * pad_ratio).round() as usize & !1).max(12)
-    } else {
-        0
-    };
-    let canvas_w = (inner_w + pad_x * 2) & !1;
-    let canvas_h = (inner_h + pad_y * 2) & !1;
-    let radius = opts.border_radius.clamp(0.0, 32.0);
+    let (canvas_w, canvas_h, pad_x, pad_y, inner_w, inner_h) = compute_layout(
+        src_w,
+        src_h,
+        opts.padding_pct,
+        opts.aspect_ratio,
+        opts.format,
+    );
+    let ui_scale = (inner_w as f64 / 1280.0).clamp(0.45, 1.0);
+    let radius = (opts.border_radius.clamp(0.0, 32.0) * ui_scale)
+        .min((inner_w.min(inner_h) as f64) * 0.25);
 
     // Giải mã ở độ phân giải đủ nét khi zoom tối đa (tối đa 2x inner_w và không vượt nguồn gốc).
     let dec_w = if !clusters.is_empty() && cam_cfg.zoom > 1.01 {
@@ -1029,27 +1312,40 @@ pub fn run_export(
     let out_stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs();
-    let out_path = work_dir.join(format!("xuat-{out_stamp}.mp4"));
+        .as_millis();
+    let ext = if is_gif { "gif" } else { "mp4" };
+    let out_path = work_dir.join(format!("xuat-{out_stamp}.{ext}"));
 
-    // 1. FFmpeg decoder: giải mã nguồn gốc -> RGB24 tại `dec_w x dec_h @ export_fps`.
+    // 1. FFmpeg decoder: giải mã đoạn video (có trim chính xác theo frame) -> RGB24.
     let vf_dec = format!("fps={export_fps},scale={dec_w}:{dec_h}:flags=bicubic");
+    let mut dec_args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-i".into(),
+        input_path.clone(),
+    ];
+    if trim_start > 0.001 {
+        dec_args.push("-ss".into());
+        dec_args.push(format!("{trim_start:.4}"));
+    }
+    if let Some(d) = clip_dur {
+        dec_args.push("-t".into());
+        dec_args.push(format!("{d:.4}"));
+    }
+    dec_args.extend([
+        "-an".into(),
+        "-vf".into(),
+        vf_dec,
+        "-f".into(),
+        "rawvideo".into(),
+        "-pix_fmt".into(),
+        "rgb24".into(),
+        "pipe:1".into(),
+    ]);
+
     let mut decoder = Command::new(ffmpeg)
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-i",
-            &input_path,
-            "-an",
-            "-vf",
-            &vf_dec,
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgb24",
-            "pipe:1",
-        ])
+        .args(&dec_args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1069,45 +1365,68 @@ pub fn run_export(
         s
     });
 
-    // 2. FFmpeg encoder: nhận RGB24 từ pipe -> H.264 MP4 + giữ audio gốc nếu có.
+    // 2. FFmpeg encoder:
+    // - MP4: H.264 + giữ âm thanh gốc đã cắt đồng bộ nếu có.
+    // - GIF: palettegen + paletteuse chất lượng cao (sierra2_4a, diff_mode=rectangle).
+    let mut enc_args: Vec<String> = vec![
+        "-y".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-f".into(),
+        "rawvideo".into(),
+        "-pix_fmt".into(),
+        "rgb24".into(),
+        "-s".into(),
+        format!("{canvas_w}x{canvas_h}"),
+        "-r".into(),
+        export_fps.to_string(),
+        "-i".into(),
+        "pipe:0".into(),
+    ];
+    if is_gif {
+        enc_args.extend([
+            "-filter_complex".into(),
+            "[0:v]split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=diff[p];[s1][p]paletteuse=dither=sierra2_4a:diff_mode=rectangle".into(),
+            "-loop".into(),
+            "0".into(),
+        ]);
+    } else {
+        if trim_start > 0.001 {
+            enc_args.push("-ss".into());
+            enc_args.push(format!("{trim_start:.4}"));
+        }
+        if let Some(d) = clip_dur {
+            enc_args.push("-t".into());
+            enc_args.push(format!("{d:.4}"));
+        }
+        enc_args.extend([
+            "-i".into(),
+            input_path.clone(),
+            "-map".into(),
+            "0:v:0".into(),
+            "-map".into(),
+            "1:a?".into(),
+            "-c:v".into(),
+            "libx264".into(),
+            "-preset".into(),
+            "veryfast".into(),
+            "-crf".into(),
+            "19".into(),
+            "-pix_fmt".into(),
+            "yuv420p".into(),
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            "192k".into(),
+            "-movflags".into(),
+            "+faststart".into(),
+            "-shortest".into(),
+        ]);
+    }
+
     let mut encoder = Command::new(ffmpeg)
-        .args([
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgb24",
-            "-s",
-            &format!("{canvas_w}x{canvas_h}"),
-            "-r",
-            &export_fps.to_string(),
-            "-i",
-            "pipe:0",
-            "-i",
-            &input_path,
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a?",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "19",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
-            "-movflags",
-            "+faststart",
-            "-shortest",
-        ])
+        .args(&enc_args)
         .arg(&out_path)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -1154,7 +1473,8 @@ pub fn run_export(
         .map(|n| n.get())
         .unwrap_or(4)
         .clamp(2, 12);
-    let cur_base_px = ((inner_w as f64) * 0.0235).clamp(24.0, 36.0);
+    let cur_base_px = ((inner_w as f64) * 0.0235).clamp(16.0, 36.0);
+    let highlight_scaled = (opts.highlight as f64) * ui_scale;
 
     let src_frame_bytes = dec_w * dec_h * 3;
     let mut src_buf = vec![0u8; src_frame_bytes];
@@ -1176,7 +1496,7 @@ pub fn run_export(
             Err(_) => break,
         };
 
-        let t = (frame_idx as f64) / (export_fps as f64);
+        let t = trim_start + (frame_idx as f64) / (export_fps as f64);
         let cam = camera_at(&clusters, t, &cam_cfg);
 
         // 1. Sub-pixel bilinear zoom/pan + nền gradient + bóng đổ + mặt nạ bo góc.
@@ -1206,7 +1526,7 @@ pub fn run_export(
                 let p = dt / RIPPLE_DURATION;
                 let ease = 1.0 - (1.0 - p).powi(3);
                 let fade = (1.0 - p).powf(1.35);
-                let diameter = (opts.highlight as f64) * (0.35 + 1.0 * ease);
+                let diameter = highlight_scaled * (0.35 + 1.0 * ease);
                 let fx = 0.5 + (c.x - cam.cx_eff) * cam.scale;
                 let fy = 0.5 + (c.y - cam.cy_eff) * cam.scale;
                 let cx_px = pad_x as f64 + fx * inner_w as f64;
