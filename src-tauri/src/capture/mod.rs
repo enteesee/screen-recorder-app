@@ -1,6 +1,6 @@
 //! Lõi capture tách theo hệ điều hành.
-//! macOS: FFmpeg avfoundation (đường ScreenCaptureKit là bước nâng cấp sau).
-//! Windows: Windows Graphics Capture + Raw Input (module riêng, build trên máy Windows).
+//! macOS: ScreenCaptureKit (helper `sck-record`).
+//! Windows: Windows Graphics Capture + Direct3D11 + Media Foundation SinkWriter.
 
 #[cfg(target_os = "macos")]
 pub mod macos;

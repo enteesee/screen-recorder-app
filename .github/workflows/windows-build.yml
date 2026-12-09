@@ -1,8 +1,7 @@
-# LƯU Ý:
-# Module capture cho Windows (`src-tauri/src/capture/windows.rs`) hiện mới là
-# stub kiến trúc, chưa triển khai Windows Graphics Capture / Raw Input / WASAPI.
-# Do đó workflow này chỉ xác nhận bản Windows biên dịch và đóng gói được bộ cài
-# NSIS (.exe); ứng dụng trên Windows hiện chưa quay màn hình thật được.
+# Module capture cho Windows (`src-tauri/src/capture/windows.rs`) triển khai
+# Windows Graphics Capture (Direct3D11) + Media Foundation H.264 SinkWriter +
+# Win32 cursor/click polling (WASAPI loopback để TODO).
+# Workflow này biên dịch và đóng gói bộ cài NSIS (.exe) trên windows-latest.
 
 name: Windows Build (NSIS)
 

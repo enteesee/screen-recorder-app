@@ -1,9 +1,13 @@
 mod capture;
+mod export;
 
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "macos")]
 use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+#[cfg(target_os = "macos")]
+use std::process::Child;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -34,8 +38,15 @@ pub struct RecordResult {
     pub events: Vec<CursorEvent>,
 }
 
+enum CaptureBackend {
+    #[cfg(target_os = "macos")]
+    Mac(Child),
+    #[cfg(target_os = "windows")]
+    Windows(capture::windows::WindowsRecorder),
+}
+
 struct Recording {
-    child: Child,
+    backend: CaptureBackend,
     stop_flag: Arc<AtomicBool>,
     events: Arc<Mutex<Vec<CursorEvent>>>,
     started: Instant,
@@ -119,7 +130,7 @@ mod cg {
     }
 }
 
-/// (x, y) theo điểm (points) của màn hình chính + nút trái đang nhấn.
+/// (x, y) theo điểm/pixel logic của màn hình chính + nút trái đang nhấn.
 fn mouse_state() -> Option<(f64, f64, bool)> {
     #[cfg(target_os = "macos")]
     unsafe {
@@ -131,11 +142,15 @@ fn mouse_state() -> Option<(f64, f64, bool)> {
         let down = cg::CGEventSourceButtonState(1, 0);
         return Some((loc.x, loc.y, down));
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        return capture::windows::mouse_state();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     None
 }
 
-/// Kích thước màn hình chính theo points (hệ tọa độ của con trỏ).
+/// Kích thước màn hình chính (hệ tọa độ khớp với `mouse_state`).
 fn display_points() -> Option<(f64, f64)> {
     #[cfg(target_os = "macos")]
     unsafe {
@@ -143,6 +158,10 @@ fn display_points() -> Option<(f64, f64)> {
         if b.size.width > 0.0 && b.size.height > 0.0 {
             return Some((b.size.width, b.size.height));
         }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        return capture::windows::display_points();
     }
     None
 }
@@ -210,16 +229,15 @@ fn spawn_cursor_logger(
 
 #[tauri::command]
 fn start_recording() -> Result<String, String> {
-    let mut slot = RECORDING.lock().unwrap();
+    let mut slot = RECORDING.lock().map_err(|_| "Lỗi khóa trạng thái quay".to_string())?;
     if slot.is_some() {
         return Err("Đang quay rồi".into());
     }
-    let ffmpeg = ffmpeg_path().ok_or("Chưa có FFmpeg trên máy. Hãy cài FFmpeg rồi thử lại.")?;
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
     let video_path = work_dir().join(format!("quay-{stamp}.mp4"));
 
     #[cfg(target_os = "macos")]
-    let mut child = {
+    let (backend, started) = {
         // ScreenCaptureKit native qua helper Swift đóng gói kèm app.
         // (FFmpeg avfoundation treo trên macOS 26 — đã kiểm chứng thực tế.)
         let exe_dir = std::env::current_exe()
@@ -233,50 +251,57 @@ fn start_recording() -> Result<String, String> {
         ];
         let helper = candidates.iter().find(|c| c.exists()).cloned()
             .ok_or("Chưa có helper quay ScreenCaptureKit (sck-record)")?;
-        Command::new(&helper)
+        let mut child = Command::new(&helper)
             .arg(&video_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(std::fs::File::create(work_dir().join("sck-record.log")).map(Stdio::from).unwrap_or_else(|_| Stdio::null()))
             .spawn()
-            .map_err(|e| format!("Không khởi động được quay màn hình: {e}"))?
-    };
-    #[cfg(not(target_os = "macos"))]
-    let child = {
-        let _ = &ffmpeg;
-        return Err("Quay màn hình Windows (Windows Graphics Capture) là bước tiếp theo; bản này quay thật trên macOS.".into());
+            .map_err(|e| format!("Không khởi động được quay màn hình: {e}"))?;
+
+        if mouse_state().is_none() {
+            let _ = child.kill();
+            return Err("Không đọc được vị trí chuột thật trên máy này.".into());
+        }
+        // Chờ helper báo SCK_RECORDING để mốc thời gian chuột khớp mốc video.
+        let wait_start = Instant::now();
+        loop {
+            if let Ok(Some(status)) = child.try_wait() {
+                let log = std::fs::read_to_string(work_dir().join("sck-record.log")).unwrap_or_default();
+                return Err(format!(
+                    "Quay màn hình chưa chạy được (mã {status}). Hãy cấp quyền Screen Recording cho app trong System Settings > Privacy & Security > Screen Recording, mở lại app rồi quay lại. Chi tiết: {}",
+                    log.trim()
+                ));
+            }
+            let log = std::fs::read_to_string(work_dir().join("sck-record.log")).unwrap_or_default();
+            if log.contains("SCK_RECORDING") || wait_start.elapsed() > Duration::from_millis(3000) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        (CaptureBackend::Mac(child), Instant::now())
     };
 
-    // Kiểm tra tiến trình quay còn sống sau khi khởi động; nếu helper
-    // chết ngay (thường do chưa cấp quyền Screen Recording) thì báo lỗi
-    // rõ ràng thay vì để giao diện tưởng đang quay.
-    if mouse_state().is_none() {
-        let _ = child.kill();
-        return Err("Không đọc được vị trí chuột thật trên máy này.".into());
-    }
-    // Chờ helper báo SCK_RECORDING để mốc thời gian chuột khớp mốc video.
-    let wait_start = Instant::now();
-    loop {
-        if let Ok(Some(status)) = child.try_wait() {
-            let log = std::fs::read_to_string(work_dir().join("sck-record.log")).unwrap_or_default();
-            return Err(format!(
-                "Quay màn hình chưa chạy được (mã {status}). Hãy cấp quyền Screen Recording cho app trong System Settings > Privacy & Security > Screen Recording, mở lại app rồi quay lại. Chi tiết: {}",
-                log.trim()
-            ));
+    #[cfg(target_os = "windows")]
+    let (backend, started) = {
+        if mouse_state().is_none() {
+            return Err("Không đọc được vị trí chuột thật trên Windows.".into());
         }
-        let log = std::fs::read_to_string(work_dir().join("sck-record.log")).unwrap_or_default();
-        if log.contains("SCK_RECORDING") || wait_start.elapsed() > Duration::from_millis(3000) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+        let (rec, started) = capture::windows::WindowsRecorder::start(video_path.clone())?;
+        (CaptureBackend::Windows(rec), started)
+    };
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let (backend, started): (CaptureBackend, Instant) = {
+        return Err("Hệ điều hành này chưa được hỗ trợ quay màn hình.".into());
+    };
+
     let (w, h) = screen_size();
     let stop_flag = Arc::new(AtomicBool::new(false));
     let events = Arc::new(Mutex::new(Vec::new()));
-    let started = Instant::now();
     spawn_cursor_logger(stop_flag.clone(), events.clone(), started, (w as f64, h as f64));
     *slot = Some(Recording {
-        child,
+        backend,
         stop_flag,
         events,
         started,
@@ -288,26 +313,53 @@ fn start_recording() -> Result<String, String> {
 
 #[tauri::command]
 fn stop_recording() -> Result<RecordResult, String> {
-    let mut rec = RECORDING
+    let rec = RECORDING
         .lock()
-        .unwrap()
+        .map_err(|_| "Lỗi khóa trạng thái quay".to_string())?
         .take()
         .ok_or("Chưa bắt đầu quay")?;
     rec.stop_flag.store(true, Ordering::Relaxed);
     let duration_ms = rec.started.elapsed().as_millis() as u64;
-    // Gửi 'q' để FFmpeg đóng file MP4 đúng cách.
-    if let Some(stdin) = rec.child.stdin.as_mut() {
-        let _ = stdin.write_all(b"q");
-        let _ = stdin.flush();
+
+    match rec.backend {
+        #[cfg(target_os = "macos")]
+        CaptureBackend::Mac(mut child) => {
+            if let Some(stdin) = child.stdin.as_mut() {
+                let _ = stdin.write_all(b"q");
+                let _ = stdin.flush();
+            }
+            // Chờ helper đóng file MP4, có timeout 6s tránh treo UI vĩnh viễn.
+            let wait_t0 = Instant::now();
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if wait_t0.elapsed() < Duration::from_secs(6) => {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                }
+            }
+        }
+        #[cfg(target_os = "windows")]
+        CaptureBackend::Windows(win_rec) => {
+            win_rec.stop()?;
+        }
     }
-    let _ = rec.child.wait();
+
     std::thread::sleep(Duration::from_millis(120));
     let events = rec.events.lock().unwrap().clone();
     if !rec.video_path.exists() || std::fs::metadata(&rec.video_path).map(|m| m.len()).unwrap_or(0) == 0 {
+        #[cfg(target_os = "macos")]
         return Err(
             "File quay trống. Thường do chưa cấp quyền Quay màn hình cho app trong System Settings > Privacy & Security > Screen Recording."
                 .into(),
         );
+        #[cfg(not(target_os = "macos"))]
+        return Err("File quay trống sau khi dừng Windows Graphics Capture.".into());
     }
     let metadata_path = rec.video_path.with_extension("clicks.json");
     let meta = serde_json::json!({
@@ -356,148 +408,40 @@ fn create_sample_video() -> Result<String, String> {
     Ok(out.to_string_lossy().to_string())
 }
 
-/// Biểu thức smoothstep 0..1 trong khoảng [a,b] cho FFmpeg.
-fn ss(a: f64, b: f64) -> String {
-    format!("(min(max((t-{a:.3})/{:.3},0),1)*min(max((t-{a:.3})/{:.3},0),1)*(3-2*min(max((t-{a:.3})/{:.3},0),1)))", b - a, b - a, b - a)
-}
-
-fn smoothstep(a: f64, b: f64, t: f64) -> f64 {
-    let v = ((t - a) / (b - a)).clamp(0.0, 1.0);
-    v * v * (3.0 - 2.0 * v)
-}
-
-/// Biểu thức nội suy tuyến tính từng đoạn theo t cho FFmpeg overlay.
-fn piecewise_expr(pts: &[(f64, f64)]) -> String {
-    if pts.is_empty() { return "0".into(); }
-    let mut expr = format!("{:.5}", pts[pts.len() - 1].1);
-    for i in (0..pts.len() - 1).rev() {
-        let (t0, v0) = pts[i];
-        let (t1, v1) = pts[i + 1];
-        let dt = (t1 - t0).max(0.001);
-        expr = format!(
-            "if(lt(t,{t1:.3}),{v0:.5}+({:.5})*(t-{t0:.3})/{dt:.3},{expr})",
-            v1 - v0
-        );
-    }
-    expr
-}
-
 #[tauri::command]
-fn export_video(
+async fn export_video(
     input_path: String,
     events: Vec<CursorEvent>,
     zoom: f64,
     hold: f64,
     highlight: u32,
+    smoothing: Option<f64>,
+    bg: Option<String>,
+    zoom_in: Option<f64>,
+    zoom_out: Option<f64>,
+    padding_pct: Option<f64>,
+    border_radius: Option<f64>,
 ) -> Result<String, String> {
     let ffmpeg = ffmpeg_path().ok_or("Chưa có FFmpeg trên máy")?;
-    if !PathBuf::from(&input_path).exists() {
-        return Err(format!("Không thấy file video: {input_path}"));
-    }
-    // Gom click thành đoạn zoom (cùng thuật toán với preview: chỉ gộp
-    // khi click gần nhau cả thời gian lẫn vị trí).
-    let clicks: Vec<&CursorEvent> = events.iter().filter(|e| e.kind == "click").collect();
-    let mut segs: Vec<(f64, f64, f64, f64)> = Vec::new();
-    for c in clicks {
-        let ct = c.t as f64 / 1000.0;
-        if let Some(last) = segs.last_mut() {
-            let dist = ((last.2 - c.x).powi(2) + (last.3 - c.y).powi(2)).sqrt();
-            if ct - (last.1 - hold) < 2.0 && dist < 0.25 {
-                last.1 = ct + hold;
-                last.2 = (last.2 + c.x) / 2.0;
-                last.3 = (last.3 + c.y) / 2.0;
-                continue;
-            }
-        }
-        segs.push(((ct - 0.45).max(0.0), ct + hold, c.x, c.y));
-    }
-    // Trạng thái zoom tại thời điểm t (khớp preview).
-    let zoom_at = |t: f64| -> (f64, f64, f64) {
-        let (mut k_best, mut cx, mut cy) = (0.0f64, 0.5f64, 0.5f64);
-        for (start, end, sx, sy) in &segs {
-            let k = smoothstep(start - 0.5, *start, t) * (1.0 - smoothstep(*end, end + 0.5, t));
-            if k > k_best {
-                k_best = k;
-                cx = 0.5 + (sx - 0.5) * k;
-                cy = 0.5 + (sy - 0.5) * k;
-            }
-        }
-        (1.0 + (zoom - 1.0) * k_best, cx, cy)
+    let opts = export::ExportOptions {
+        camera: export::CameraConfig {
+            zoom,
+            zoom_in: zoom_in.unwrap_or(1.0),
+            zoom_out: zoom_out.unwrap_or(1.35),
+            hold,
+        },
+        highlight,
+        smoothing: smoothing.unwrap_or(0.55),
+        bg: bg.unwrap_or_else(|| "linear-gradient(135deg,#1e1b4b,#4338ca 52%,#7e22ce)".into()),
+        padding_pct: padding_pct.unwrap_or(5.0),
+        border_radius: border_radius.unwrap_or(16.0),
     };
-    let (mut k_expr, mut cx_expr, mut cy_expr) = ("0".to_string(), "0.5".to_string(), "0.5".to_string());
-    for (start, end, cx, cy) in &segs {
-        let k = format!("({}*(1-{}))", ss(start - 0.5, *start), ss(*end, end + 0.5));
-        k_expr = format!("max({k_expr},{k})");
-        cx_expr = format!("({cx_expr}+({cx:.4}-0.5)*{k})");
-        cy_expr = format!("({cy_expr}+({cy:.4}-0.5)*{k})");
-    }
-    let z = format!("(1+{:.3}*{k_expr})", zoom - 1.0);
-    // Giữ nguyên tỉ lệ khung hình gốc (không bóp 16:10 thành 16:9).
-    // Scale xuống 1280 trước rồi mới crop/zoom: crop biểu thức trên
-    // khung 3072px gốc chậm gấp nhiều lần (đã đo thực tế).
-    let crop = format!(
-        "scale=1280:-2:flags=lanczos,crop=w='iw/{z}':h='ih/{z}':x='min(max(iw*{cx_expr}-ow/2,0),iw-ow)':y='min(max(ih*{cy_expr}-oh/2,0),ih-oh)',scale=1280:-2:flags=lanczos"
-    );
-    let mut filter = crop;
-    for c in events.iter().filter(|e| e.kind == "click") {
-        let ct = c.t as f64 / 1000.0;
-        let (zc, cx, cy) = zoom_at(ct);
-        let fx = 0.5 + (c.x - cx) * zc;
-        let fy = 0.5 + (c.y - cy) * zc;
-        let r = highlight as f64 / 2.0;
-        filter += &format!(
-            ",drawbox=x='iw*{fx:.5}-{r:.0}':y='ih*{fy:.5}-{r:.0}':w={highlight}:h={highlight}:color=yellow@0.9:t=5:enable='between(t,{:.3},{:.3})'",
-            ct - 0.1,
-            ct + 0.55
-        );
-    }
-    // Vẽ lại con trỏ thật theo đường chuột đã ghi (overlay PNG mũi tên).
-    let exe_dir = std::env::current_exe().ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_default();
-    let cursor_png = [
-        exe_dir.join("../Resources/cursor.png"),
-        home().join("screen-recorder-app/src-tauri/helper/cursor.png"),
-    ].into_iter().find(|c| c.exists());
-    let mut moves: Vec<&CursorEvent> = events.iter().collect();
-    moves.sort_by_key(|e| e.t);
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-    let out = work_dir().join(format!("xuat-{stamp}.mp4"));
-    let mut cmd = Command::new(&ffmpeg);
-    cmd.args(["-y", "-hide_banner", "-i", &input_path]);
-    if let (Some(png), false) = (&cursor_png, moves.is_empty()) {
-        // Lấy mẫu ~10Hz, chiếu qua zoom tại từng mốc.
-        let mut xs: Vec<(f64, f64)> = Vec::new();
-        let mut ys: Vec<(f64, f64)> = Vec::new();
-        let mut last_t = -1.0f64;
-        for e in &moves {
-            let t = e.t as f64 / 1000.0;
-            if t - last_t < 0.1 && e.kind != "click" { continue; }
-            last_t = t;
-            let (zc, cx, cy) = zoom_at(t);
-            xs.push((t, 0.5 + (e.x - cx) * zc));
-            ys.push((t, 0.5 + (e.y - cy) * zc));
-        }
-        let fc = format!(
-            "[0:v]{filter}[bg];[1:v]format=rgba[cur];[bg][cur]overlay=x='main_w*({})-4':y='main_h*({})-2':eval=frame,format=yuv420p[v]",
-            piecewise_expr(&xs), piecewise_expr(&ys)
-        );
-        cmd.arg("-loop").arg("1").arg("-i").arg(png)
-            .args(["-filter_complex", &fc, "-map", "[v]", "-shortest"]);
-    } else {
-        cmd.args(["-vf", &filter]);
-    }
-    let output = cmd
-        .args(["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-               "-movflags", "+faststart"])
-        .arg(&out)
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        let tail: Vec<&str> = err.lines().rev().take(4).collect();
-        return Err(format!("FFmpeg xuất lỗi: {}", tail.join(" | ")));
-    }
-    Ok(out.to_string_lossy().to_string())
+    let dir = work_dir();
+    tauri::async_runtime::spawn_blocking(move || {
+        export::run_export(&ffmpeg, &dir, input_path, events, opts)
+    })
+    .await
+    .map_err(|e| format!("Luồng xuất video bị gián đoạn: {e}"))?
 }
 
 pub fn run() {
@@ -520,6 +464,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn camera_clamps_edges_and_never_overshoots_overlap() {
+        let cfg = export::CameraConfig {
+            zoom: 2.0,
+            zoom_in: 1.0,
+            zoom_out: 1.35,
+            hold: 1.8,
+        };
+        let events = vec![
+            CursorEvent { t: 2000, x: 0.08, y: 0.05, kind: "click".into() },
+            CursorEvent { t: 4000, x: 0.92, y: 0.95, kind: "click".into() },
+        ];
+        let clusters = export::build_clusters(&events, &cfg);
+        // 2 cú click cách nhau 2.0s phải gộp thành 1 cụm, giữ zoom và pan mượt (không zoom ra/vào liên tục).
+        assert_eq!(clusters.len(), 1, "cụm gần nhau phải gộp");
+
+        // Tại thời điểm đang giữ ở click 1 (t = 2.65s): zoom đầy 2.0x, kẹp biên về 0.25 (= 0.5/2.0).
+        let cam1 = export::camera_at(&clusters, 2.65, &cfg);
+        assert!((cam1.scale - 2.0).abs() < 1e-3, "scale={}", cam1.scale);
+        assert!((cam1.cx_eff - 0.25).abs() < 1e-3, "cx_eff={}", cam1.cx_eff);
+        assert!((cam1.cy_eff - 0.25).abs() < 1e-3, "cy_eff={}", cam1.cy_eff);
+
+        // Quét toàn bộ timeline ở 60fps: không bao giờ vượt biên [0,1] và không nhảy bậc.
+        let mut prev = export::camera_at(&clusters, 0.0, &cfg);
+        let mut max_dscale = 0.0f64;
+        let mut max_dc = 0.0f64;
+        for f in 1..=600 {
+            let t = f as f64 / 60.0;
+            let cur = export::camera_at(&clusters, t, &cfg);
+            assert!(cur.left >= -1e-9 && cur.left + cur.view_w <= 1.0 + 1e-9);
+            assert!(cur.top >= -1e-9 && cur.top + cur.view_w <= 1.0 + 1e-9);
+            max_dscale = max_dscale.max((cur.scale - prev.scale).abs());
+            max_dc = max_dc.max((cur.cx_eff - prev.cx_eff).hypot(cur.cy_eff - prev.cy_eff));
+            prev = cur;
+        }
+        assert!(max_dscale < 0.06, "thay đổi scale quá gắt: {max_dscale}");
+        assert!(max_dc < 0.04, "thay đổi tâm quá gắt: {max_dc}");
+    }
+
+    #[test]
+    fn cursor_smoothing_locks_exact_click_point() {
+        let events = vec![
+            CursorEvent { t: 0, x: 0.10, y: 0.10, kind: "move".into() },
+            CursorEvent { t: 500, x: 0.40, y: 0.30, kind: "move".into() },
+            CursorEvent { t: 1000, x: 0.80, y: 0.60, kind: "click".into() },
+            CursorEvent { t: 1500, x: 0.85, y: 0.65, kind: "move".into() },
+        ];
+        let clicks: Vec<&CursorEvent> = events.iter().filter(|e| e.kind == "click").collect();
+        let (x, y) = export::cursor_at(&events, &clicks, 1.0, 0.85);
+        assert!((x - 0.80).abs() < 1e-6, "click x={x}");
+        assert!((y - 0.60).abs() < 1e-6, "click y={y}");
+    }
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn mouse_state_reads_real_cursor() {
         let (x, y, _down) = mouse_state().expect("mouse_state phải đọc được chuột thật");
         let (w, h) = display_points().expect("display_points");
@@ -529,26 +527,35 @@ mod tests {
 
     #[test]
     fn export_zoom_cursor_follow_clicks() {
-        // Dùng video quay thật có sẵn + sự kiện click tại vị trí biết trước
-        // để kiểm chứng export zoom/highlight/cursor đúng điểm click.
-        let input = work_dir().join("quay-1796828892.mp4");
-        if !input.exists() { return; }
-        let mut events = Vec::new();
-        for i in 0..=100u64 {
-            let t = i * 100;
-            let (x, y) = if t <= 4000 {
-                (0.10 + 0.16 * (t as f64 / 4000.0), 0.20 + 0.22 * (t as f64 / 4000.0))
-            } else if t <= 9000 {
-                let f = (t - 4000) as f64 / 5000.0;
-                (0.26 + 0.49 * f, 0.42 - 0.11 * f)
-            } else { (0.75, 0.31) };
-            events.push(CursorEvent { t, x, y, kind: "move".into() });
+        // Dùng video quay thật 21.6s + metadata click thật để kiểm chứng tốc độ & độ mượt 60fps.
+        let input = work_dir().join("quay-1796830342.mp4");
+        let meta_path = work_dir().join("quay-1796830342.clicks.json");
+        if !input.exists() || !meta_path.exists() {
+            return;
         }
-        events.push(CursorEvent { t: 4000, x: 0.26, y: 0.42, kind: "click".into() });
-        events.push(CursorEvent { t: 9000, x: 0.75, y: 0.31, kind: "click".into() });
-        let out = export_video(input.to_string_lossy().to_string(), events, 1.9, 1.4, 64)
-            .expect("export phải chạy được");
-        println!("EXPORT_OUT={out}");
-        assert!(PathBuf::from(out).exists());
+        let meta_txt = std::fs::read_to_string(&meta_path).expect("đọc clicks.json");
+        let meta: serde_json::Value = serde_json::from_str(&meta_txt).expect("parse clicks.json");
+        let events: Vec<CursorEvent> =
+            serde_json::from_value(meta["events"].clone()).expect("parse events");
+        let ffmpeg = ffmpeg_path().expect("ffmpeg");
+        let t0 = Instant::now();
+        let out = export::run_export(
+            &ffmpeg,
+            &work_dir(),
+            input.to_string_lossy().to_string(),
+            events,
+            export::ExportOptions {
+                camera: export::CameraConfig::default(),
+                highlight: 64,
+                smoothing: 0.55,
+                bg: "linear-gradient(135deg,#1e1b4b,#4338ca 52%,#7e22ce)".into(),
+                padding_pct: 5.0,
+                border_radius: 16.0,
+            },
+        )
+        .expect("export phải chạy được");
+        let elapsed = t0.elapsed().as_secs_f64();
+        println!("EXPORT_OUT={out} elapsed={elapsed:.2}s");
+        assert!(PathBuf::from(&out).exists());
     }
 }

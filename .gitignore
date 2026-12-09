@@ -7,3 +7,10 @@ recordings/
 *.mov
 .DS_Store
 src-tauri/helper/sck-record
+
+.env
+.env.*
+*.p12
+*.pem
+*.key
+*.keychain-db

@@ -1,10 +1,10 @@
-//! Capture macOS qua FFmpeg avfoundation.
+//! Capture macOS qua ScreenCaptureKit native (helper `sck-record`).
 //! Cần quyền Screen Recording cho app (System Settings > Privacy & Security).
-//! Nâng cấp sau: ScreenCaptureKit native để lấy frame GPU + audio hệ thống.
 
-pub const BACKEND: &str = "macos-avfoundation";
+pub const BACKEND: &str = "macos-screencapturekit";
 
 /// Tìm chỉ số thiết bị "Capture screen" trong danh sách avfoundation.
+#[allow(dead_code)]
 pub fn parse_screen_device(list_output: &str) -> Option<String> {
     for line in list_output.lines() {
         if line.to_lowercase().contains("capture screen") {
