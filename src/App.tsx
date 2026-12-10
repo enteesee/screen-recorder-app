@@ -5,23 +5,30 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as openDialog, save as saveDialog, ask as askDialog } from "@tauri-apps/plugin-dialog";
 import {
   canonicalProject,
+  clampSpeed,
   cutAt,
+  effectiveSpeedAt,
   keptSegments,
   normalizeCutRanges,
   normalizeProject,
+  normalizeSpeedSegments,
   outputDuration,
   parseProject,
   projectNameFromPath,
   serializeProject,
+  sourceToOutputClamped,
   type ProjectBlurRegion,
   type ProjectCutRange,
   type ProjectEditorState,
   type ProjectFile,
   type ProjectMediaOverlay,
+  type ProjectSpeedSegment,
 } from "./project";
 
 type CursorEvent = { t: number; x: number; y: number; kind: string; key?: string };
 type CutRange = ProjectCutRange;
+type SpeedSegment = ProjectSpeedSegment;
+const SPEED_PRESETS = [0.5, 1, 1.5, 2, 4];
 type BlurRegion = ProjectBlurRegion;
 type ClickPoint = { t: number; x: number; y: number };
 type PanStep = { start: number; dur: number; dx: number; dy: number };
@@ -783,6 +790,9 @@ export default function App() {
   const [selectedMediaId, setSelectedMediaId] = useState<number | null>(null);
   const [cutRanges, setCutRanges] = useState<CutRange[]>([]);
   const [splitPoints, setSplitPoints] = useState<number[]>([]);
+  const [globalSpeed, setGlobalSpeed] = useState(1);
+  const [speedSegments, setSpeedSegments] = useState<SpeedSegment[]>([]);
+  const [selectedSpeedId, setSelectedSpeedId] = useState<number | null>(null);
   const [blurRegions, setBlurRegions] = useState<BlurRegion[]>([]);
   const [selectedBlurId, setSelectedBlurId] = useState<number | null>(null);
   const [crfValue, setCrfValue] = useState(23);
@@ -872,7 +882,10 @@ export default function App() {
   const isTrimmed =
     duration > 0 && (activeTrimStart > 0.05 || activeTrimEnd < duration - 0.05);
   const outDuration =
-    duration > 0 ? outputDuration(activeTrimStart, activeTrimEnd, cutRanges) : 0;
+    duration > 0
+      ? outputDuration(activeTrimStart, activeTrimEnd, cutRanges, globalSpeed, speedSegments)
+      : 0;
+  const hasSpeed = Math.abs(globalSpeed - 1) > 0.001 || speedSegments.length > 0;
 
   const stageAspect =
     exportAspect === "16:9"
@@ -948,6 +961,8 @@ export default function App() {
         trimEnd,
         cutRanges,
         splitPoints,
+        globalSpeed,
+        speedSegments,
         blurRegions,
         keystrokesEnabled,
         keystrokeSize,
@@ -965,7 +980,7 @@ export default function App() {
       exportFormat, exportFps, compression, exportResolution, crfValue, bgImagePath,
       shadowEnabled, shadowStrength, encoderPreset, rateMode, bitrateMbps,
       trimStart, trimEnd, cutRanges,
-      splitPoints, blurRegions, keystrokesEnabled, keystrokeSize, textOverlays,
+      splitPoints, globalSpeed, speedSegments, blurRegions, keystrokesEnabled, keystrokeSize, textOverlays,
       mediaOverlays, monitorIndex, roiEnabled, roi,
     ]
   );
@@ -976,6 +991,8 @@ export default function App() {
     textOverlays.length > 0 ||
     mediaOverlays.length > 0 ||
     cutRanges.length > 0 ||
+    speedSegments.length > 0 ||
+    Math.abs(globalSpeed - 1) > 0.001 ||
     blurRegions.length > 0;
   const projectDirty = hasProjectContent && currentCanonical !== lastSavedCanonical;
   const projectName = projectPath ? projectNameFromPath(projectPath) : "Project mới";
@@ -1091,6 +1108,8 @@ export default function App() {
     setTrimEnd(e.trimEnd);
     setCutRanges(e.cutRanges);
     setSplitPoints(e.splitPoints);
+    setGlobalSpeed(e.globalSpeed);
+    setSpeedSegments(e.speedSegments);
     setBlurRegions(e.blurRegions);
     setKeystrokesEnabled(e.keystrokesEnabled);
     setKeystrokeSize(e.keystrokeSize);
@@ -1244,6 +1263,8 @@ export default function App() {
     setTrimEnd(e.trimEnd);
     setCutRanges(e.cutRanges);
     setSplitPoints(e.splitPoints);
+    setGlobalSpeed(e.globalSpeed);
+    setSpeedSegments(e.speedSegments);
     setBlurRegions(e.blurRegions);
     setKeystrokesEnabled(e.keystrokesEnabled);
     setKeystrokeSize(e.keystrokeSize);
@@ -1256,6 +1277,7 @@ export default function App() {
     setSelectedTextId(null);
     setSelectedMediaId(null);
     setSelectedBlurId(null);
+    setSelectedSpeedId(null);
     setSelRange(null);
     resetHistoryBaseline();
     void checkMediaFiles(e.mediaOverlays);
@@ -1625,6 +1647,13 @@ export default function App() {
     setPlaying(false);
   }, [playing, duration, videoUrl, activeTrimStart, activeTrimEnd, cutRanges]);
 
+  // Preview: playbackRate = tốc độ hiệu dụng tại playhead (đoạn riêng thắng
+  // toàn cục), cập nhật liên tục khi playhead qua biên đoạn tốc độ.
+  useEffect(() => {
+    const v = videoRef.current;
+    if (v) v.playbackRate = effectiveSpeedAt(time, globalSpeed, speedSegments);
+  }, [time, globalSpeed, speedSegments, videoUrl]);
+
   useEffect(() => {
     if (!recording) return;
     const id = setInterval(() => setRecSecs((s) => s + 1), 1000);
@@ -1792,6 +1821,44 @@ export default function App() {
       }
     }
     return { start, end };
+  }
+
+  // ── Tốc độ: toàn cục + đoạn riêng (ghi đè toàn cục) ─────────────────────
+  function applySpeedToSelection(speed: number) {
+    if (!selRange || selRange.end - selRange.start <= 0.05) return;
+    const seg: SpeedSegment = {
+      id: Date.now() + Math.floor(Math.random() * 1000),
+      start: Math.max(activeTrimStart, selRange.start),
+      end: Math.min(activeTrimEnd, selRange.end),
+      speed: clampSpeed(speed),
+    };
+    if (seg.end - seg.start <= 0.05) return;
+    // Đoạn mới thắng phần chồng nhau: normalize cắt/tách đoạn cũ quanh nó.
+    const next = normalizeSpeedSegments([...speedSegments, seg]);
+    setSpeedSegments(next);
+    const mid = (seg.start + seg.end) / 2;
+    setSelectedSpeedId(next.find((o) => mid >= o.start && mid < o.end)?.id ?? seg.id);
+    setStatus({
+      text: `Đã đặt tốc độ ${seg.speed}× cho đoạn ${fmtTimecode(seg.start)}–${fmtTimecode(seg.end)}. Ctrl+Z để hoàn tác.`,
+      tone: "ok",
+    });
+  }
+  function patchSpeedSegment(id: number, patch: Partial<SpeedSegment>) {
+    setSpeedSegments((prev) =>
+      normalizeSpeedSegments(
+        prev.map((o) =>
+          o.id === id
+            ? {
+                ...o,
+                ...patch,
+                start: Math.max(0, patch.start ?? o.start),
+                end: Math.max(0, patch.end ?? o.end),
+                speed: clampSpeed(patch.speed ?? o.speed),
+              }
+            : o
+        )
+      )
+    );
   }
 
   // ── Vùng mờ dữ liệu nhạy cảm ─────────────────────────────────────────────
@@ -2048,6 +2115,9 @@ export default function App() {
     setMediaOverlays([]);
     setCutRanges([]);
     setSplitPoints([]);
+    setGlobalSpeed(1);
+    setSpeedSegments([]);
+    setSelectedSpeedId(null);
     setBlurRegions([]);
     setSelRange(null);
     setSelectedBlurId(null);
@@ -2139,10 +2209,16 @@ export default function App() {
         if (!el.paused) el.pause();
         continue;
       }
-      let target = o.trimStart + (time - o.start);
+      // Video chèn chạy theo thời gian BẢN XUẤT (rate 1): cửa sổ hiện được
+      // remap bởi cắt/tốc độ, còn nội dung chèn không bị tua nhanh theo.
+      el.playbackRate = 1;
+      const outElapsed =
+        sourceToOutputClamped(time, activeTrimStart, activeTrimEnd, cutRanges, globalSpeed, speedSegments) -
+        sourceToOutputClamped(o.start, activeTrimStart, activeTrimEnd, cutRanges, globalSpeed, speedSegments);
+      let target = o.trimStart + Math.max(0, outElapsed);
       if (o.loop && o.sourceDuration > o.trimStart) {
         const span = o.sourceDuration - o.trimStart;
-        target = o.trimStart + ((time - o.start) % span);
+        target = o.trimStart + (Math.max(0, outElapsed) % span);
       } else if (o.sourceDuration > 0) {
         target = Math.min(target, Math.max(0, o.sourceDuration - 0.05));
       }
@@ -2158,7 +2234,7 @@ export default function App() {
         el.pause();
       }
     }
-  }, [time, playing, mediaOverlays]);
+  }, [time, playing, mediaOverlays, activeTrimStart, activeTrimEnd, cutRanges, globalSpeed, speedSegments]);
 
   async function toggleRecord() {
     if (!recording) {
@@ -2204,6 +2280,9 @@ export default function App() {
         setMediaOverlays([]);
         setCutRanges([]);
         setSplitPoints([]);
+        setGlobalSpeed(1);
+        setSpeedSegments([]);
+        setSelectedSpeedId(null);
         setBlurRegions([]);
         setSelRange(null);
         setSelectedBlurId(null);
@@ -2241,6 +2320,9 @@ export default function App() {
     setMediaOverlays([]);
     setCutRanges([]);
     setSplitPoints([]);
+    setGlobalSpeed(1);
+    setSpeedSegments([]);
+    setSelectedSpeedId(null);
     setBlurRegions([]);
     setSelRange(null);
     setSelectedBlurId(null);
@@ -2276,6 +2358,9 @@ export default function App() {
       setMediaOverlays([]);
       setCutRanges([]);
       setSplitPoints([]);
+      setGlobalSpeed(1);
+      setSpeedSegments([]);
+      setSelectedSpeedId(null);
       setBlurRegions([]);
       setSelRange(null);
       setSelectedBlurId(null);
@@ -2334,6 +2419,8 @@ export default function App() {
         textOverlays: textOverlays.map(({ id: _id, ...rest }) => rest),
         mediaOverlays,
         cutRanges,
+        globalSpeed,
+        speedSegments,
         blurRegions,
         keystrokesEnabled,
         keystrokeSize,
@@ -3114,9 +3201,10 @@ export default function App() {
                     Cắt: {fmtTimecode(activeTrimStart)}–{fmtTimecode(activeTrimEnd)} ({trimmedDuration.toFixed(1)}s)
                   </span>
                 )}
-                {cutRanges.length > 0 && (
-                  <span className="meta-chip trim-chip" title="Thời lượng bản xuất sau khi xóa đoạn ripple">
+                {(cutRanges.length > 0 || hasSpeed) && (
+                  <span className="meta-chip trim-chip" title="Thời lượng bản xuất sau khi xóa đoạn ripple và áp tốc độ">
                     Xuất: {outDuration.toFixed(1)}s
+                    {hasSpeed ? ` · ${effectiveSpeedAt(time, globalSpeed, speedSegments)}×` : ""}
                   </span>
                 )}
               </div>
@@ -3348,6 +3436,37 @@ export default function App() {
                         );
                       });
                     })}
+                </div>
+              </div>
+
+              {/* Lane tốc độ: đoạn riêng ghi đè toàn cục, bấm để chọn/sửa */}
+              <div className="tl-lane compact">
+                <span className="lane-label">Tốc độ</span>
+                <div className="lane-track">
+                  {duration > 0 &&
+                    speedSegments.map((o) => (
+                      <button
+                        key={o.id}
+                        className={"tl-speed-block" + (selectedSpeedId === o.id ? " active" : "")}
+                        title={`Tốc độ ${o.speed}× · ${fmtTimecode(o.start)} – ${fmtTimecode(o.end)} — bấm để sửa ở panel Tốc độ`}
+                        style={{
+                          left: `${(o.start / duration) * 100}%`,
+                          width: `${Math.max(1.5, ((o.end - o.start) / duration) * 100)}%`,
+                        }}
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSelectedSpeedId(selectedSpeedId === o.id ? null : o.id);
+                          setSelRange({ start: o.start, end: o.end });
+                          seekTo(o.start);
+                        }}
+                      >
+                        {o.speed}×
+                      </button>
+                    ))}
+                  {duration > 0 && speedSegments.length === 0 && Math.abs(globalSpeed - 1) > 0.001 && (
+                    <div className="lane-empty-hint">Toàn cục {globalSpeed}×</div>
+                  )}
                 </div>
               </div>
 
@@ -3848,6 +3967,148 @@ export default function App() {
                   </div>
                 </div>
               ))}
+            {duration > 0 && (
+              <p className="hint-text">Thời lượng bản xuất: {outDuration.toFixed(1)}s</p>
+            )}
+          </div>
+
+          <div className="insp-section">
+            <div className="insp-title">Tốc độ</div>
+            <SliderRow
+              label="Tốc độ toàn cục"
+              valueText={`${globalSpeed}×`}
+              min={0.5}
+              max={4}
+              step={0.05}
+              value={globalSpeed}
+              onChange={(v) => setGlobalSpeed(clampSpeed(Math.round(v * 100) / 100))}
+            />
+            <div className="seg-grid cols-4">
+              {SPEED_PRESETS.map((v) => (
+                <button
+                  key={v}
+                  className={"seg-btn" + (Math.abs(globalSpeed - v) < 0.001 ? " on" : "")}
+                  onClick={() => setGlobalSpeed(v)}
+                >
+                  {v}×
+                </button>
+              ))}
+              <label className="speed-custom">
+                <input
+                  type="number" className="pro-input small" min={0.5} max={4} step={0.05}
+                  value={globalSpeed}
+                  title="Tốc độ toàn cục tùy chỉnh (0.5–4×)"
+                  onChange={(e) => setGlobalSpeed(clampSpeed(Number(e.target.value) || 1))}
+                />
+                ×
+              </label>
+            </div>
+            <p className="hint-text">
+              Chọn đoạn bằng I/O, Shift+kéo, hoặc bấm đoạn ở lane Cắt, rồi đặt
+              tốc độ riêng cho đoạn đó (ghi đè toàn cục). Đoạn mới thắng phần
+              chồng nhau với đoạn cũ.
+            </p>
+            {selRange ? (
+              <>
+                <p className="hint-text">
+                  Đang chọn {fmtTimecode(selRange.start)}–{fmtTimecode(selRange.end)} (
+                  {(selRange.end - selRange.start).toFixed(1)}s) — đặt tốc độ đoạn:
+                </p>
+                <div className="seg-grid cols-4">
+                  {[0.5, 1.5, 2, 4].map((v) => (
+                    <button key={v} className="seg-btn" onClick={() => applySpeedToSelection(v)}>
+                      {v}×
+                    </button>
+                  ))}
+                </div>
+              </>
+            ) : (
+              <p className="hint-text">Chưa chọn đoạn nào cho tốc độ riêng.</p>
+            )}
+            {speedSegments.length === 0 && <p className="hint-text">Chưa có đoạn tốc độ riêng.</p>}
+            {[...speedSegments]
+              .sort((a, b) => a.start - b.start)
+              .map((o) => {
+                const expanded = selectedSpeedId === o.id;
+                return (
+                  <div key={o.id} className={"text-card" + (expanded ? " on" : "")}>
+                    <button
+                      className="text-row"
+                      title={expanded ? "Bấm để thu gọn" : "Bấm để sửa đoạn tốc độ này"}
+                      onClick={() => {
+                        if (expanded) setSelectedSpeedId(null);
+                        else {
+                          setSelectedSpeedId(o.id);
+                          setSelRange({ start: o.start, end: o.end });
+                          seekTo(o.start);
+                        }
+                      }}
+                    >
+                      <span className="text-row-pill">{o.speed}×</span>
+                      <span className="text-row-time">
+                        {fmtTimecode(o.start)}–{fmtTimecode(o.end)}
+                      </span>
+                      <svg
+                        className={"text-row-chev" + (expanded ? " open" : "")}
+                        width="12" height="12" viewBox="0 0 24 24" fill="none"
+                        stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"
+                      >
+                        <polyline points="6 9 12 15 18 9" />
+                      </svg>
+                    </button>
+                    {expanded && (
+                      <div className="text-detail">
+                        <div className="text-times">
+                          <label>
+                            Từ (s)
+                            <input
+                              type="number" className="pro-input small" min={0} step={0.1}
+                              value={Number(o.start.toFixed(1))}
+                              onChange={(e) => patchSpeedSegment(o.id, { start: Math.max(0, Number(e.target.value) || 0) })}
+                            />
+                          </label>
+                          <label>
+                            Đến (s)
+                            <input
+                              type="number" className="pro-input small" min={0} step={0.1}
+                              value={Number(o.end.toFixed(1))}
+                              onChange={(e) => patchSpeedSegment(o.id, { end: Math.max(o.start + 0.1, Number(e.target.value) || 0) })}
+                            />
+                          </label>
+                          <label>
+                            Tốc độ (×)
+                            <input
+                              type="number" className="pro-input small" min={0.5} max={4} step={0.05}
+                              value={o.speed}
+                              onChange={(e) => patchSpeedSegment(o.id, { speed: clampSpeed(Number(e.target.value) || 1) })}
+                            />
+                          </label>
+                        </div>
+                        <div className="seg-grid cols-4">
+                          {[0.5, 1.5, 2, 4].map((v) => (
+                            <button
+                              key={v}
+                              className={"seg-btn" + (Math.abs(o.speed - v) < 0.001 ? " on" : "")}
+                              onClick={() => patchSpeedSegment(o.id, { speed: v })}
+                            >
+                              {v}×
+                            </button>
+                          ))}
+                        </div>
+                        <button
+                          className="mini-btn danger"
+                          onClick={() => {
+                            setSpeedSegments((prev) => prev.filter((x) => x.id !== o.id));
+                            setSelectedSpeedId(null);
+                          }}
+                        >
+                          Xóa đoạn tốc độ
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             {duration > 0 && (
               <p className="hint-text">Thời lượng bản xuất: {outDuration.toFixed(1)}s</p>
             )}

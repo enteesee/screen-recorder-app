@@ -13,7 +13,7 @@ execFileSync("node_modules/.bin/esbuild", [
   "--format=esm",
   `--outfile=${out}`,
 ]);
-const { parseProject, serializeProject, canonicalProject, normalizeProject, keptSegments, outputDuration, sourceToOutput, cutAt } = await import(out);
+const { parseProject, serializeProject, canonicalProject, normalizeProject, keptSegments, outputDuration, sourceToOutput, sourceToOutputClamped, outputToSource, cutAt, normalizeSpeedSegments, effectiveSpeedAt, clampSpeed } = await import(out);
 
 const original = {
   version: 1,
@@ -42,6 +42,11 @@ const original = {
     trimStart: 2.5, trimEnd: 40,
     cutRanges: [{ id: 555, start: 10, end: 14 }],
     splitPoints: [5, 20.5],
+    globalSpeed: 1.5,
+    speedSegments: [
+      { id: 777, start: 15, end: 25, speed: 2 },
+      { id: 888, start: 30, end: 35, speed: 0.5 },
+    ],
     blurRegions: [
       { id: 666, start: 3, end: 9, x: 0.1, y: 0.2, w: 0.3, h: 0.15, strength: 20, mode: "pixelate" },
     ],
@@ -70,6 +75,8 @@ delete legacy.editor.anticipate;
 delete legacy.editor.zoomLead;
 delete legacy.editor.cursorHideIdle;
 delete legacy.editor.cutRanges;
+delete legacy.editor.globalSpeed;
+delete legacy.editor.speedSegments;
 delete legacy.editor.splitPoints;
 delete legacy.editor.blurRegions;
 delete legacy.editor.keystrokesEnabled;
@@ -96,6 +103,8 @@ assert.strictEqual(legacyLoaded.editor.textOverlays[0].bgRadius, 0.3);
 assert.strictEqual(legacyLoaded.editor.textOverlays[0].bold, true);
 assert.strictEqual(legacyLoaded.editor.textOverlays[0].italic, false);
 assert.deepStrictEqual(legacyLoaded.editor.cutRanges, []);
+assert.strictEqual(legacyLoaded.editor.globalSpeed, 1);
+assert.deepStrictEqual(legacyLoaded.editor.speedSegments, []);
 assert.deepStrictEqual(legacyLoaded.editor.blurRegions, []);
 assert.strictEqual(legacyLoaded.editor.keystrokesEnabled, true);
 assert.strictEqual(legacyLoaded.editor.exportResolution, "source");
@@ -109,6 +118,37 @@ assert.strictEqual(sourceToOutput(10, 0, 12, cuts), 7);
 assert.strictEqual(sourceToOutput(5, 0, 12, cuts), null);
 assert.ok(cutAt(5, cuts));
 assert.strictEqual(cutAt(8, cuts), null);
+
+// Tốc độ: toàn cục 2x halves all; đoạn 2x halves its part; đoạn ghi đè toàn cục;
+// tương tác cắt ripple; chồng nhau đoạn sau thắng; nghịch đảo output->source.
+assert.strictEqual(outputDuration(0, 12, [], 2, []), 6);
+assert.strictEqual(outputDuration(0, 12, [], 1, [{ id: 1, start: 4, end: 8, speed: 2 }]), 10);
+assert.strictEqual(sourceToOutput(6, 0, 12, [], 1, [{ id: 1, start: 4, end: 8, speed: 2 }]), 5);
+assert.strictEqual(outputToSource(5, 0, 12, [], 1, [{ id: 1, start: 4, end: 8, speed: 2 }]), 6);
+assert.strictEqual(outputDuration(0, 12, [], 4, [{ id: 1, start: 4, end: 8, speed: 0.5 }]), 10);
+assert.strictEqual(effectiveSpeedAt(6, 4, [{ id: 1, start: 4, end: 8, speed: 0.5 }]), 0.5);
+assert.strictEqual(effectiveSpeedAt(2, 4, [{ id: 1, start: 4, end: 8, speed: 0.5 }]), 4);
+// Cắt 4-7 + đoạn 8-12 ở 2x: 4 + 1 + 2 = 7s.
+const cutSpeed = [{ id: 2, start: 8, end: 12, speed: 2 }];
+assert.strictEqual(outputDuration(0, 12, cuts, 1, cutSpeed), 7);
+assert.strictEqual(sourceToOutput(5, 0, 12, cuts, 1, cutSpeed), null);
+assert.strictEqual(sourceToOutput(10, 0, 12, cuts, 1, cutSpeed), 6);
+assert.strictEqual(outputToSource(6, 0, 12, cuts, 1, cutSpeed), 10);
+assert.strictEqual(sourceToOutputClamped(5.5, 0, 12, cuts, 1, cutSpeed), 4);
+assert.deepStrictEqual(
+  normalizeSpeedSegments([
+    { id: 1, start: 0, end: 10, speed: 2 },
+    { id: 2, start: 4, end: 6, speed: 4 },
+  ]),
+  [
+    { id: 1, start: 0, end: 4, speed: 2 },
+    { id: 2, start: 4, end: 6, speed: 4 },
+    { id: 3, start: 6, end: 10, speed: 2 },
+  ]
+);
+assert.strictEqual(clampSpeed(99), 4);
+assert.strictEqual(clampSpeed(0.01), 0.5);
+assert.strictEqual(clampSpeed(NaN), 1);
 
 // Media overlay hỏng/thiếu trường: bỏ mục không có path, điền mặc định + kẹp giá trị.
 const mediaMessy = JSON.parse(serializeProject(original));
@@ -132,4 +172,4 @@ assert.deepStrictEqual([mo.shadow, mo.muted, mo.loop, mo.trimStart], [true, true
 assert.throws(() => normalizeProject({ version: 99 }), /phiên bản mới hơn/);
 assert.throws(() => parseProject("{hỏng"), /bị hỏng/);
 
-console.log("test-project: PASS (round-trip gồm cắt/mờ/phím/độ phân giải, project cũ v0.2.4/0.2.5 mở được với mặc định Native, media hỏng bị lọc/kẹp, ánh xạ ripple đúng)");
+console.log("test-project: PASS (round-trip gồm cắt/tốc độ/mờ/phím/độ phân giải, project cũ mở được với tốc độ 1x mặc định, media hỏng bị lọc/kẹp, ánh xạ ripple + tốc độ đúng)");

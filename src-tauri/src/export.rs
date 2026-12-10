@@ -216,6 +216,25 @@ pub struct CutRange {
     pub end: f64,
 }
 
+fn default_speed() -> f64 {
+    1.0
+}
+
+/// Một đoạn tốc độ riêng (thời gian nguồn, giây): `speed` ghi đè tốc độ toàn
+/// cục trong [start, end]. Trường thiếu -> 1x (project cũ vẫn xuất đúng).
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeedSegment {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub start: f64,
+    #[serde(default)]
+    pub end: f64,
+    #[serde(default = "default_speed")]
+    pub speed: f64,
+}
+
 /// Vùng làm mờ dữ liệu nhạy cảm: x/y/w/h chuẩn hóa 0..1 theo MÀN HÌNH NGUỒN
 /// (screen space) nên vùng bám theo nội dung khi camera zoom/pan.
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -280,19 +299,198 @@ pub fn kept_segments(trim_start: f64, trim_end: f64, cuts: &[(f64, f64)]) -> Vec
     segs
 }
 
-/// Thời gian nguồn -> thời gian bản xuất (None nếu trong đoạn cắt).
-/// Đây là hàm ánh xạ duy nhất: frame, click/zoom, chữ, media, tiếng đều
-/// được đánh giá theo thời gian nguồn của frame còn giữ, nên mọi thứ ripple
-/// nhất quán; tiếng dùng kept_segments + hàm này để đặt delay.
-pub fn source_to_output(t: f64, kept: &[(f64, f64)]) -> Option<f64> {
-    let mut acc = 0.0;
-    for &(a, b) in kept {
-        if t >= a && t <= b {
-            return Some(acc + (t - a));
+/// Kẹp tốc độ vào 0.5..=4x; giá trị hỏng (NaN/vô cực) -> 1x.
+pub fn clamp_speed(v: f64) -> f64 {
+    if v.is_finite() {
+        v.clamp(0.5, 4.0)
+    } else {
+        1.0
+    }
+}
+
+/// Chuẩn hóa đoạn tốc độ thành (start, end, speed) không chồng nhau:
+/// đoạn THÊM SAU thắng phần chồng nhau (đoạn cũ bị cắt/tách quanh đoạn mới),
+/// bỏ đoạn quá ngắn, gộp đoạn kề nhau cùng tốc độ, sắp xếp theo thời gian.
+/// Khớp `normalizeSpeedSegments` phía frontend.
+pub fn normalize_speed_segments(segs: &[SpeedSegment]) -> Vec<(f64, f64, f64)> {
+    let mut out: Vec<(f64, f64, f64)> = Vec::new();
+    for raw in segs {
+        let seg = (raw.start.max(0.0), raw.end.max(0.0), clamp_speed(raw.speed));
+        if seg.1 - seg.0 <= 0.05 {
+            continue;
         }
-        acc += b - a;
+        let mut next: Vec<(f64, f64, f64)> = Vec::new();
+        for o in out {
+            if o.1 <= seg.0 + 0.001 || o.0 >= seg.1 - 0.001 {
+                next.push(o);
+                continue;
+            }
+            if o.0 < seg.0 - 0.001 {
+                next.push((o.0, seg.0, o.2));
+            }
+            if o.1 > seg.1 + 0.001 {
+                next.push((seg.1, o.1, o.2));
+            }
+        }
+        next.push(seg);
+        out = next.into_iter().filter(|o| o.1 - o.0 > 0.05).collect();
+    }
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut merged: Vec<(f64, f64, f64)> = Vec::new();
+    for o in out {
+        if let Some(last) = merged.last_mut() {
+            if (last.2 - o.2).abs() < 1e-9 && o.0 <= last.1 + 0.001 {
+                last.1 = last.1.max(o.1);
+                continue;
+            }
+        }
+        merged.push(o);
+    }
+    merged
+}
+
+/// Tốc độ hiệu dụng tại t: đoạn riêng (đã chuẩn hóa) thắng toàn cục.
+pub fn effective_speed_at(t: f64, global_speed: f64, segs: &[(f64, f64, f64)]) -> f64 {
+    for &(a, b, sp) in segs {
+        if t >= a && t < b {
+            return clamp_speed(sp);
+        }
+    }
+    clamp_speed(global_speed)
+}
+
+/// Một mảnh thời gian còn giữ có tốc độ không đổi, kèm mốc bản xuất.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpeedSpan {
+    pub start: f64,
+    pub end: f64,
+    pub speed: f64,
+    pub out_start: f64,
+    pub out_end: f64,
+}
+
+/// Ánh xạ thời gian duy nhất: đoạn còn giữ (trim trừ cắt ripple) chia tại mọi
+/// biên đoạn tốc độ; thời gian xuất = tích phân thời gian nguồn còn giữ /
+/// tốc độ hiệu dụng. Frame, click/zoom, chữ, media, blur, keycap đều đánh giá
+/// theo thời gian nguồn của frame xuất (qua `output_to_source`) nên mọi thứ
+/// remap nhất quán; tiếng dùng chính các span này (atrim + atempo + concat).
+pub fn speed_spans(
+    trim_start: f64,
+    trim_end: f64,
+    cuts: &[(f64, f64)],
+    global_speed: f64,
+    speed_segments: &[SpeedSegment],
+) -> Vec<SpeedSpan> {
+    let segs = normalize_speed_segments(speed_segments);
+    let mut spans: Vec<SpeedSpan> = Vec::new();
+    let mut out = 0.0;
+    for (ks, ke) in kept_segments(trim_start, trim_end, cuts) {
+        let mut bounds = vec![ks, ke];
+        for &(a, b, _) in &segs {
+            if a > ks && a < ke {
+                bounds.push(a);
+            }
+            if b > ks && b < ke {
+                bounds.push(b);
+            }
+        }
+        bounds.sort_by(|a, b| a.total_cmp(b));
+        for w in bounds.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            if b - a <= 0.0005 {
+                continue;
+            }
+            let speed = effective_speed_at((a + b) / 2.0, global_speed, &segs);
+            let out_end = out + (b - a) / speed;
+            if let Some(last) = spans.last_mut() {
+                if (last.speed - speed).abs() < 1e-9 && (last.end - a).abs() < 0.001 {
+                    last.end = b;
+                    last.out_end = out_end;
+                    out = out_end;
+                    continue;
+                }
+            }
+            spans.push(SpeedSpan {
+                start: a,
+                end: b,
+                speed,
+                out_start: out,
+                out_end,
+            });
+            out = out_end;
+        }
+    }
+    spans
+}
+
+pub fn output_duration(spans: &[SpeedSpan]) -> f64 {
+    spans.last().map(|s| s.out_end).unwrap_or(0.0)
+}
+
+/// Thời gian nguồn -> thời gian bản xuất (None nếu trong đoạn cắt/ngoài trim).
+pub fn source_to_output(t: f64, spans: &[SpeedSpan]) -> Option<f64> {
+    for s in spans {
+        if t >= s.start && t <= s.end {
+            return Some(s.out_start + (t - s.start) / s.speed);
+        }
     }
     None
+}
+
+/// Như `source_to_output` nhưng kẹp: t trong đoạn cắt -> mốc xuất tại điểm nối
+/// ripple; t ngoài trim -> ngoại suy theo tốc độ ở biên gần nhất. Dùng cho cửa
+/// sổ overlay bắt đầu/kết thúc trong đoạn cắt hoặc ngoài trim.
+pub fn source_to_output_clamped(t: f64, spans: &[SpeedSpan]) -> f64 {
+    let (Some(first), Some(last)) = (spans.first(), spans.last()) else {
+        return 0.0;
+    };
+    if t <= first.start {
+        return first.out_start - (first.start - t) / first.speed;
+    }
+    if t >= last.end {
+        return last.out_end + (t - last.end) / last.speed;
+    }
+    for (i, s) in spans.iter().enumerate() {
+        if t >= s.start && t <= s.end {
+            return s.out_start + (t - s.start) / s.speed;
+        }
+        if let Some(next) = spans.get(i + 1) {
+            if t > s.end && t < next.start {
+                return s.out_end;
+            }
+        }
+    }
+    last.out_end
+}
+
+/// Thời gian bản xuất -> thời gian nguồn (None nếu ngoài bản xuất).
+pub fn output_to_source(out_t: f64, spans: &[SpeedSpan]) -> Option<f64> {
+    for s in spans {
+        if out_t >= s.out_start && out_t <= s.out_end {
+            return Some(s.start + (out_t - s.out_start) * s.speed);
+        }
+    }
+    None
+}
+
+/// Chuỗi filter atempo cho một tốc độ (rỗng nếu 1x). Nối chuỗi các hệ số
+/// trong [0.5, 2] để an toàn với mọi bản FFmpeg (4x = atempo=2,atempo=2).
+pub fn atempo_chain(speed: f64) -> String {
+    let mut remain = clamp_speed(speed);
+    if (remain - 1.0).abs() < 1e-9 {
+        return String::new();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    while remain > 2.0 {
+        parts.push("atempo=2.0000".into());
+        remain /= 2.0;
+    }
+    while remain < 0.5 {
+        parts.push("atempo=0.5000".into());
+        remain /= 0.5;
+    }
+    parts.push(format!("atempo={remain:.4}"));
+    format!(",{}", parts.join(","))
 }
 
 pub fn in_cut(t: f64, cuts: &[(f64, f64)]) -> bool {
@@ -380,6 +578,10 @@ pub struct ExportOptions {
     pub media_overlays: Vec<MediaOverlay>,
     /// Đoạn xóa ripple (thời gian nguồn).
     pub cut_ranges: Vec<CutRange>,
+    /// Tốc độ toàn cục 0.5..=4x.
+    pub global_speed: f64,
+    /// Đoạn tốc độ riêng, ghi đè toàn cục trong khoảng của nó.
+    pub speed_segments: Vec<SpeedSegment>,
     pub blur_regions: Vec<BlurRegion>,
     /// Hiện tổ hợp phím tắt (keycap) từ sự kiện kind="key".
     pub keystrokes_enabled: bool,
@@ -423,6 +625,8 @@ impl Default for ExportOptions {
             text_overlays: Vec::new(),
             media_overlays: Vec::new(),
             cut_ranges: Vec::new(),
+            global_speed: 1.0,
+            speed_segments: Vec::new(),
             blur_regions: Vec::new(),
             keystrokes_enabled: true,
             keystroke_size: 30.0,
@@ -1953,8 +2157,8 @@ struct MediaOverlayRuntime {
     frame: Option<Vec<u8>>,
     started: bool,
     eof: bool,
-    /// Mốc timeline nguồn của lần lấy frame gần nhất (phát hiện nhảy qua đoạn cắt).
-    last_fetch_t: Option<f64>,
+    /// Mốc thời gian BẢN XUẤT của lần lấy frame gần nhất (phát hiện nhảy cóc).
+    last_fetch_out: Option<f64>,
 }
 
 impl MediaOverlayRuntime {
@@ -2076,24 +2280,27 @@ fn prepare_media_overlays(
             frame: None,
             started: false,
             eof: false,
-            last_fetch_t: None,
+            last_fetch_out: None,
         });
     }
     Ok(out)
 }
 
-/// Spawn decoder cho một video overlay tại thời điểm xuất `t` (timeline nguồn):
-/// seek tới `trim_start + (t - start)` để overlay đã chạy dở khi trim vẫn khớp.
-/// `loop` dùng `-stream_loop -1`; `-t` chặn độ dài còn lại của cửa sổ hiện.
+/// Spawn decoder cho một video overlay. Nội dung chèn chạy theo thời gian
+/// BẢN XUẤT (không tua nhanh theo tốc độ đoạn): seek tới
+/// `trim_start + (out_t - window_out_start)`, `-t` chặn phần cửa sổ còn lại
+/// tính theo thời gian xuất. `loop` dùng `-stream_loop -1`.
 fn spawn_media_video_decoder(
     rt: &mut MediaOverlayRuntime,
     ffmpeg: &Path,
-    t: f64,
+    out_t: f64,
+    window_out_start: f64,
+    window_out_end: f64,
     export_fps: u32,
 ) -> Result<(), String> {
     let o = &rt.overlay;
-    let seek = o.trim_start.max(0.0) + (t - o.start).max(0.0);
-    let remain = (o.end - t).max(0.1) + 0.5;
+    let seek = o.trim_start.max(0.0) + (out_t - window_out_start).max(0.0);
+    let remain = (window_out_end - out_t).max(0.1) + 0.5;
     let vf = format!(
         "fps={export_fps},scale={}:{}:flags=bilinear,format=rgba",
         rt.rect.w, rt.rect.h
@@ -2169,7 +2376,9 @@ fn spawn_media_video_decoder(
 fn media_overlay_fetch_frame(
     rt: &mut MediaOverlayRuntime,
     ffmpeg: &Path,
-    t: f64,
+    out_t: f64,
+    window_out_start: f64,
+    window_out_end: f64,
     export_fps: u32,
     last_progress: Instant,
 ) -> Result<bool, String> {
@@ -2180,19 +2389,20 @@ fn media_overlay_fetch_frame(
         return Ok(false);
     }
     if !rt.started {
-        spawn_media_video_decoder(rt, ffmpeg, t, export_fps)?;
+        spawn_media_video_decoder(rt, ffmpeg, out_t, window_out_start, window_out_end, export_fps)?;
     }
-    // Nhảy qua đoạn cắt: video chèn cũng ripple — bỏ qua số frame tương ứng
-    // để hình chèn khớp mốc timeline nguồn mới thay vì chậm lại sau đoạn cắt.
+    // Decoder cho 1 frame / frame xuất và nội dung chèn chạy theo thời gian
+    // xuất, nên cắt/tốc độ KHÔNG gây nhảy cóc (thời gian xuất liên tục).
+    // Chỉ bỏ frame khi thời gian xuất nhảy cóc thật (vd overlay ẩn rồi hiện lại).
     let mut skip_frames: u64 = 0;
-    if let Some(prev_t) = rt.last_fetch_t {
-        let jump = t - prev_t;
+    if let Some(prev_out) = rt.last_fetch_out {
+        let jump = out_t - prev_out;
         let step = 1.0 / export_fps.max(1) as f64;
         if jump > step * 1.5 {
             skip_frames = ((jump / step).round() as u64).saturating_sub(1);
         }
     }
-    rt.last_fetch_t = Some(t);
+    rt.last_fetch_out = Some(out_t);
     let rx = match rt.rx.as_ref() {
         Some(rx) => rx,
         None => return Ok(false),
@@ -2499,7 +2709,7 @@ struct OverlayAudioPlan {
 fn plan_overlay_audio(
     ffmpeg: &Path,
     overlays: &[MediaOverlay],
-    kept: &[(f64, f64)],
+    spans: &[SpeedSpan],
 ) -> Vec<OverlayAudioPlan> {
     let mut plans = Vec::new();
     for o in overlays {
@@ -2511,12 +2721,13 @@ fn plan_overlay_audio(
         {
             continue;
         }
-        // Giao của cửa sổ hiện với từng đoạn còn giữ: mỗi giao là 1 kế hoạch
-        // riêng, delay đặt theo thời gian bản xuất (ripple nhất quán).
+        // Giao của cửa sổ hiện với từng span còn giữ: mỗi giao là 1 kế hoạch
+        // riêng, delay đặt theo thời gian bản xuất (cắt + tốc độ nhất quán).
+        // Tiếng chèn chạy theo thời gian xuất như hình chèn (không atempo).
         let mut hits: Vec<(f64, f64)> = Vec::new();
-        for &(a, b) in kept {
-            let s = o.start.max(a);
-            let e = o.end.min(b);
+        for span in spans {
+            let s = o.start.max(span.start);
+            let e = o.end.min(span.end);
             if e > s {
                 hits.push((s, e));
             }
@@ -2531,14 +2742,15 @@ fn plan_overlay_audio(
             );
             continue;
         }
+        let window_out_start = source_to_output_clamped(o.start, spans);
         for (s, e) in hits {
+            let out_s = source_to_output(s, spans).unwrap_or(0.0);
+            let out_e = source_to_output(e, spans).unwrap_or(out_s);
             plans.push(OverlayAudioPlan {
                 path: o.path.clone(),
-                seek: o.trim_start.max(0.0) + (s - o.start),
-                dur: e - s,
-                delay_ms: (source_to_output(s, kept).unwrap_or(0.0) * 1000.0)
-                    .round()
-                    .max(0.0) as u64,
+                seek: o.trim_start.max(0.0) + (out_s - window_out_start).max(0.0),
+                dur: (out_e - out_s).max(0.0),
+                delay_ms: (out_s * 1000.0).round().max(0.0) as u64,
                 volume: o.volume.clamp(0.0, 2.0),
                 loop_: o.loop_,
             });
@@ -2581,7 +2793,15 @@ pub fn run_export(
     // đánh giá theo thời gian nguồn của frame còn giữ nên dồn lại nhất quán.
     let cuts_norm = normalize_cuts(&opts.cut_ranges, trim_start, trim_end_abs);
     let kept = kept_segments(trim_start, trim_end_abs, &cuts_norm);
-    if kept.is_empty() {
+    // Span tốc độ: ánh xạ duy nhất cắt + tốc độ cho frame/tiếng/overlay.
+    let spans = speed_spans(
+        trim_start,
+        trim_end_abs,
+        &cuts_norm,
+        opts.global_speed,
+        &opts.speed_segments,
+    );
+    if kept.is_empty() || spans.is_empty() {
         return Err("Toàn bộ video đã bị cắt bỏ — khôi phục ít nhất một đoạn trước khi xuất.".into());
     }
 
@@ -2637,7 +2857,7 @@ pub fn run_export(
     };
     let _total_dur = clip_dur
         .unwrap_or_else(|| (probed_dur - trim_start).max(0.15));
-    let total_dur_out: f64 = kept.iter().map(|(a, b)| b - a).sum::<f64>().max(0.15);
+    let total_dur_out: f64 = output_duration(&spans).max(0.15);
     let total_frames = ((total_dur_out * export_fps as f64).ceil() as u64).max(1);
 
     let (canvas_w, canvas_h, pad_x, pad_y, inner_w, inner_h) = compute_layout(
@@ -2732,7 +2952,7 @@ pub fn run_export(
     let overlay_audio = if is_gif {
         Vec::new()
     } else {
-        plan_overlay_audio(ffmpeg, &opts.media_overlays, &kept)
+        plan_overlay_audio(ffmpeg, &opts.media_overlays, &spans)
     };
     let source_has_audio = !is_gif && probe_has_audio(ffmpeg, &input_path);
 
@@ -2841,7 +3061,10 @@ pub fn run_export(
             "-loop".into(),
             "0".into(),
         ]);
-    } else if cuts_norm.is_empty() && overlay_audio.is_empty() {
+    } else if cuts_norm.is_empty()
+        && overlay_audio.is_empty()
+        && spans.iter().all(|sp| (sp.speed - 1.0).abs() < 1e-9)
+    {
         // Đường đơn giản như trước: tiếng gốc cắt bằng -ss/-t ở input.
         if trim_start > 0.001 {
             enc_args.push("-ss".into());
@@ -2897,25 +3120,33 @@ pub fn run_export(
         let mut parts: Vec<String> = vec!["[0:v]format=yuv420p[vout]".into()];
         let mut labels: Vec<String> = Vec::new();
         if source_has_audio {
-            if kept.len() == 1 {
+            // Tiếng gốc theo từng span: atrim khoảng nguồn + atempo tốc độ của
+            // span, rồi concat — độ dài mỗi mảnh = (end-start)/speed, khớp frame.
+            if spans.len() == 1 {
+                let sp = spans[0];
                 parts.push(format!(
-                    "[1:a]atrim={:.4}:{:.4},asetpts=PTS-STARTPTS[amain]",
-                    kept[0].0, kept[0].1
+                    "[1:a]atrim={:.4}:{:.4},asetpts=PTS-STARTPTS{}[amain]",
+                    sp.start,
+                    sp.end,
+                    atempo_chain(sp.speed)
                 ));
             } else {
                 let split_labels: Vec<String> =
-                    (0..kept.len()).map(|i| format!("[s{i}]")).collect();
-                parts.push(format!("[1:a]asplit={}{}", kept.len(), split_labels.concat()));
+                    (0..spans.len()).map(|i| format!("[s{i}]")).collect();
+                parts.push(format!("[1:a]asplit={}{}", spans.len(), split_labels.concat()));
                 let mut seg_labels = String::new();
-                for (i, (a, b)) in kept.iter().enumerate() {
+                for (i, sp) in spans.iter().enumerate() {
                     parts.push(format!(
-                        "[s{i}]atrim={a:.4}:{b:.4},asetpts=PTS-STARTPTS[seg{i}]"
+                        "[s{i}]atrim={:.4}:{:.4},asetpts=PTS-STARTPTS{}[seg{i}]",
+                        sp.start,
+                        sp.end,
+                        atempo_chain(sp.speed)
                     ));
                     seg_labels.push_str(&format!("[seg{i}]"));
                 }
                 parts.push(format!(
                     "{seg_labels}concat=n={}:v=0:a=1[amain]",
-                    kept.len()
+                    spans.len()
                 ));
             }
             labels.push("[amain]".into());
@@ -3038,7 +3269,12 @@ pub fn run_export(
     });
 
     let mut frame_idx: u64 = 0; // frame bản xuất
-    let mut src_frame_idx: u64 = 0; // frame nguồn (gồm đoạn cắt)
+    // Frame nguồn hiện giữ: tốc độ <1 dùng lại frame (slow-motion), tốc độ >1
+    // đọc bỏ qua frame thừa. Decoder vẫn chạy fps xuất theo thời gian nguồn.
+    let mut src_holder: Option<Vec<u8>> = None;
+    let mut src_holder_idx: i64 = -1;
+    let mut next_src_idx: u64 = 0;
+    let mut decoder_eof = false;
     let mut read_err: Option<String> = None;
     let mut abort: Option<String> = None;
     let mut last_progress = Instant::now();
@@ -3050,15 +3286,34 @@ pub fn run_export(
             abort = Some("Đã hủy xuất video.".into());
             break;
         }
-        // Chờ frame từ decoder, kiểm tra hủy + watchdog mỗi 250ms.
-        let src_buf = loop {
+        if frame_idx >= total_frames {
+            break;
+        }
+        // Lấy mẫu theo frame xuất: out_t -> t nguồn qua ánh xạ ngược cắt+tốc độ.
+        // Mọi hiệu ứng bên dưới đánh giá theo t nguồn nên tự remap nhất quán.
+        let out_t = frame_idx as f64 / export_fps as f64;
+        let t = match output_to_source(out_t, &spans) {
+            Some(v) => v,
+            None => break,
+        };
+        let desired_idx = ((t - trim_start) * export_fps as f64).floor().max(0.0) as u64;
+        while !decoder_eof
+            && (src_holder.is_none() || (src_holder_idx as u64) < desired_idx)
+        {
             match rx_src.recv_timeout(Duration::from_millis(250)) {
-                Ok(Ok(b)) => break b,
+                Ok(Ok(b)) => {
+                    src_holder = Some(b);
+                    src_holder_idx = next_src_idx as i64;
+                    next_src_idx += 1;
+                    last_progress = Instant::now();
+                }
                 Ok(Err(e)) => {
                     read_err = Some(e);
                     break 'export_loop;
                 }
-                Err(mpsc::RecvTimeoutError::Disconnected) => break 'export_loop,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    decoder_eof = true;
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if export_cancelled() {
                         abort = Some("Đã hủy xuất video.".into());
@@ -3073,16 +3328,21 @@ pub fn run_export(
                     }
                 }
             }
-        };
-
-        // Frame trong đoạn cắt ripple: bỏ qua, không composite/encode.
-        // Mọi hiệu ứng đánh giá theo t nguồn nên tự dồn lại nhất quán.
-        let t = trim_start + (src_frame_idx as f64) / (export_fps as f64);
-        src_frame_idx += 1;
-        if in_cut(t, &cuts_norm) {
-            last_progress = Instant::now();
-            continue;
         }
+        if src_holder.is_none() {
+            break;
+        }
+        // Nguồn hết sớm hơn dự kiến quá 1s frame xuất: dừng thay vì đóng băng
+        // frame cuối kéo dài (lệch nhỏ ở cuối do làm tròn thì giữ frame cuối).
+        if decoder_eof
+            && (src_holder_idx as u64) < desired_idx
+            && total_frames - frame_idx > export_fps as u64
+        {
+            break;
+        }
+        let Some(src_buf) = src_holder.as_deref() else {
+            break;
+        };
 
         // Chờ buffer trống từ writer; writer chết -> kênh ngắt -> báo lỗi ngay.
         let mut out_buf = loop {
@@ -3115,7 +3375,7 @@ pub fn run_export(
 
         // 1. Sub-pixel bilinear zoom/pan + nền gradient + bóng đổ + mặt nạ bo góc.
         render_screen_parallel(
-            &src_buf,
+            src_buf,
             dec_w,
             dec_h,
             &bg_rgb,
@@ -3179,7 +3439,17 @@ pub fn run_export(
             if !media_overlay_active(&rt.overlay, t) {
                 continue;
             }
-            match media_overlay_fetch_frame(rt, ffmpeg, t, export_fps, last_progress) {
+            let window_out_start = source_to_output_clamped(rt.overlay.start, &spans);
+            let window_out_end = source_to_output_clamped(rt.overlay.end, &spans);
+            match media_overlay_fetch_frame(
+                rt,
+                ffmpeg,
+                out_t,
+                window_out_start,
+                window_out_end,
+                export_fps,
+                last_progress,
+            ) {
                 Ok(true) => draw_media_overlay(&mut out_buf, canvas_w, canvas_h, rt),
                 Ok(false) => {}
                 Err(e) => {
@@ -3377,11 +3647,54 @@ mod ripple_blur_key_tests {
         assert_eq!(norm, vec![(4.0, 8.0)]);
         let kept = kept_segments(0.0, 12.0, &norm);
         assert_eq!(kept, vec![(0.0, 4.0), (8.0, 12.0)]);
-        assert_eq!(source_to_output(2.0, &kept), Some(2.0));
-        assert_eq!(source_to_output(6.0, &kept), None);
-        assert_eq!(source_to_output(10.0, &kept), Some(6.0));
+        let spans = speed_spans(0.0, 12.0, &norm, 1.0, &[]);
+        assert_eq!(output_duration(&spans), 8.0);
+        assert_eq!(source_to_output(2.0, &spans), Some(2.0));
+        assert_eq!(source_to_output(6.0, &spans), None);
+        assert_eq!(source_to_output(10.0, &spans), Some(6.0));
+        assert_eq!(output_to_source(6.0, &spans), Some(10.0));
         assert!(in_cut(5.0, &norm));
         assert!(!in_cut(8.0, &norm));
+    }
+
+    #[test]
+    fn speed_global_segment_override_and_cut() {
+        let seg = |id: i64, start: f64, end: f64, speed: f64| SpeedSegment {
+            id,
+            start,
+            end,
+            speed,
+        };
+        // Toàn cục 2x: 12s -> 6s.
+        let spans = speed_spans(0.0, 12.0, &[], 2.0, &[]);
+        assert_eq!(output_duration(&spans), 6.0);
+        assert_eq!(output_to_source(3.0, &spans), Some(6.0));
+        // Đoạn 4-8 ở 2x (toàn cục 1x): 4 + 2 + 4 = 10s; đoạn ghi đè toàn cục.
+        let spans = speed_spans(0.0, 12.0, &[], 1.0, &[seg(1, 4.0, 8.0, 2.0)]);
+        assert_eq!(output_duration(&spans), 10.0);
+        assert_eq!(source_to_output(6.0, &spans), Some(5.0));
+        assert_eq!(output_to_source(5.0, &spans), Some(6.0));
+        let spans = speed_spans(0.0, 12.0, &[], 4.0, &[seg(1, 4.0, 8.0, 0.5)]);
+        assert_eq!(output_duration(&spans), 1.0 + 8.0 + 1.0);
+        // Cắt 4-7 + đoạn 8-12 ở 2x: giữ 0-4 (4s) + 7-8 (1s) + 8-12 (2s) = 7s.
+        let cuts = normalize_cuts(&[CutRange { id: 1, start: 4.0, end: 7.0 }], 0.0, 12.0);
+        let spans = speed_spans(0.0, 12.0, &cuts, 1.0, &[seg(2, 8.0, 12.0, 2.0)]);
+        assert_eq!(output_duration(&spans), 7.0);
+        assert_eq!(source_to_output(5.0, &spans), None);
+        assert_eq!(source_to_output(10.0, &spans), Some(6.0));
+        assert_eq!(output_to_source(6.0, &spans), Some(10.0));
+        // Kẹp: mốc trong đoạn cắt -> điểm nối ripple (4s xuất).
+        assert_eq!(source_to_output_clamped(5.5, &spans), 4.0);
+        // Chồng nhau: đoạn thêm sau thắng, đoạn cũ bị tách quanh nó.
+        let norm = normalize_speed_segments(&[seg(1, 0.0, 10.0, 2.0), seg(2, 4.0, 6.0, 4.0)]);
+        assert_eq!(norm, vec![(0.0, 4.0, 2.0), (4.0, 6.0, 4.0), (6.0, 10.0, 2.0)]);
+        // Kẹp tốc độ + atempo nối chuỗi trong [0.5, 2].
+        assert_eq!(clamp_speed(99.0), 4.0);
+        assert_eq!(clamp_speed(0.01), 0.5);
+        assert_eq!(atempo_chain(1.0), "");
+        assert_eq!(atempo_chain(4.0), ",atempo=2.0000,atempo=2.0000");
+        assert_eq!(atempo_chain(0.5), ",atempo=0.5000");
+        assert_eq!(atempo_chain(1.5), ",atempo=1.5000");
     }
 
     #[test]

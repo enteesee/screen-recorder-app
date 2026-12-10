@@ -17,6 +17,10 @@ export type ProjectCursorEvent = {
 /** Một đoạn bị xóa khỏi bản xuất (ripple delete): nội dung còn lại dồn lại. */
 export type ProjectCutRange = { id: number; start: number; end: number };
 
+/** Một đoạn tốc độ riêng (thời gian nguồn, giây): speed ghi đè tốc độ toàn cục
+ *  trong [start, end]. Các đoạn không chồng nhau (normalizeSpeedSegments). */
+export type ProjectSpeedSegment = { id: number; start: number; end: number; speed: number };
+
 /** Vùng làm mờ dữ liệu nhạy cảm. x/y/w/h chuẩn hóa 0–1 theo MÀN HÌNH NGUỒN
  *  (screen space) nên vùng bám theo nội dung khi camera zoom/pan. */
 export type ProjectBlurRegion = {
@@ -116,6 +120,10 @@ export type ProjectEditorState = {
   cutRanges: ProjectCutRange[];
   /** Điểm tách đoạn (Ctrl+B) — chỉ là mốc chia đoạn trên timeline. */
   splitPoints: number[];
+  /** Tốc độ toàn cục 0.5–4x (1 = bình thường). */
+  globalSpeed: number;
+  /** Đoạn tốc độ riêng, ghi đè globalSpeed trong khoảng của nó. */
+  speedSegments: ProjectSpeedSegment[];
   /** Vùng làm mờ dữ liệu nhạy cảm theo thời điểm. */
   blurRegions: ProjectBlurRegion[];
   /** Hiện tổ hợp phím tắt (keycap) trong preview + bản xuất. */
@@ -241,6 +249,17 @@ export function normalizeProject(raw: unknown): ProjectFile {
         end: Math.max(0, num(x.end, 0)),
       }))
   );
+  const speedRaw = Array.isArray(e.speedSegments) ? e.speedSegments : [];
+  const speedSegments = normalizeSpeedSegments(
+    speedRaw
+      .filter((x): x is Record<string, unknown> => !!x && typeof x === "object")
+      .map((x, i) => ({
+        id: num(x.id, i + 1),
+        start: Math.max(0, num(x.start, 0)),
+        end: Math.max(0, num(x.end, 0)),
+        speed: clampSpeed(num(x.speed, 1)),
+      }))
+  );
   const splitPoints = (Array.isArray(e.splitPoints) ? e.splitPoints : [])
     .map((v) => num(v, -1))
     .filter((v) => v >= 0)
@@ -316,6 +335,8 @@ export function normalizeProject(raw: unknown): ProjectFile {
       trimEnd: Math.max(0, num(e.trimEnd, 0)),
       cutRanges,
       splitPoints,
+      globalSpeed: clampSpeed(num(e.globalSpeed, 1)),
+      speedSegments,
       blurRegions,
       keystrokesEnabled: bool(e.keystrokesEnabled, true),
       keystrokeSize: clamp(num(e.keystrokeSize, 30), 16, 64),
@@ -400,12 +421,126 @@ export function keptSegments(
   return segs;
 }
 
+export const MIN_SPEED = 0.5;
+export const MAX_SPEED = 4;
+
+/** Kẹp tốc độ vào 0.5–4x; giá trị hỏng -> 1x. */
+export function clampSpeed(v: number): number {
+  return Number.isFinite(v) ? clamp(v, MIN_SPEED, MAX_SPEED) : 1;
+}
+
+/**
+ * Chuẩn hóa đoạn tốc độ: đoạn THÊM SAU thắng đoạn trước ở phần chồng nhau
+ * (đoạn cũ bị cắt/tách quanh đoạn mới), bỏ đoạn quá ngắn, gộp đoạn kề nhau
+ * cùng tốc độ, sắp xếp theo thời gian. Kết quả không bao giờ chồng nhau.
+ */
+export function normalizeSpeedSegments(segs: ProjectSpeedSegment[]): ProjectSpeedSegment[] {
+  let out: ProjectSpeedSegment[] = [];
+  let nextId = segs.reduce((m, s) => Math.max(m, s.id), 0) + 1;
+  for (const raw of segs) {
+    const seg: ProjectSpeedSegment = {
+      id: raw.id,
+      start: Math.max(0, raw.start),
+      end: Math.max(0, raw.end),
+      speed: clampSpeed(raw.speed),
+    };
+    if (seg.end - seg.start <= 0.05) continue;
+    const next: ProjectSpeedSegment[] = [];
+    for (const o of out) {
+      if (o.end <= seg.start + 0.001 || o.start >= seg.end - 0.001) {
+        next.push(o);
+        continue;
+      }
+      // Phần của đoạn cũ nằm ngoài đoạn mới được giữ lại (có thể thành 2 mảnh).
+      if (o.start < seg.start - 0.001) next.push({ ...o, end: seg.start });
+      // Mảnh sau điểm tách nhận id mới để không trùng key/lựa chọn trong UI.
+      if (o.end > seg.end + 0.001) next.push({ ...o, id: nextId++, start: seg.end });
+    }
+    next.push(seg);
+    out = next.filter((o) => o.end - o.start > 0.05);
+  }
+  out.sort((a, b) => a.start - b.start);
+  const merged: ProjectSpeedSegment[] = [];
+  for (const o of out) {
+    const last = merged[merged.length - 1];
+    if (last && Math.abs(last.speed - o.speed) < 1e-9 && o.start <= last.end + 0.001) {
+      last.end = Math.max(last.end, o.end);
+    } else {
+      merged.push({ ...o });
+    }
+  }
+  return merged;
+}
+
+/** Tốc độ hiệu dụng tại thời điểm nguồn t: đoạn riêng thắng toàn cục. */
+export function effectiveSpeedAt(
+  t: number,
+  globalSpeed: number,
+  speedSegments: ProjectSpeedSegment[]
+): number {
+  const seg = speedSegments.find((s) => t >= s.start && t < s.end);
+  return clampSpeed(seg ? seg.speed : globalSpeed);
+}
+
+/** Một mảnh thời gian còn giữ có tốc độ không đổi, kèm mốc thời gian bản xuất. */
+export type SpeedSpan = {
+  start: number;
+  end: number;
+  speed: number;
+  outStart: number;
+  outEnd: number;
+};
+
+/**
+ * Ánh xạ thời gian duy nhất (preview + export.rs bản tương đương):
+ * keptSegments (trim trừ cắt ripple) được chia tại mọi biên đoạn tốc độ;
+ * thời gian xuất = tích phân thời gian nguồn còn giữ / tốc độ hiệu dụng.
+ */
+export function speedSpans(
+  trimStart: number,
+  trimEnd: number,
+  cuts: ProjectCutRange[],
+  globalSpeed = 1,
+  speedSegments: ProjectSpeedSegment[] = []
+): SpeedSpan[] {
+  const segs = normalizeSpeedSegments(speedSegments);
+  const spans: SpeedSpan[] = [];
+  let out = 0;
+  for (const kept of keptSegments(trimStart, trimEnd, cuts)) {
+    const bounds = [kept.start, kept.end];
+    for (const s of segs) {
+      if (s.start > kept.start && s.start < kept.end) bounds.push(s.start);
+      if (s.end > kept.start && s.end < kept.end) bounds.push(s.end);
+    }
+    bounds.sort((a, b) => a - b);
+    for (let i = 0; i + 1 < bounds.length; i++) {
+      const a = bounds[i];
+      const b = bounds[i + 1];
+      if (b - a <= 0.0005) continue;
+      const speed = effectiveSpeedAt((a + b) / 2, globalSpeed, segs);
+      const outEnd = out + (b - a) / speed;
+      const last = spans[spans.length - 1];
+      if (last && Math.abs(last.speed - speed) < 1e-9 && Math.abs(last.end - a) < 0.001) {
+        last.end = b;
+        last.outEnd = outEnd;
+      } else {
+        spans.push({ start: a, end: b, speed, outStart: out, outEnd });
+      }
+      out = outEnd;
+    }
+  }
+  return spans;
+}
+
 export function outputDuration(
   trimStart: number,
   trimEnd: number,
-  cuts: ProjectCutRange[]
+  cuts: ProjectCutRange[],
+  globalSpeed = 1,
+  speedSegments: ProjectSpeedSegment[] = []
 ): number {
-  return keptSegments(trimStart, trimEnd, cuts).reduce((a, s) => a + (s.end - s.start), 0);
+  const spans = speedSpans(trimStart, trimEnd, cuts, globalSpeed, speedSegments);
+  return spans.length ? spans[spans.length - 1].outEnd : 0;
 }
 
 /** Thời gian nguồn -> thời gian bản xuất (null nếu nằm trong đoạn cắt). */
@@ -413,12 +548,58 @@ export function sourceToOutput(
   t: number,
   trimStart: number,
   trimEnd: number,
-  cuts: ProjectCutRange[]
+  cuts: ProjectCutRange[],
+  globalSpeed = 1,
+  speedSegments: ProjectSpeedSegment[] = []
 ): number | null {
-  let acc = 0;
-  for (const s of keptSegments(trimStart, trimEnd, cuts)) {
-    if (t >= s.start && t <= s.end) return acc + (t - s.start);
-    acc += s.end - s.start;
+  for (const s of speedSpans(trimStart, trimEnd, cuts, globalSpeed, speedSegments)) {
+    if (t >= s.start && t <= s.end) return s.outStart + (t - s.start) / s.speed;
+  }
+  return null;
+}
+
+/**
+ * Như sourceToOutput nhưng kẹp vào bản xuất: t trong đoạn cắt -> mốc xuất tại
+ * điểm nối ripple; t ngoài trim -> ngoại suy theo tốc độ ở biên gần nhất.
+ * Dùng cho cửa sổ overlay bắt đầu/kết thúc trong đoạn cắt hoặc ngoài trim.
+ */
+export function sourceToOutputClamped(
+  t: number,
+  trimStart: number,
+  trimEnd: number,
+  cuts: ProjectCutRange[],
+  globalSpeed = 1,
+  speedSegments: ProjectSpeedSegment[] = []
+): number {
+  const spans = speedSpans(trimStart, trimEnd, cuts, globalSpeed, speedSegments);
+  if (!spans.length) return 0;
+  const first = spans[0];
+  const last = spans[spans.length - 1];
+  if (t <= first.start) return first.outStart - (first.start - t) / first.speed;
+  if (t >= last.end) return last.outEnd + (t - last.end) / last.speed;
+  for (let i = 0; i < spans.length; i++) {
+    const s = spans[i];
+    if (t >= s.start && t <= s.end) return s.outStart + (t - s.start) / s.speed;
+    const next = spans[i + 1];
+    if (next && t > s.end && t < next.start) return s.outEnd;
+  }
+  return last.outEnd;
+}
+
+/** Thời gian bản xuất -> thời gian nguồn (null nếu ngoài bản xuất). */
+export function outputToSource(
+  outT: number,
+  trimStart: number,
+  trimEnd: number,
+  cuts: ProjectCutRange[],
+  globalSpeed = 1,
+  speedSegments: ProjectSpeedSegment[] = []
+): number | null {
+  const spans = speedSpans(trimStart, trimEnd, cuts, globalSpeed, speedSegments);
+  for (const s of spans) {
+    if (outT >= s.outStart && outT <= s.outEnd) {
+      return s.start + (outT - s.outStart) * s.speed;
+    }
   }
   return null;
 }
