@@ -590,8 +590,10 @@ pub struct ExportOptions {
     pub resolution: String,
     /// CRF tùy chỉnh khi compression == "custom" (14..34, thấp = nét hơn).
     pub crf_custom: Option<u32>,
-    /// Ảnh nền tự chọn từ máy (rỗng = dùng gradient/màu `bg`).
+    /// Ảnh nền tự chọn từ máy (rỗng = dùng nền preset hoặc gradient/màu `bg`).
     pub bg_image_path: String,
+    /// ID nền dải màu dựng sẵn (rỗng = dùng gradient/màu `bg`).
+    pub bg_preset_id: String,
     pub shadow_enabled: bool,
     /// Cường độ bóng đổ khung màn hình 0..1.
     pub shadow_strength: f64,
@@ -633,6 +635,7 @@ impl Default for ExportOptions {
             resolution: "source".into(),
             crf_custom: None,
             bg_image_path: String::new(),
+            bg_preset_id: String::new(),
             shadow_enabled: true,
             shadow_strength: 0.52,
             encoder_preset: String::new(),
@@ -1289,6 +1292,63 @@ fn decode_bg_image(
     if !output.status.success() || output.stdout.len() != canvas_w * canvas_h * 3 {
         return Err(format!(
             "Không đọc được ảnh nền {path}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(output.stdout)
+}
+
+/// Lấy bytes PNG nhúng sẵn cho nền dải màu ("Dải màu") — dùng chung đúng file với preview React.
+fn bg_preset_bytes(id: &str) -> Option<&'static [u8]> {
+    match id {
+        "ocean-amber" => Some(include_bytes!("../../src/assets/backgrounds/ocean-amber.png")),
+        "sunset-coral" => Some(include_bytes!("../../src/assets/backgrounds/sunset-coral.png")),
+        "forest-mist" => Some(include_bytes!("../../src/assets/backgrounds/forest-mist.png")),
+        "violet-dream" => Some(include_bytes!("../../src/assets/backgrounds/violet-dream.png")),
+        "desert-sand" => Some(include_bytes!("../../src/assets/backgrounds/desert-sand.png")),
+        "midnight-aurora" => Some(include_bytes!("../../src/assets/backgrounds/midnight-aurora.png")),
+        _ => None,
+    }
+}
+
+/// Giải mã ảnh PNG nhúng sẵn qua FFmpeg stdin (image2pipe) phủ kín canvas (cover-crop giữa) thành RGB24.
+fn decode_bg_bytes(
+    ffmpeg: &Path,
+    png_bytes: &'static [u8],
+    label: &str,
+    canvas_w: usize,
+    canvas_h: usize,
+) -> Result<Vec<u8>, String> {
+    let vf = format!(
+        "scale={canvas_w}:{canvas_h}:force_original_aspect_ratio=increase,crop={canvas_w}:{canvas_h},format=rgb24"
+    );
+    let mut child = crate::hidden_command(ffmpeg)
+        .args([
+            "-hide_banner", "-loglevel", "error",
+            "-f", "image2pipe", "-vcodec", "png", "-i", "pipe:0",
+            "-frames:v", "1", "-vf", &vf,
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Không chạy được FFmpeg giải mã nền preset {label}: {e}"))?;
+    let writer = child.stdin.take().map(|mut stdin| {
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(png_bytes);
+            let _ = stdin.flush();
+        })
+    });
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("Không đọc được nền preset {label}: {e}"))?;
+    if let Some(handle) = writer {
+        let _ = handle.join();
+    }
+    if !output.status.success() || output.stdout.len() != canvas_w * canvas_h * 3 {
+        return Err(format!(
+            "Không giải mã được nền preset {label}: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
@@ -1960,37 +2020,58 @@ fn render_text_pills(
     canvas_h: usize,
 ) -> Result<Vec<TextPill>, String> {
     // Font thật theo đậm/nghiêng (không giả lập): [thường, nghiêng, đậm, đậm nghiêng].
+    // Arial/DejaVu không có glyph Hangul/CJK/Thai... nên chữ Hàn/Trung/Nhật xuất ra
+    // thành ô vuông — phát hiện script trong text và chọn font hệ thống có glyph.
     #[cfg(target_os = "windows")]
-    let fonts = [
-        "C\\:/Windows/Fonts/arial.ttf",
-        "C\\:/Windows/Fonts/ariali.ttf",
-        "C\\:/Windows/Fonts/arialbd.ttf",
-        "C\\:/Windows/Fonts/arialbi.ttf",
+    let font_sets: &[(&str, [&str; 4])] = &[
+        ("hangul", ["C\\:/Windows/Fonts/malgun.ttf", "C\\:/Windows/Fonts/malgun.ttf", "C\\:/Windows/Fonts/malgunbd.ttf", "C\\:/Windows/Fonts/malgunbd.ttf"]),
+        ("kana", ["C\\:/Windows/Fonts/YuGothR.ttc", "C\\:/Windows/Fonts/YuGothR.ttc", "C\\:/Windows/Fonts/YuGothB.ttc", "C\\:/Windows/Fonts/YuGothB.ttc"]),
+        ("han", ["C\\:/Windows/Fonts/msyh.ttc", "C\\:/Windows/Fonts/msyh.ttc", "C\\:/Windows/Fonts/msyhbd.ttc", "C\\:/Windows/Fonts/msyhbd.ttc"]),
+        ("thai", ["C\\:/Windows/Fonts/leelawui.ttf", "C\\:/Windows/Fonts/leelawui.ttf", "C\\:/Windows/Fonts/leeluib.ttf", "C\\:/Windows/Fonts/leeluib.ttf"]),
+        ("latin", ["C\\:/Windows/Fonts/arial.ttf", "C\\:/Windows/Fonts/ariali.ttf", "C\\:/Windows/Fonts/arialbd.ttf", "C\\:/Windows/Fonts/arialbi.ttf"]),
     ];
     #[cfg(target_os = "macos")]
-    let fonts = [
-        "/System/Library/Fonts/Supplemental/Arial.ttf",
-        "/System/Library/Fonts/Supplemental/Arial Italic.ttf",
-        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-        "/System/Library/Fonts/Supplemental/Arial Bold Italic.ttf",
+    let font_sets: &[(&str, [&str; 4])] = &[
+        ("hangul", ["/System/Library/Fonts/AppleSDGothicNeo.ttc"; 4]),
+        ("kana", ["/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc", "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc", "/System/Library/Fonts/ヒラギノ角ゴシック W6.ttc", "/System/Library/Fonts/ヒラギノ角ゴシック W6.ttc"]),
+        ("han", ["/System/Library/Fonts/PingFang.ttc"; 4]),
+        ("thai", ["/System/Library/Fonts/Supplemental/Thonburi.ttc"; 4]),
+        ("latin", ["/System/Library/Fonts/Supplemental/Arial.ttf", "/System/Library/Fonts/Supplemental/Arial Italic.ttf", "/System/Library/Fonts/Supplemental/Arial Bold.ttf", "/System/Library/Fonts/Supplemental/Arial Bold Italic.ttf"]),
     ];
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let fonts = [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-BoldOblique.ttf",
+    let font_sets: &[(&str, [&str; 4])] = &[
+        ("hangul", ["/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"]),
+        ("kana", ["/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"]),
+        ("han", ["/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"]),
+        ("thai", ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"; 4]),
+        ("latin", ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-BoldOblique.ttf"]),
     ];
-    let pick_font = |bold: bool, italic: bool| -> &str {
-        let idx = (bold as usize) * 2 + (italic as usize);
-        let wanted = fonts[idx];
-        if Path::new(&wanted.replace("\\:", ":")).exists() {
-            wanted
-        } else if Path::new(&fonts[2].replace("\\:", ":")).exists() {
-            fonts[2]
-        } else {
-            fonts[0]
+    fn script_of(text: &str) -> &'static str {
+        for ch in text.chars() {
+            let c = ch as u32;
+            match c {
+                0xAC00..=0xD7AF | 0x1100..=0x11FF | 0x3130..=0x318F => return "hangul",
+                0x3040..=0x30FF | 0x31F0..=0x31FF => return "kana",
+                0x4E00..=0x9FFF | 0x3400..=0x4DBF => return "han",
+                0x0E00..=0x0E7F => return "thai",
+                _ => {}
+            }
         }
+        "latin"
+    }
+    let pick_font = |text: &str, bold: bool, italic: bool| -> &str {
+        let idx = (bold as usize) * 2 + (italic as usize);
+        let script = script_of(text);
+        // Ưu tiên bộ font đúng script; thiếu file thì rơi xuống latin.
+        for (name, fonts) in font_sets.iter().filter(|(n, _)| *n == script || *n == "latin") {
+            let _ = name;
+            for cand in [fonts[idx], fonts[2], fonts[0]] {
+                if Path::new(&cand.replace("\\:", ":")).exists() {
+                    return cand;
+                }
+            }
+        }
+        font_sets[font_sets.len() - 1].1[0]
     };
 
     let mut pills = Vec::new();
@@ -2011,7 +2092,7 @@ fn render_text_pills(
             .round()
             .max(10.0);
         let (r, g, b) = parse_hex_color(&o.color);
-        let fontfile = pick_font(o.bold, o.italic);
+        let fontfile = pick_font(&o.text, o.bold, o.italic);
         let drawtext = format!(
             "drawtext=fontfile='{fontfile}':textfile='{tf_esc}':expansion=none:fontsize={fs:.0}:fontcolor=0x{r:02x}{g:02x}{b:02x}:x=(w-text_w)*{:.4}:y=(h-text_h)*{:.4},format=rgba",
             o.x.clamp(0.0, 1.0),
@@ -2909,6 +2990,18 @@ pub fn run_export(
             }
             Err(e) => return Err(e),
         }
+    } else if let Some(preset_bytes) = bg_preset_bytes(opts.bg_preset_id.trim()) {
+        // Nền dải màu dựng sẵn (cùng file PNG nhúng với preview): cover-crop + bóng đổ.
+        match decode_bg_bytes(ffmpeg, preset_bytes, opts.bg_preset_id.trim(), canvas_w, canvas_h) {
+            Ok(mut buf) => {
+                apply_screen_shadow(
+                    &mut buf, canvas_w, canvas_h, pad_x, pad_y, inner_w, inner_h, radius,
+                    shadow_strength,
+                );
+                buf
+            }
+            Err(e) => return Err(e),
+        }
     } else {
         build_background_rgb(
             canvas_w, canvas_h, pad_x, pad_y, inner_w, inner_h, radius, &stops,
@@ -3787,5 +3880,24 @@ mod pill_gradient_tests {
         assert_eq!(stops[0], (0.0, [0x1e, 0x1b, 0x4b]));
         assert_eq!(stops[3], (1.0, [0xdb, 0x27, 0x77]));
         assert_eq!(sample_gradient(&stops, 0.35), [0x43, 0x38, 0xca]);
+    }
+
+    #[test]
+    fn bg_presets_embed_valid_png_bytes() {
+        let png_sig = b"\x89PNG\r\n\x1a\n";
+        for id in [
+            "ocean-amber",
+            "sunset-coral",
+            "forest-mist",
+            "violet-dream",
+            "desert-sand",
+            "midnight-aurora",
+        ] {
+            let bytes = bg_preset_bytes(id).expect("preset id must exist");
+            assert!(bytes.len() > 10_000, "preset {id} png unexpectedly small");
+            assert_eq!(&bytes[..8], png_sig, "preset {id} must be PNG");
+        }
+        assert!(bg_preset_bytes("").is_none());
+        assert!(bg_preset_bytes("unknown-id").is_none());
     }
 }

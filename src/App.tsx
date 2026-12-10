@@ -24,6 +24,12 @@ import {
   type ProjectMediaOverlay,
   type ProjectSpeedSegment,
 } from "./project";
+import bgOceanAmber from "./assets/backgrounds/ocean-amber.png";
+import bgSunsetCoral from "./assets/backgrounds/sunset-coral.png";
+import bgForestMist from "./assets/backgrounds/forest-mist.png";
+import bgVioletDream from "./assets/backgrounds/violet-dream.png";
+import bgDesertSand from "./assets/backgrounds/desert-sand.png";
+import bgMidnightAurora from "./assets/backgrounds/midnight-aurora.png";
 
 type CursorEvent = { t: number; x: number; y: number; kind: string; key?: string };
 type CutRange = ProjectCutRange;
@@ -196,6 +202,17 @@ const BG_PRESETS = [
   { name: "Solid Indigo", css: "#4338ca" },
   { name: "Solid Black", css: "#000000" },
   { name: "Solid White", css: "#ffffff" },
+];
+
+type WovenBgPreset = { id: string; name: string; src: string };
+/** Nền dải màu uốn lượn dựng thủ tục (2560×1440 PNG), nhúng giống hệt trong preview và bản xuất. */
+const WOVEN_BG_PRESETS: WovenBgPreset[] = [
+  { id: "ocean-amber", name: "Biển ngọc cam", src: bgOceanAmber },
+  { id: "sunset-coral", name: "Hoàng hôn", src: bgSunsetCoral },
+  { id: "forest-mist", name: "Rừng", src: bgForestMist },
+  { id: "violet-dream", name: "Tím mộng", src: bgVioletDream },
+  { id: "desert-sand", name: "Cát sa mạc", src: bgDesertSand },
+  { id: "midnight-aurora", name: "Đêm", src: bgMidnightAurora },
 ];
 
 type LookPreset = {
@@ -756,6 +773,21 @@ export default function App() {
   const [bg, setBg] = useState(BG_PRESETS[0].css);
   const [selectedClick, setSelectedClick] = useState<CursorEvent | null>(null);
   const [busy, setBusy] = useState("");
+  const [countdownEnabled, setCountdownEnabled] = useState<boolean>(() => {
+    try {
+      const v = localStorage.getItem("ssr.recordCountdown");
+      return v === null ? true : v === "1";
+    } catch {
+      return true;
+    }
+  });
+  const [countdown, setCountdown] = useState<number | null>(null);
+  const [countdownStage, setCountdownStage] = useState<"idle" | "counting" | "handoff">("idle");
+  const countdownTokenRef = useRef(0);
+  const countdownTimerRef = useRef<number | null>(null);
+  const countdownActiveRef = useRef(false);
+  const countdownStartedAtRef = useRef(0);
+  const recordActionPendingRef = useRef(false);
   const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
   const [monitorIndex, setMonitorIndex] = useState(0);
   const [roiEnabled, setRoiEnabled] = useState(false);
@@ -836,6 +868,7 @@ export default function App() {
   const [selectedBlurId, setSelectedBlurId] = useState<number | null>(null);
   const [crfValue, setCrfValue] = useState(23);
   const [bgImagePath, setBgImagePath] = useState("");
+  const [bgPresetId, setBgPresetId] = useState("");
   const [shadowEnabled, setShadowEnabled] = useState(true);
   const [shadowStrength, setShadowStrength] = useState(0.52);
   const [showAdvanced, setShowAdvanced] = useState(false);
@@ -993,6 +1026,7 @@ export default function App() {
         exportResolution,
         crfValue,
         bgImagePath,
+        bgPresetId,
         shadowEnabled,
         shadowStrength,
         encoderPreset,
@@ -1018,7 +1052,7 @@ export default function App() {
       videoPath, duration, sourceAspect, sortedEvents, zoom, stability, zoomIn, zoomOut,
       hold, anticipate, zoomLead, smoothing, highlight, cursorStyle, cursorSize,
       highlightColor, cursorVisibility, cursorHideIdle, bg, paddingPct, borderRadius, exportAspect,
-      exportFormat, exportFps, compression, exportResolution, crfValue, bgImagePath,
+      exportFormat, exportFps, compression, exportResolution, crfValue, bgImagePath, bgPresetId,
       shadowEnabled, shadowStrength, encoderPreset, rateMode, bitrateMbps,
       trimStart, trimEnd, cutRanges,
       splitPoints, globalSpeed, speedSegments, blurRegions, keystrokesEnabled, keystrokeSize, textOverlays,
@@ -1150,6 +1184,7 @@ export default function App() {
     );
     setCrfValue(e.crfValue);
     setBgImagePath(e.bgImagePath);
+    setBgPresetId(e.bgPresetId);
     setShadowEnabled(e.shadowEnabled);
     setShadowStrength(e.shadowStrength);
     setEncoderPreset(e.encoderPreset);
@@ -1318,6 +1353,53 @@ export default function App() {
       localStorage.setItem("ssr.rightCollapsed", rightCollapsed ? "1" : "0");
     } catch { /* bỏ qua */ }
   }, [rightCollapsed]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("ssr.recordCountdown", countdownEnabled ? "1" : "0");
+    } catch { /* bỏ qua */ }
+  }, [countdownEnabled]);
+
+  function clearCountdownTimer() {
+    if (countdownTimerRef.current !== null) {
+      window.clearTimeout(countdownTimerRef.current);
+      countdownTimerRef.current = null;
+    }
+  }
+
+  function cancelCountdown(silent = false) {
+    if (!countdownActiveRef.current && countdown === null && countdownStage === "idle") return;
+    countdownTokenRef.current += 1;
+    countdownActiveRef.current = false;
+    clearCountdownTimer();
+    setCountdown(null);
+    setCountdownStage("idle");
+    if (!silent) {
+      setStatus({ text: "Đã hủy đếm ngược quay màn hình.", tone: "idle" });
+    }
+  }
+
+  useEffect(() => {
+    return () => {
+      countdownTokenRef.current += 1;
+      countdownActiveRef.current = false;
+      clearCountdownTimer();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (countdownStage === "idle") return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        cancelCountdown();
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [countdownStage]);
   const leftWRef = useRef(leftW);
   leftWRef.current = leftW;
   const inspectorWRef = useRef(inspectorW);
@@ -1437,6 +1519,7 @@ export default function App() {
     );
     setCrfValue(e.crfValue);
     setBgImagePath(e.bgImagePath);
+    setBgPresetId(e.bgPresetId);
     setShadowEnabled(e.shadowEnabled);
     setShadowStrength(e.shadowStrength);
     setEncoderPreset(e.encoderPreset);
@@ -2263,6 +2346,7 @@ export default function App() {
 
   function applyLookPreset(preset: LookPreset) {
     setBg(preset.bg);
+    setBgPresetId("");
     setBgImagePath("");
     setPaddingPct(preset.paddingPct);
     setBorderRadius(preset.borderRadius);
@@ -2424,31 +2508,91 @@ export default function App() {
     }
   }, [time, playing, mediaOverlays, activeTrimStart, activeTrimEnd, cutRanges, globalSpeed, speedSegments]);
 
+  async function beginActualRecording(params: {
+    monitorIndex: number | null;
+    roi: Roi | null;
+    recordKeystrokes: boolean;
+  }) {
+    setBusy("Đang khởi động phiên ghi…");
+    try {
+      await invoke("start_recording", params);
+      setPlaying(false);
+      setRecording(true);
+      setRecSecs(0);
+      setStatus({
+        text: "Đang ghi màn hình và theo dõi thao tác chuột theo thời gian thực.",
+        tone: "idle",
+      });
+    } catch (e) {
+      setStatus({
+        text: "Không thể bắt đầu quay: " + String(e),
+        tone: "err",
+      });
+    } finally {
+      setBusy("");
+    }
+  }
+
   async function toggleRecord() {
+    if (busy || recordActionPendingRef.current) return;
+    if (countdownActiveRef.current) {
+      // Chống bấm đúp vô tình hủy ngay vừa lúc khởi động đếm ngược.
+      if (performance.now() - countdownStartedAtRef.current < 250) return;
+      cancelCountdown();
+      return;
+    }
     if (!recording) {
-      if (!(await confirmDiscardUnsaved())) return;
-      setBusy("Đang khởi động phiên ghi…");
+      recordActionPendingRef.current = true;
+      let ok = false;
       try {
-        await invoke("start_recording", {
-          monitorIndex: monitors.length ? monitorIndex : null,
-          roi: roiEnabled ? roi : null,
-          recordKeystrokes: keystrokesEnabled,
-        });
-        setPlaying(false);
-        setRecording(true);
-        setRecSecs(0);
-        setStatus({
-          text: "Đang ghi màn hình và theo dõi thao tác chuột theo thời gian thực.",
-          tone: "idle",
-        });
-      } catch (e) {
-        setStatus({
-          text: "Không thể bắt đầu quay: " + String(e),
-          tone: "err",
-        });
+        ok = await confirmDiscardUnsaved();
       } finally {
-        setBusy("");
+        recordActionPendingRef.current = false;
       }
+      if (!ok) return;
+
+      const recParams = {
+        monitorIndex: monitors.length ? monitorIndex : null,
+        roi: roiEnabled ? roi : null,
+        recordKeystrokes: keystrokesEnabled,
+      };
+
+      if (!countdownEnabled) {
+        await beginActualRecording(recParams);
+        return;
+      }
+
+      // Đếm ngược 3-2-1: chỉ gọi start_recording SAU KHI ẩn overlay hoàn toàn + trễ ~150ms
+      // để overlay không bao giờ lọt vào video và mốc thời gian sự kiện chuột bắt đầu từ 0.
+      setPlaying(false);
+      const token = ++countdownTokenRef.current;
+      countdownActiveRef.current = true;
+      countdownStartedAtRef.current = performance.now();
+      setCountdownStage("counting");
+      setCountdown(3);
+      setStatus({
+        text: "Chuẩn bị quay màn hình… Nhấn Esc hoặc Hủy để dừng đếm ngược.",
+        tone: "idle",
+      });
+
+      const step = (n: number) => {
+        if (countdownTokenRef.current !== token) return;
+        if (n > 1) {
+          setCountdown(n - 1);
+          countdownTimerRef.current = window.setTimeout(() => step(n - 1), 1000);
+        } else {
+          setCountdown(null);
+          setCountdownStage("handoff");
+          countdownTimerRef.current = window.setTimeout(() => {
+            countdownTimerRef.current = null;
+            if (countdownTokenRef.current !== token) return;
+            countdownActiveRef.current = false;
+            setCountdownStage("idle");
+            void beginActualRecording(recParams);
+          }, 150);
+        }
+      };
+      countdownTimerRef.current = window.setTimeout(() => step(3), 1000);
     } else {
       setBusy("Đang hoàn tất tệp ghi hình…");
       try {
@@ -2620,6 +2764,7 @@ export default function App() {
         resolution: exportResolution,
         crfCustom: compression === "custom" ? crfValue : null,
         bgImagePath: bgImagePath || null,
+        bgPresetId: bgPresetId || null,
         shadowEnabled,
         shadowStrength,
         encoderPreset,
@@ -2739,8 +2884,21 @@ export default function App() {
       ? `Đoạn chọn ${fmtTimecode(selRange.start)}–${fmtTimecode(selRange.end)}`
       : "";
 
+  const activeWovenBg = useMemo(
+    () => (bgPresetId ? WOVEN_BG_PRESETS.find((p) => p.id === bgPresetId) ?? null : null),
+    [bgPresetId]
+  );
+
+  const stageBgCss = bgImagePath
+    ? `url(${convertFileSrc(bgImagePath)}) center / cover no-repeat`
+    : activeWovenBg
+    ? `url(${activeWovenBg.src}) center / cover no-repeat`
+    : bg;
+
   const activeBgLabel = bgImagePath
     ? `Ảnh: ${baseName(bgImagePath)}`
+    : activeWovenBg
+    ? activeWovenBg.name
     : BG_PRESETS.find((p) => p.css === bg)?.name ?? bg;
 
   const workspaceCols = [
@@ -3224,12 +3382,28 @@ export default function App() {
 
         <div className="tb-center">
           <button
-            className={"rec-pill" + (recording ? " live" : "")}
+            className={
+              "rec-pill" +
+              (recording ? " live" : countdownStage !== "idle" ? " counting" : "")
+            }
             onClick={toggleRecord}
-            disabled={!!busy}
+            disabled={!!busy || countdownStage === "handoff"}
           >
-            <span className={"rec-led" + (recording ? " live" : "")} />
-            <span>{recording ? `Dừng quay · ${fmtClock(recSecs)}` : "Quay màn hình"}</span>
+            <span
+              className={
+                "rec-led" +
+                (recording ? " live" : countdownStage !== "idle" ? " counting" : "")
+              }
+            />
+            <span>
+              {recording
+                ? `Dừng quay · ${fmtClock(recSecs)}`
+                : countdown !== null
+                ? `Hủy đếm ngược · ${countdown}`
+                : countdownStage === "handoff"
+                ? "Đang bắt đầu…"
+                : "Quay màn hình"}
+            </span>
           </button>
         </div>
 
@@ -3266,6 +3440,7 @@ export default function App() {
           <button
             className="tb-btn"
             title="Mở project đã lưu (Ctrl+O)"
+            disabled={countdownStage !== "idle"}
             onClick={() => void openProject()}
           >
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -3434,7 +3609,7 @@ export default function App() {
           <button
             className="tb-btn primary"
             onClick={exportVideo}
-            disabled={!!busy || !videoPath}
+            disabled={!!busy || !videoPath || countdownStage !== "idle"}
           >
             {busy ? (
               <span className="spinner" />
@@ -3570,6 +3745,7 @@ export default function App() {
                         {LOOK_PRESETS.map((preset) => {
                           const active =
                             !bgImagePath &&
+                            !bgPresetId &&
                             bg === preset.bg &&
                             paddingPct === preset.paddingPct &&
                             borderRadius === preset.borderRadius &&
@@ -3598,15 +3774,38 @@ export default function App() {
                         <span className="insp-title inline">Nền khung</span>
                         <span className="ctrl-val truncate">{activeBgLabel}</span>
                       </div>
+                      <div className="bg-group-label">Dải màu</div>
+                      <div className="woven-grid">
+                        {WOVEN_BG_PRESETS.map((preset) => {
+                          const on = !bgImagePath && bgPresetId === preset.id;
+                          return (
+                            <button
+                              key={preset.id}
+                              type="button"
+                              title={`Dải màu: ${preset.name}`}
+                              className={"woven-swatch" + (on ? " on" : "")}
+                              onClick={() => {
+                                setBgPresetId(preset.id);
+                                setBgImagePath("");
+                              }}
+                            >
+                              <img src={preset.src} alt={preset.name} className="woven-thumb" />
+                              <span className="woven-name">{preset.name}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div className="bg-group-label">Gradient & Màu đơn</div>
                       <div className="swatch-grid">
                         {BG_PRESETS.map((preset) => (
                           <button
                             key={preset.name}
                             title={preset.name}
-                            className={"swatch" + (!bgImagePath && bg === preset.css ? " on" : "")}
+                            className={"swatch" + (!bgImagePath && !bgPresetId && bg === preset.css ? " on" : "")}
                             style={{ background: preset.css }}
                             onClick={() => {
                               setBg(preset.css);
+                              setBgPresetId("");
                               setBgImagePath("");
                             }}
                           />
@@ -3620,6 +3819,7 @@ export default function App() {
                             value={/^#[0-9a-f]{6}$/i.test(bg) ? bg : "#1e1b4b"}
                             onChange={(e) => {
                               setBg(e.target.value);
+                              setBgPresetId("");
                               setBgImagePath("");
                             }}
                           />
@@ -3635,7 +3835,10 @@ export default function App() {
                                 multiple: false,
                                 filters: [{ name: "Ảnh", extensions: MEDIA_IMAGE_EXTS }],
                               });
-                              if (picked && !Array.isArray(picked)) setBgImagePath(picked);
+                              if (picked && !Array.isArray(picked)) {
+                                setBgImagePath(picked);
+                                setBgPresetId("");
+                              }
                             } catch (e) {
                               setStatus({ text: "Không chọn được ảnh nền: " + String(e), tone: "err" });
                             }
@@ -4178,6 +4381,23 @@ export default function App() {
                 {leftTab === "record" && (
                   <>
                     <div className="panel-section">
+                      <div className="insp-title">Đếm ngược trước khi quay</div>
+                      <label className="check-row">
+                        <input
+                          type="checkbox"
+                          checked={countdownEnabled}
+                          disabled={recording || countdownStage !== "idle"}
+                          onChange={(e) => setCountdownEnabled(e.target.checked)}
+                        />
+                        <span>Đếm ngược 3-2-1</span>
+                      </label>
+                      <p className="hint-text">
+                        Hiện đếm ngược 3-2-1 rồi ẩn hoàn toàn trước khi bắt đầu ghi để không dính vào
+                        video. Nhấn Esc để hủy.
+                      </p>
+                    </div>
+
+                    <div className="panel-section">
                       <div className="insp-title">Màn hình & Vùng quay</div>
                       <div className="ctrl-row">
                         <div className="ctrl-head">
@@ -4191,7 +4411,7 @@ export default function App() {
                         <select
                           className="pro-select"
                           value={monitorIndex}
-                          disabled={recording || monitors.length === 0}
+                          disabled={recording || countdownStage !== "idle" || monitors.length === 0}
                           onChange={(e) => setMonitorIndex(Number(e.target.value))}
                         >
                           {monitors.length === 0 && <option value={0}>Màn hình chính</option>}
@@ -4207,7 +4427,7 @@ export default function App() {
                         <input
                           type="checkbox"
                           checked={roiEnabled}
-                          disabled={recording}
+                          disabled={recording || countdownStage !== "idle"}
                           onChange={(e) => setRoiEnabled(e.target.checked)}
                         />
                         <span>Chỉ quay vùng khoanh (ROI)</span>
@@ -4216,7 +4436,7 @@ export default function App() {
                         <>
                           <button
                             className="roi-overlay-btn"
-                            disabled={recording}
+                            disabled={recording || countdownStage !== "idle"}
                             onClick={async () => {
                               try {
                                 await invoke("open_roi_overlay", {
@@ -4318,9 +4538,7 @@ export default function App() {
               <div
                 className="stage"
                 style={{
-                  background: bgImagePath
-                    ? `url(${convertFileSrc(bgImagePath)}) center / cover no-repeat`
-                    : bg,
+                  background: stageBgCss,
                   ["--stage-ar" as string]: String(stageAspect),
                   padding: `${paddingPct}%`,
                 }}
@@ -4529,7 +4747,7 @@ export default function App() {
                               <button
                                 className="hero-btn rec big"
                                 onClick={toggleRecord}
-                                disabled={!!busy}
+                                disabled={!!busy || countdownStage !== "idle"}
                               >
                                 <span className="rec-led" />
                                 Quay màn hình
@@ -4537,7 +4755,7 @@ export default function App() {
                               <button
                                 className="hero-btn ghost big"
                                 onClick={() => void openProject()}
-                                disabled={!!busy}
+                                disabled={!!busy || countdownStage !== "idle"}
                               >
                                 Mở project
                               </button>
@@ -4545,7 +4763,7 @@ export default function App() {
                             <button
                               className="subtle-link"
                               onClick={() => fileInputRef.current?.click()}
-                              disabled={!!busy}
+                              disabled={!!busy || countdownStage !== "idle"}
                             >
                               hoặc mở video có sẵn
                             </button>
@@ -5592,9 +5810,7 @@ export default function App() {
                               <span
                                 className="quick-swatch"
                                 style={{
-                                  background: bgImagePath
-                                    ? `url(${convertFileSrc(bgImagePath)}) center / cover`
-                                    : bg,
+                                  background: stageBgCss,
                                 }}
                               />
                               <span className="quick-link-text">
@@ -6212,6 +6428,30 @@ export default function App() {
               .ssrproj mở project · ảnh/video chèn lên khung hình · video làm video chính nếu chưa
               có
             </span>
+          </div>
+        </div>
+      )}
+
+      {/* COUNTDOWN 3-2-1 OVERLAY */}
+      {countdown !== null && (
+        <div
+          className="countdown-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Đếm ngược bắt đầu quay: ${countdown}`}
+        >
+          <div className="countdown-card">
+            <div key={countdown} className="countdown-num">
+              {countdown}
+            </div>
+            <div className="countdown-label">Chuẩn bị quay màn hình…</div>
+            <button
+              type="button"
+              className="countdown-cancel-btn"
+              onClick={() => cancelCountdown()}
+            >
+              Hủy (Esc)
+            </button>
           </div>
         </div>
       )}

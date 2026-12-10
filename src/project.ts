@@ -104,8 +104,10 @@ export type ProjectEditorState = {
   exportResolution: string;
   /** CRF khi compression === "custom" (14–34). */
   crfValue: number;
-  /** Ảnh nền tự chọn (rỗng = gradient/màu bg). */
+  /** Ảnh nền tự chọn (rỗng = nền preset hoặc gradient/màu bg). */
   bgImagePath: string;
+  /** ID nền dải màu dựng sẵn (rỗng = gradient/màu bg). */
+  bgPresetId: string;
   shadowEnabled: boolean;
   shadowStrength: number;
   /** Preset encoder x264: superfast|veryfast|fast|medium|slow. */
@@ -322,6 +324,7 @@ export function normalizeProject(raw: unknown): ProjectFile {
         : "source",
       crfValue: clamp(Math.round(num(e.crfValue, 23)), 14, 34),
       bgImagePath: typeof e.bgImagePath === "string" ? e.bgImagePath : "",
+      bgPresetId: typeof e.bgPresetId === "string" ? e.bgPresetId : "",
       shadowEnabled: bool(e.shadowEnabled, true),
       shadowStrength: clamp(num(e.shadowStrength, 0.52), 0, 1),
       encoderPreset: ["superfast", "veryfast", "fast", "medium", "slow"].includes(

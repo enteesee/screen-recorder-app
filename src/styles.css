@@ -308,6 +308,17 @@ body,
   box-shadow: 0 0 18px rgba(239, 68, 68, 0.42);
 }
 
+.rec-pill.counting {
+  background: rgba(245, 158, 11, 0.18);
+  border-color: rgba(245, 158, 11, 0.65);
+  color: var(--amber);
+}
+
+.rec-pill.counting:hover:not(:disabled) {
+  background: rgba(245, 158, 11, 0.28);
+  border-color: rgba(245, 158, 11, 0.85);
+}
+
 .rec-pill:disabled {
   opacity: 0.5;
   cursor: wait;
@@ -324,6 +335,11 @@ body,
 .rec-led.live {
   background: #fff;
   animation: recPulse 1.1s ease-in-out infinite;
+}
+
+.rec-led.counting {
+  background: var(--amber);
+  animation: recPulse 0.8s ease-in-out infinite;
 }
 
 @keyframes recPulse {
@@ -2069,6 +2085,75 @@ body,
   transform: scale(1.15);
 }
 
+.bg-group-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-3);
+  margin: 8px 0 6px;
+  letter-spacing: 0.01em;
+}
+
+.woven-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+  margin-bottom: 10px;
+}
+
+.woven-swatch {
+  position: relative;
+  height: 54px;
+  border-radius: 9px;
+  border: 1.5px solid var(--border-strong);
+  background: var(--bg-soft);
+  padding: 0;
+  overflow: hidden;
+  cursor: pointer;
+  text-align: left;
+  transition: transform 0.12s, border-color 0.12s, box-shadow 0.12s;
+}
+
+.woven-swatch:hover {
+  transform: translateY(-1px);
+  border-color: var(--text-2);
+}
+
+.woven-swatch.on {
+  border-color: var(--text-1);
+  box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.72);
+}
+
+.woven-thumb {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  pointer-events: none;
+}
+
+.woven-swatch::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(180deg, rgba(0, 0, 0, 0) 40%, rgba(0, 0, 0, 0.58) 100%);
+  pointer-events: none;
+}
+
+.woven-name {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 5px;
+  z-index: 1;
+  font-size: 11px;
+  font-weight: 600;
+  color: #fff;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.78);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .swatch-grid {
   display: grid;
   grid-template-columns: repeat(6, 1fr);
@@ -2791,6 +2876,81 @@ html.roi-overlay-mode #root {
 
 .roi-overlay-actions .roi-overlay-btn.confirm:hover {
   background: #7578f8;
+}
+
+/* ── COUNTDOWN 3-2-1 OVERLAY ────────────────────────────────────────────── */
+.countdown-overlay {
+  position: fixed;
+  top: 48px;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 95;
+  display: grid;
+  place-items: center;
+  background: rgba(9, 10, 14, 0.62);
+  backdrop-filter: blur(8px);
+}
+
+.countdown-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  min-width: 240px;
+  padding: 34px 44px 28px;
+  border-radius: 22px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 28px 70px rgba(0, 0, 0, 0.55);
+  text-align: center;
+}
+
+.countdown-num {
+  width: 112px;
+  height: 112px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 64px;
+  font-weight: 800;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  color: #fff;
+  background: linear-gradient(135deg, var(--accent), var(--danger));
+  box-shadow: 0 14px 36px rgba(239, 68, 68, 0.36);
+  animation: countdownPop 0.92s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes countdownPop {
+  0% { transform: scale(1.26); opacity: 0.2; }
+  22% { transform: scale(1); opacity: 1; }
+  85% { transform: scale(0.96); opacity: 1; }
+  100% { transform: scale(0.88); opacity: 0.85; }
+}
+
+.countdown-label {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.countdown-cancel-btn {
+  height: 34px;
+  padding: 0 20px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-soft);
+  color: var(--text-1);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s, border-color 0.14s;
+}
+
+.countdown-cancel-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--text-2);
 }
 
 /* ── FLOATING RECORDING HUD, DROP OVERLAY, SHORTCUTS MODAL ───────────────── */

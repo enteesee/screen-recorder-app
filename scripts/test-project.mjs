@@ -37,6 +37,7 @@ const original = {
     paddingPct: 7.5, borderRadius: 22, exportAspect: "16:9",
     exportFormat: "gif", exportFps: 24, compression: "quality",
     exportResolution: "1440", crfValue: 18, bgImagePath: "C:\\Users\\anh\\Pictures\\bg.jpg",
+    bgPresetId: "ocean-amber",
     shadowEnabled: false, shadowStrength: 0.3,
     encoderPreset: "medium", rateMode: "bitrate", bitrateMbps: 16,
     trimStart: 2.5, trimEnd: 40,
@@ -84,6 +85,7 @@ delete legacy.editor.keystrokeSize;
 delete legacy.editor.exportResolution;
 delete legacy.editor.crfValue;
 delete legacy.editor.bgImagePath;
+delete legacy.editor.bgPresetId;
 delete legacy.editor.shadowEnabled;
 delete legacy.editor.shadowStrength;
 delete legacy.editor.encoderPreset;
@@ -109,6 +111,7 @@ assert.deepStrictEqual(legacyLoaded.editor.blurRegions, []);
 assert.strictEqual(legacyLoaded.editor.keystrokesEnabled, true);
 assert.strictEqual(legacyLoaded.editor.exportResolution, "source");
 assert.strictEqual(legacyLoaded.editor.rateMode, "crf");
+assert.strictEqual(legacyLoaded.editor.bgPresetId, "");
 
 // Ánh xạ thời gian ripple: trim 0-12, cắt 4-7 -> xuất 9s, t=10 -> 7, t=5 trong cắt.
 const cuts = [{ id: 1, start: 4, end: 7 }];
