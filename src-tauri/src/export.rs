@@ -120,6 +120,12 @@ fn default_bg_color() -> String {
 fn default_bg_radius() -> f64 {
     0.3
 }
+fn default_bg_alpha() -> f64 {
+    0.45
+}
+fn default_pad_x_em() -> f64 {
+    0.45
+}
 
 /// Một đoạn chữ chèn theo thời điểm trên timeline (x/y là tâm, 0..1 theo canvas xuất).
 /// Trường style có mặc định để project cũ (thiếu trường) vẫn xuất đúng như trước.
@@ -144,6 +150,12 @@ pub struct TextOverlay {
     pub bold: bool,
     #[serde(default)]
     pub italic: bool,
+    /// Độ đậm nền pill (0.45 cho chữ chèn thường, 0.82 cho keycap phím tắt).
+    #[serde(default = "default_bg_alpha")]
+    pub bg_alpha: f64,
+    /// Đệm ngang nền theo em (0.45 cho chữ thường, 0.55 cho keycap).
+    #[serde(default = "default_pad_x_em")]
+    pub pad_x_em: f64,
 }
 
 fn default_opacity() -> f64 {
@@ -313,16 +325,269 @@ pub struct HighlightRegion {
     pub freeze_frame: bool,
 }
 
+/// Mô hình chỉnh màu dùng chung cho toàn video, đoạn thời gian và vùng khoanh màn hình.
+/// Công thức ma trận 3×4 khớp 1:1 với `src/colorFilter.ts::computeColorMatrix`.
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ColorGrade {
+    #[serde(default)]
+    pub preset: String,
+    #[serde(default)]
+    pub brightness: f64,
+    #[serde(default)]
+    pub contrast: f64,
+    #[serde(default)]
+    pub saturation: f64,
+    #[serde(default)]
+    pub temperature: f64,
+}
+
+/// Đoạn thời gian lọc màu: trong [start, end], thông số đoạn GHI ĐÈ toàn video.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ColorSegment {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub start: f64,
+    #[serde(default)]
+    pub end: f64,
+    #[serde(default)]
+    pub preset: String,
+    #[serde(default)]
+    pub brightness: f64,
+    #[serde(default)]
+    pub contrast: f64,
+    #[serde(default)]
+    pub saturation: f64,
+    #[serde(default)]
+    pub temperature: f64,
+}
+
+/// Vùng khoanh màn hình lọc màu: x/y/w/h theo screen-space 0..1; chỉ áp trong vùng
+/// và trong [start, end], chồng TRÊN kết quả toàn video/đoạn theo thứ tự danh sách.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ColorRegion {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub start: f64,
+    #[serde(default)]
+    pub end: f64,
+    #[serde(default)]
+    pub x: f64,
+    #[serde(default)]
+    pub y: f64,
+    #[serde(default)]
+    pub w: f64,
+    #[serde(default)]
+    pub h: f64,
+    #[serde(default)]
+    pub preset: String,
+    #[serde(default)]
+    pub brightness: f64,
+    #[serde(default)]
+    pub contrast: f64,
+    #[serde(default)]
+    pub saturation: f64,
+    #[serde(default)]
+    pub temperature: f64,
+}
+
+impl ColorGrade {
+    pub fn sanitized(&self) -> Self {
+        let clamp_p = |v: f64| if v.is_finite() { v.round().clamp(-100.0, 100.0) } else { 0.0 };
+        Self {
+            preset: self.preset.clone(),
+            brightness: clamp_p(self.brightness),
+            contrast: clamp_p(self.contrast),
+            saturation: clamp_p(self.saturation),
+            temperature: clamp_p(self.temperature),
+        }
+    }
+    pub fn is_identity(&self) -> bool {
+        let s = self.sanitized();
+        s.brightness == 0.0 && s.contrast == 0.0 && s.saturation == 0.0 && s.temperature == 0.0
+    }
+}
+
+/// Hợp nhất Sáng -> Tương phản -> Bão hòa -> Ấm/lạnh thành ma trận 3×4 trên sRGB [0..1].
+/// Khớp từng hệ số với `src/colorFilter.ts::computeColorMatrix`.
+pub fn color_grade_matrix(g: &ColorGrade) -> [f64; 12] {
+    const LUM_R: f64 = 0.2126;
+    const LUM_G: f64 = 0.7152;
+    const LUM_B: f64 = 0.0722;
+
+    let s = g.sanitized();
+    let br = s.brightness / 100.0;
+    let co = s.contrast / 100.0;
+    let sa = s.saturation / 100.0;
+    let te = s.temperature / 100.0;
+
+    let b_off = br * 0.4;
+    let cf = if co >= 0.0 { 1.0 + co } else { 1.0 + co * 0.75 };
+    let off2 = cf * (b_off - 0.5) + 0.5;
+
+    let sf = 1.0 + sa;
+    let one_minus_s = 1.0 - sf;
+    let sr0 = (one_minus_s * LUM_R + sf) * cf;
+    let sr1 = one_minus_s * LUM_G * cf;
+    let sr2 = one_minus_s * LUM_B * cf;
+
+    let sg0 = one_minus_s * LUM_R * cf;
+    let sg1 = (one_minus_s * LUM_G + sf) * cf;
+    let sg2 = one_minus_s * LUM_B * cf;
+
+    let sb0 = one_minus_s * LUM_R * cf;
+    let sb1 = one_minus_s * LUM_G * cf;
+    let sb2 = (one_minus_s * LUM_B + sf) * cf;
+
+    let tr = 1.0 + 0.22 * te;
+    let tg = 1.0 + 0.04 * te;
+    let tb = 1.0 - 0.22 * te;
+    let tr_off = 0.03 * te;
+    let tb_off = -0.03 * te;
+
+    [
+        sr0 * tr, sr1 * tr, sr2 * tr, off2 * tr + tr_off,
+        sg0 * tg, sg1 * tg, sg2 * tg, off2 * tg,
+        sb0 * tb, sb1 * tb, sb2 * tb, off2 * tb + tb_off,
+    ]
+}
+
+#[inline]
+pub fn apply_color_matrix_rgb(r: u8, g: u8, b: u8, m: &[f64; 12]) -> [u8; 3] {
+    let rf = r as f64 / 255.0;
+    let gf = g as f64 / 255.0;
+    let bf = b as f64 / 255.0;
+    let nr = (m[0] * rf + m[1] * gf + m[2] * bf + m[3]) * 255.0;
+    let ng = (m[4] * rf + m[5] * gf + m[6] * bf + m[7]) * 255.0;
+    let nb = (m[8] * rf + m[9] * gf + m[10] * bf + m[11]) * 255.0;
+    [
+        nr.round().clamp(0.0, 255.0) as u8,
+        ng.round().clamp(0.0, 255.0) as u8,
+        nb.round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+/// Bộ lọc cơ sở tại thời điểm t: đoạn thời gian màu (nếu có) GHI ĐÈ toàn video.
+pub fn effective_color_at(t: f64, global: &ColorGrade, segments: &[ColorSegment]) -> ColorGrade {
+    for seg in segments {
+        if seg.end > seg.start && t >= seg.start && t < seg.end {
+            return ColorGrade {
+                preset: seg.preset.clone(),
+                brightness: seg.brightness,
+                contrast: seg.contrast,
+                saturation: seg.saturation,
+                temperature: seg.temperature,
+            }
+            .sanitized();
+        }
+    }
+    global.sanitized()
+}
+
+/// Áp bộ lọc màu (cơ sở toàn video/đoạn + các vùng khoanh theo thứ tự danh sách)
+/// trực tiếp lên ảnh nguồn RGB24 `w x h` TRƯỚC bước ghép nền/chữ/con trỏ.
+/// Trả về `false` nếu không có bộ lọc nào khác Gốc tại `t` (không cần copy buffer).
+pub fn apply_color_filters_to_frame(
+    src: &[u8],
+    dst: &mut Vec<u8>,
+    w: usize,
+    h: usize,
+    global: &ColorGrade,
+    segments: &[ColorSegment],
+    regions: &[ColorRegion],
+    t: f64,
+) -> bool {
+    let base = effective_color_at(t, global, segments);
+    let base_active = !base.is_identity();
+    let active_regs: Vec<(&ColorRegion, [f64; 12])> = regions
+        .iter()
+        .filter(|r| r.end > r.start && t >= r.start && t <= r.end && r.w > 0.0 && r.h > 0.0)
+        .filter_map(|r| {
+            let g = ColorGrade {
+                preset: r.preset.clone(),
+                brightness: r.brightness,
+                contrast: r.contrast,
+                saturation: r.saturation,
+                temperature: r.temperature,
+            }
+            .sanitized();
+            if g.is_identity() {
+                None
+            } else {
+                Some((r, color_grade_matrix(&g)))
+            }
+        })
+        .collect();
+    if !base_active && active_regs.is_empty() {
+        return false;
+    }
+    dst.resize(src.len(), 0);
+    if base_active {
+        let m = color_grade_matrix(&base);
+        for (s_px, d_px) in src.chunks_exact(3).zip(dst.chunks_exact_mut(3)) {
+            let rgb = apply_color_matrix_rgb(s_px[0], s_px[1], s_px[2], &m);
+            d_px[0] = rgb[0];
+            d_px[1] = rgb[1];
+            d_px[2] = rgb[2];
+        }
+    } else {
+        dst.copy_from_slice(src);
+    }
+    // Áp các vùng khoanh đang hoạt động TRÊN kết quả cơ sở theo đúng thứ tự danh sách.
+    for (reg, m) in active_regs {
+        let x0 = ((reg.x.clamp(0.0, 1.0) * w as f64).floor() as usize).min(w);
+        let y0 = ((reg.y.clamp(0.0, 1.0) * h as f64).floor() as usize).min(h);
+        let x1 = (((reg.x + reg.w).clamp(0.0, 1.0) * w as f64).ceil() as usize).min(w);
+        let y1 = (((reg.y + reg.h).clamp(0.0, 1.0) * h as f64).ceil() as usize).min(h);
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        for y in y0..y1 {
+            let row = y * w * 3;
+            for x in x0..x1 {
+                let i = row + x * 3;
+                let rgb = apply_color_matrix_rgb(dst[i], dst[i + 1], dst[i + 2], &m);
+                dst[i] = rgb[0];
+                dst[i + 1] = rgb[1];
+                dst[i + 2] = rgb[2];
+            }
+        }
+    }
+    true
+}
+
 /// Thời điểm "cảnh" để lấy frame nguồn + camera + con trỏ: nếu đang trong một
 /// vùng nổi bật bật đóng băng hình thì giữ nguyên tại start của vùng đó;
 /// ngược lại là chính t. Chữ/media/viền vẫn đánh giá theo t thật.
-pub fn freeze_scene_time(regions: &[HighlightRegion], t: f64) -> f64 {
+/// Quét theo `start` tăng dần (kẹp `>= trim_start` và bỏ qua vùng có `start`
+/// nằm trong đoạn cắt ripple) để `scene_t` không bao giờ giật lùi hay kéo frame đã cắt.
+pub fn freeze_scene_time_clamped(
+    regions: &[HighlightRegion],
+    t: f64,
+    trim_start: f64,
+    cuts: &[(f64, f64)],
+) -> f64 {
+    let mut best_start: Option<f64> = None;
     for r in regions {
         if r.freeze_frame && r.end > r.start && t >= r.start && t < r.end {
-            return r.start;
+            let clamped = r.start.max(trim_start);
+            if clamped >= r.end || in_cut(clamped, cuts) {
+                continue;
+            }
+            if best_start.map_or(true, |b| clamped < b) {
+                best_start = Some(clamped);
+            }
         }
     }
-    t
+    best_start.unwrap_or(t)
+}
+
+pub fn freeze_scene_time(regions: &[HighlightRegion], t: f64) -> f64 {
+    freeze_scene_time_clamped(regions, t, 0.0, &[])
 }
 
 /// Chuẩn hóa đoạn cắt: kẹp vào [trim_start, trim_end], gộp chồng lấn, bỏ đoạn ngắn.
@@ -648,6 +913,12 @@ pub struct ExportOptions {
     pub blur_regions: Vec<BlurRegion>,
     /// Vùng nổi bật (nền ngoài vùng mờ/tối + viền màu).
     pub highlight_regions: Vec<HighlightRegion>,
+    /// Bộ lọc màu toàn video (Gốc = 0/0/0/0).
+    pub color_filter: ColorGrade,
+    /// Đoạn thời gian lọc màu (ghi đè toàn video trong [start, end]).
+    pub color_segments: Vec<ColorSegment>,
+    /// Vùng khoanh màn hình lọc màu (áp trên cơ sở theo thứ tự danh sách).
+    pub color_regions: Vec<ColorRegion>,
     /// Zoom theo chuột/click: false = không sinh cụm zoom, quay màn bình thường.
     pub mouse_zoom_enabled: bool,
     /// Hiện tổ hợp phím tắt (keycap) từ sự kiện kind="key".
@@ -669,6 +940,8 @@ pub struct ExportOptions {
     /// "crf" | "bitrate"
     pub rate_mode: String,
     pub bitrate_mbps: f64,
+    /// Gợi ý thời lượng (giây) từ frontend khi video nguồn (vd WebM/MKV) có Duration: N/A.
+    pub duration_hint: Option<f64>,
 }
 
 impl Default for ExportOptions {
@@ -698,6 +971,9 @@ impl Default for ExportOptions {
             speed_segments: Vec::new(),
             blur_regions: Vec::new(),
             highlight_regions: Vec::new(),
+            color_filter: ColorGrade::default(),
+            color_segments: Vec::new(),
+            color_regions: Vec::new(),
             mouse_zoom_enabled: true,
             keystrokes_enabled: true,
             keystroke_size: 30.0,
@@ -710,6 +986,7 @@ impl Default for ExportOptions {
             encoder_preset: String::new(),
             rate_mode: "crf".into(),
             bitrate_mbps: 12.0,
+            duration_hint: None,
         }
     }
 }
@@ -752,6 +1029,9 @@ pub fn cursor_activity_times(events: &[CursorEvent]) -> Vec<f64> {
     let mut times = Vec::new();
     let mut anchor: Option<(f64, f64)> = None;
     for e in events {
+        if e.kind == "key" {
+            continue;
+        }
         let moved = match anchor {
             None => true,
             Some((ax, ay)) => (e.x - ax).hypot(e.y - ay) > 0.002,
@@ -1182,6 +1462,14 @@ pub fn cursor_at(
     if events.is_empty() {
         return (0.5, 0.5);
     }
+    if events.iter().any(|e| e.kind == "key") {
+        let pointer_only: Vec<CursorEvent> = events
+            .iter()
+            .filter(|e| e.kind != "key")
+            .cloned()
+            .collect();
+        return cursor_at(&pointer_only, clicks, t, smoothing);
+    }
     let (mut sx, mut sy) = if smoothing <= 0.01 {
         interp_raw_cursor(events, t)
     } else {
@@ -1575,8 +1863,13 @@ fn build_macos_cursor_sprite(size: usize, style: &str) -> Vec<u8> {
                     let gx = (x as f64 + 0.25 + 0.5 * sx as f64) * inv_size;
                     let gy = (y as f64 + 0.25 + 0.5 * sy as f64) * inv_size;
 
-                    // 1. Bóng đổ mềm lệch (0.65, 1.35)
-                    let sd_sh = signed_dist_polygon(gx - 0.65, gy - 1.35, &POLY) - border_w;
+                    // 1. Bóng đổ mềm lệch (0.65, 1.35) — khớp hình dáng style ("dot" = bóng tròn)
+                    let sd_sh = if style == "dot" {
+                        ((gx - 0.65 - 10.0).powi(2) + (gy - 1.35 - 10.0).powi(2)).sqrt()
+                            - (6.5 + border_w)
+                    } else {
+                        signed_dist_polygon(gx - 0.65, gy - 1.35, &POLY) - border_w
+                    };
                     let sh_a = if sd_sh < 3.2 {
                         let v = (1.0 - (sd_sh + 0.4).max(0.0) / 3.6).clamp(0.0, 1.0);
                         v * v * 0.44
@@ -2014,7 +2307,15 @@ pub fn compute_layout(
         "source" => 0.0,
         _ => 1080.0,
     };
-    let target = if is_gif { target.min(720.0) } else { target };
+    let target = if is_gif {
+        if target <= 0.0 {
+            720.0
+        } else {
+            target.min(720.0)
+        }
+    } else {
+        target
+    };
 
     match aspect_ratio {
         AspectRatio::Original => {
@@ -2084,19 +2385,31 @@ pub fn compute_layout(
     }
 }
 
-/// Chữ chèn đã render sẵn: lớp RGBA trong suốt (chữ đậm, premultiplied) phủ
-/// đúng canvas + hộp bao của nét chữ. Compositor vẽ nền pill bo góc khớp
-/// preview CSS (rgba(0,0,0,0.45), padding 0.18em/0.45em, border-radius 0.3em,
-/// font-weight 700) — thay drawtext `box=1` của FFmpeg vốn chỉ vẽ hộp vuông.
+/// Chữ chèn đã render sẵn: lớp RGBA trong suốt (chữ đậm, premultiplied) chỉ
+/// cắt gọn theo hộp bao `bbox` (tiết kiệm RAM, không giữ toàn canvas).
+/// Compositor vẽ nền pill bo góc khớp preview CSS — thay drawtext `box=1`.
 struct TextPill {
     start: f64,
     end: f64,
+    /// Dữ liệu RGBA cắt đúng theo `bbox`, kích thước `(x1 - x0 + 1) * (y1 - y0 + 1) * 4`.
     rgba: Vec<u8>,
     bbox: (usize, usize, usize, usize), // x0, y0, x1, y1 (bao gồm)
     font_px: f64,
     bg_enabled: bool,
     bg_rgb: (f64, f64, f64),
     bg_radius_em: f64,
+    bg_alpha: f64,
+    pad_x_em: f64,
+}
+
+/// Escape đường dẫn cho tham số `textfile='...'` của FFmpeg drawtext filtergraph:
+/// chuyển `\` -> `/`, escape `:` thành `\:` và thoát dấu nháy đơn `'` kiểu `'\''`
+/// để tài khoản OS chứa dấu nháy đơn (vd `C:\Users\O'Brien\...`) không làm lỗi cú pháp.
+pub fn escape_drawtext_path(p: &Path) -> String {
+    p.to_string_lossy()
+        .replace('\\', "/")
+        .replace(':', "\\:")
+        .replace('\'', "'\\''")
 }
 
 fn render_text_pills(
@@ -2162,87 +2475,121 @@ fn render_text_pills(
         font_sets[font_sets.len() - 1].1[0]
     };
 
+    use std::collections::HashMap;
+    let mut glyph_cache: HashMap<(String, u64, String, bool, bool, u64, u64), Option<(Vec<u8>, (usize, usize, usize, usize))>> =
+        HashMap::new();
+    let temp_dir = if work_dir.to_string_lossy().contains('\'') {
+        std::env::temp_dir()
+    } else {
+        work_dir.to_path_buf()
+    };
     let mut pills = Vec::new();
     for (i, o) in overlays
         .iter()
         .filter(|o| !o.text.trim().is_empty() && o.end > o.start)
         .enumerate()
     {
-        let tf = work_dir.join(format!("overlay-{out_stamp}-{i}.txt"));
-        std::fs::write(&tf, o.text.replace('\n', " ")).map_err(|e| e.to_string())?;
-        let tf_esc = tf
-            .to_string_lossy()
-            .replace('\\', "/")
-            .replace(':', "\\:")
-            .replace('\'', "\\'");
         // Cỡ chữ khớp preview: size/12.8 cqw của chiều ngang canvas.
         let fs = (o.size.clamp(12.0, 96.0) * (canvas_w as f64 / 1280.0))
             .round()
             .max(10.0);
-        let (r, g, b) = parse_hex_color(&o.color);
-        let fontfile = pick_font(&o.text, o.bold, o.italic);
-        let drawtext = format!(
-            "drawtext=fontfile='{fontfile}':textfile='{tf_esc}':expansion=none:fontsize={fs:.0}:fontcolor=0x{r:02x}{g:02x}{b:02x}:x=(w-text_w)*{:.4}:y=(h-text_h)*{:.4},format=rgba",
-            o.x.clamp(0.0, 1.0),
-            o.y.clamp(0.0, 1.0),
-            r = r as u32,
-            g = g as u32,
-            b = b as u32
+        let ox = o.x.clamp(0.0, 1.0);
+        let oy = o.y.clamp(0.0, 1.0);
+        let cache_key = (
+            o.text.clone(),
+            fs.to_bits(),
+            o.color.clone(),
+            o.bold,
+            o.italic,
+            ox.to_bits(),
+            oy.to_bits(),
         );
-        let output = crate::hidden_command(ffmpeg)
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                &format!("color=c=black@0.0:s={canvas_w}x{canvas_h},format=rgba"),
-                "-vf",
-                &drawtext,
-                "-frames:v",
-                "1",
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgba",
-                "pipe:1",
-            ])
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("Không render được chữ chèn: {e}"))?;
-        let _ = std::fs::remove_file(&tf);
-        if !output.status.success() || output.stdout.len() != canvas_w * canvas_h * 4 {
-            return Err(format!(
-                "Không render được chữ chèn \"{}\": {}",
-                o.text,
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
-        }
-        let rgba = output.stdout;
-        let (mut x0, mut y0, mut x1, mut y1) = (canvas_w, canvas_h, 0usize, 0usize);
-        let mut found = false;
-        for y in 0..canvas_h {
-            for x in 0..canvas_w {
-                if rgba[(y * canvas_w + x) * 4 + 3] > 8 {
-                    found = true;
-                    x0 = x0.min(x);
-                    y0 = y0.min(y);
-                    x1 = x1.max(x);
-                    y1 = y1.max(y);
+        let rendered = if let Some(cached) = glyph_cache.get(&cache_key) {
+            cached.clone()
+        } else {
+            let tf = temp_dir.join(format!("ssr-overlay-{out_stamp}-{i}.txt"));
+            std::fs::write(&tf, o.text.replace('\n', " ")).map_err(|e| e.to_string())?;
+            let tf_esc = escape_drawtext_path(&tf);
+            let (r, g, b) = parse_hex_color(&o.color);
+            let fontfile = pick_font(&o.text, o.bold, o.italic);
+            let drawtext = format!(
+                "drawtext=fontfile='{fontfile}':textfile='{tf_esc}':expansion=none:fontsize={fs:.0}:fontcolor=0x{r:02x}{g:02x}{b:02x}:x=(w-text_w)*{ox:.4}:y=(h-text_h)*{oy:.4},format=rgba",
+                r = r as u32,
+                g = g as u32,
+                b = b as u32
+            );
+            let output = crate::hidden_command(ffmpeg)
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("color=c=black@0.0:s={canvas_w}x{canvas_h},format=rgba"),
+                    "-vf",
+                    &drawtext,
+                    "-frames:v",
+                    "1",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "rgba",
+                    "pipe:1",
+                ])
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| format!("Không render được chữ chèn: {e}"))?;
+            let _ = std::fs::remove_file(&tf);
+            if !output.status.success() || output.stdout.len() != canvas_w * canvas_h * 4 {
+                return Err(format!(
+                    "Không render được chữ chèn \"{}\": {}",
+                    o.text,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+            let full_rgba = output.stdout;
+            let (mut x0, mut y0, mut x1, mut y1) = (canvas_w, canvas_h, 0usize, 0usize);
+            let mut found = false;
+            for y in 0..canvas_h {
+                for x in 0..canvas_w {
+                    if full_rgba[(y * canvas_w + x) * 4 + 3] > 8 {
+                        found = true;
+                        x0 = x0.min(x);
+                        y0 = y0.min(y);
+                        x1 = x1.max(x);
+                        y1 = y1.max(y);
+                    }
                 }
             }
-        }
-        if found {
+            let entry = if found {
+                let bw = x1 - x0 + 1;
+                let bh = y1 - y0 + 1;
+                let mut cropped = vec![0u8; bw * bh * 4];
+                for y in y0..=y1 {
+                    let s = (y * canvas_w + x0) * 4;
+                    let d = (y - y0) * bw * 4;
+                    cropped[d..d + bw * 4].copy_from_slice(&full_rgba[s..s + bw * 4]);
+                }
+                Some((cropped, (x0, y0, x1, y1)))
+            } else {
+                None
+            };
+            glyph_cache.insert(cache_key, entry.clone());
+            entry
+        };
+        if let Some((rgba, bbox)) = rendered {
             pills.push(TextPill {
                 start: o.start,
                 end: o.end,
                 rgba,
-                bbox: (x0, y0, x1, y1),
+                bbox,
                 font_px: fs,
                 bg_enabled: o.bg_enabled,
                 bg_rgb: parse_hex_color(&o.bg_color),
                 bg_radius_em: o.bg_radius.clamp(0.0, 1.0),
+                bg_alpha: o.bg_alpha.clamp(0.0, 1.0),
+                pad_x_em: o.pad_x_em.clamp(0.0, 2.0),
             });
         }
     }
@@ -2252,9 +2599,10 @@ fn render_text_pills(
 /// Vẽ nền pill bo góc (SDF + khử răng cưa) rồi phủ lớp chữ premultiplied.
 fn draw_text_pill(out: &mut [u8], canvas_w: usize, canvas_h: usize, pill: &TextPill) {
     let (bx0, by0, bx1, by1) = pill.bbox;
+    let bw = bx1 - bx0 + 1;
     let fs = pill.font_px;
     // Padding khớp CSS preview; dọc cộng thêm nửa phần line-height 1.25 thừa.
-    let pad_x = 0.45 * fs;
+    let pad_x = pill.pad_x_em * fs;
     let pad_y = 0.305 * fs;
     let radius = pill.bg_radius_em * fs;
     let rx0 = bx0 as f64 - pad_x;
@@ -2282,8 +2630,7 @@ fn draw_text_pill(out: &mut [u8], canvas_w: usize, canvas_h: usize, pill: &TextP
                 if cov <= 0.0 {
                     continue;
                 }
-                // Nền màu đã chọn ở alpha 0.45 như preview.
-                let a = 0.45 * cov;
+                let a = pill.bg_alpha * cov;
                 let idx = (y * canvas_w + x) * 3;
                 out[idx] = (br * a + out[idx] as f64 * (1.0 - a)).round() as u8;
                 out[idx + 1] = (bgc * a + out[idx + 1] as f64 * (1.0 - a)).round() as u8;
@@ -2291,10 +2638,12 @@ fn draw_text_pill(out: &mut [u8], canvas_w: usize, canvas_h: usize, pill: &TextP
             }
         }
     }
-    // Lớp chữ premultiplied: dst = src_rgb + dst * (1 - alpha).
+    // Lớp chữ premultiplied (đọc theo tọa độ cục bộ trong bbox): dst = src_rgb + dst * (1 - alpha).
     for y in by0..=by1.min(canvas_h - 1) {
+        let ly = y - by0;
         for x in bx0..=bx1.min(canvas_w - 1) {
-            let s = (y * canvas_w + x) * 4;
+            let lx = x - bx0;
+            let s = (ly * bw + lx) * 4;
             let a = pill.rgba[s + 3] as f64 / 255.0;
             if a <= 0.0 {
                 continue;
@@ -2739,7 +3088,8 @@ fn probe_has_audio(ffmpeg: &Path, input_path: &str) -> bool {
 
 /// Vẽ vùng mờ lên frame đã composite: vùng ở tọa độ màn hình nguồn, đổi qua
 /// camera (scale + tâm hiệu dụng) sang pixel canvas rồi blur/pixelate tại chỗ,
-/// kẹp trong khung màn hình (pad..pad+inner) để không lem ra nền.
+/// kẹp trong khung màn hình (pad..pad+inner) và cắt theo mặt nạ bo góc `mask`
+/// để không bao giờ lem ra ngoài 4 góc bo tròn lên nền gradient/ảnh.
 #[allow(clippy::too_many_arguments)]
 fn draw_blur_region(
     out: &mut [u8],
@@ -2749,6 +3099,7 @@ fn draw_blur_region(
     pad_y: usize,
     inner_w: usize,
     inner_h: usize,
+    mask: &[u8],
     cam: &CameraState,
     region: &BlurRegion,
 ) {
@@ -2765,6 +3116,11 @@ fn draw_blur_region(
     }
     let (rw, rh) = (x1 - x0, y1 - y0);
     let strength = region.strength.clamp(1.0, 40.0) * (canvas_w as f64 / 1280.0).max(0.35);
+    let mask_at = |ly: usize, lx: usize| -> u8 {
+        let my = y0 + ly - pad_y;
+        let mx = x0 + lx - pad_x;
+        mask.get(my * inner_w + mx).copied().unwrap_or(255)
+    };
     // Sao chép vùng ra buffer riêng để blur không tự lem theo chiều quét.
     let mut src = vec![0u8; rw * rh * 3];
     for y in 0..rh {
@@ -2778,18 +3134,37 @@ fn draw_blur_region(
                 let bw = block.min(rw - bx);
                 let bh = block.min(rh - by);
                 let mut sum = [0u64; 3];
+                let mut n = 0u64;
                 for y in by..by + bh {
                     for x in bx..bx + bw {
+                        if mask_at(y, x) == 0 {
+                            continue;
+                        }
                         let i = (y * rw + x) * 3;
                         for c in 0..3 { sum[c] += src[i + c] as u64; }
+                        n += 1;
                     }
                 }
-                let n = (bw * bh) as u64;
+                if n == 0 {
+                    continue;
+                }
                 let avg = [(sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8];
                 for y in by..by + bh {
                     let drow = ((y0 + y) * canvas_w + x0 + bx) * 3;
                     for x in 0..bw {
-                        out[drow + x * 3..drow + x * 3 + 3].copy_from_slice(&avg);
+                        let m = mask_at(y, bx + x);
+                        if m == 0 {
+                            continue;
+                        }
+                        let di = drow + x * 3;
+                        if m == 255 {
+                            out[di..di + 3].copy_from_slice(&avg);
+                        } else {
+                            let mf = m as f64 / 255.0;
+                            for c in 0..3 {
+                                out[di + c] = (avg[c] as f64 * mf + out[di + c] as f64 * (1.0 - mf)).round() as u8;
+                            }
+                        }
                     }
                 }
             }
@@ -2815,6 +3190,10 @@ fn draw_blur_region(
     }
     for y in 0..rh {
         for x in 0..rw {
+            let m = mask_at(y, x);
+            if m == 0 {
+                continue;
+            }
             let mut sum = [0u64; 3];
             let mut n = 0u64;
             for dy in -r..=r {
@@ -2824,7 +3203,15 @@ fn draw_blur_region(
                 n += 1;
             }
             let d = ((y0 + y) * canvas_w + x0 + x) * 3;
-            for c in 0..3 { out[d + c] = (sum[c] / n) as u8; }
+            if m == 255 {
+                for c in 0..3 { out[d + c] = (sum[c] / n) as u8; }
+            } else {
+                let mf = m as f64 / 255.0;
+                for c in 0..3 {
+                    let bv = (sum[c] / n) as f64;
+                    out[d + c] = (bv * mf + out[d + c] as f64 * (1.0 - mf)).round() as u8;
+                }
+            }
         }
     }
 }
@@ -2917,7 +3304,9 @@ pub fn highlight_fade_alpha(region: &HighlightRegion, t: f64) -> f64 {
 /// Vẽ TẤT CẢ vùng nổi bật đang hiện trong 1 lần hợp nhất mask: pixel nằm
 /// trong BẤT KỲ vùng nào cũng giữ nét; nền ngoài mọi vùng chỉ bị blur 1 lần
 /// (cường độ mạnh nhất) + dim 1 lần (đậm nhất) — nhiều vùng không cộng dồn
-/// độ tối. Viền từng vùng vẽ riêng sau cùng (bo góc, nét liền/đứt, fade).
+/// độ tối, tôn trọng mặt nạ bo góc `mask`. Viền từng vùng sinh trên toạ độ
+/// chưa kẹp (không tạo viền giả dọc mép khi camera zoom) và đóng dấu vào mask
+/// để blend alpha đúng 1 lần mỗi pixel (không cộng dồn khi fade-in/fade-out).
 #[allow(clippy::too_many_arguments)]
 fn draw_highlight_regions(
     out: &mut [u8],
@@ -2927,6 +3316,7 @@ fn draw_highlight_regions(
     pad_y: usize,
     inner_w: usize,
     inner_h: usize,
+    mask: &[u8],
     cam: &CameraState,
     regions: &[&HighlightRegion],
     t: f64,
@@ -2940,13 +3330,14 @@ fn draw_highlight_regions(
     let iy1 = (pad_y + inner_h) as i64;
     let scale_px = canvas_w as f64 / 1280.0;
 
-    // Hình chữ nhật từng vùng trong toạ độ canvas (kẹp trong khung màn hình,
-    // không tự đổi tỷ lệ vùng của user).
+    // Hình chữ nhật từng vùng trong toạ độ canvas CHƯA KẸP vào khung màn hình
+    // để khi camera zoom đẩy một cạnh ra ngoài khung, vùng bị cắt tự nhiên
+    // như CSS overflow:hidden (không vẽ cạnh viền giả dọc mép màn hình).
     struct Rect {
-        x0: i64,
-        y0: i64,
-        x1: i64,
-        y1: i64,
+        x0: f64,
+        y0: f64,
+        x1: f64,
+        y1: f64,
         radius: f64,
         alpha: f64,
         full_screen: bool,
@@ -2959,10 +3350,10 @@ fn draw_highlight_regions(
             let fx1 = 0.5 + (region.x + region.w - cam.cx_eff) * cam.scale;
             let fy1 = 0.5 + (region.y + region.h - cam.cy_eff) * cam.scale;
             Rect {
-                x0: ((pad_x as f64 + fx0 * inner_w as f64).floor() as i64).clamp(ix0, ix1),
-                y0: ((pad_y as f64 + fy0 * inner_h as f64).floor() as i64).clamp(iy0, iy1),
-                x1: ((pad_x as f64 + fx1 * inner_w as f64).ceil() as i64).clamp(ix0, ix1),
-                y1: ((pad_y as f64 + fy1 * inner_h as f64).ceil() as i64).clamp(iy0, iy1),
+                x0: (pad_x as f64 + fx0 * inner_w as f64).floor(),
+                y0: (pad_y as f64 + fy0 * inner_h as f64).floor(),
+                x1: (pad_x as f64 + fx1 * inner_w as f64).ceil(),
+                y1: (pad_y as f64 + fy1 * inner_h as f64).ceil(),
                 radius: region.border_radius.clamp(0.0, 32.0) * scale_px,
                 alpha: highlight_fade_alpha(region, t),
                 full_screen: region.x <= 0.001
@@ -2973,20 +3364,22 @@ fn draw_highlight_regions(
         })
         .collect();
     let inside_any = |px: i64, py: i64| -> bool {
+        let pxf = px as f64 + 0.5;
+        let pyf = py as f64 + 0.5;
         rects.iter().any(|r| {
-            if px < r.x0 || px >= r.x1 || py < r.y0 || py >= r.y1 {
+            if pxf < r.x0 || pxf >= r.x1 || pyf < r.y0 || pyf >= r.y1 {
                 return false;
             }
-            let hw = (r.x1 - r.x0) as f64 / 2.0;
-            let hh = (r.y1 - r.y0) as f64 / 2.0;
+            let hw = (r.x1 - r.x0) / 2.0;
+            let hh = (r.y1 - r.y0) / 2.0;
             let rad = r.radius.min(hw).min(hh);
             if rad <= 0.5 {
                 return true;
             }
-            let cx = (r.x0 + r.x1) as f64 / 2.0;
-            let cy = (r.y0 + r.y1) as f64 / 2.0;
-            let qx = ((px as f64 + 0.5 - cx).abs() - (hw - rad)).max(0.0);
-            let qy = ((py as f64 + 0.5 - cy).abs() - (hh - rad)).max(0.0);
+            let cx = (r.x0 + r.x1) / 2.0;
+            let cy = (r.y0 + r.y1) / 2.0;
+            let qx = ((pxf - cx).abs() - (hw - rad)).max(0.0);
+            let qy = ((pyf - cy).abs() - (hh - rad)).max(0.0);
             (qx * qx + qy * qy).sqrt() <= rad
         })
     };
@@ -3024,29 +3417,49 @@ fn draw_highlight_regions(
     if blurred.is_some() || dim_best.is_some() {
         for y in 0..inner_h {
             let py = iy0 + y as i64;
+            let mask_row = &mask[y * inner_w..(y + 1) * inner_w];
             for x in 0..inner_w {
+                let m = mask_row[x];
+                if m == 0 {
+                    continue;
+                }
                 let px = ix0 + x as i64;
                 if inside_any(px, py) {
                     continue;
                 }
                 let d = (py as usize * canvas_w + px as usize) * 3;
+                let mut cur = [out[d] as f64, out[d + 1] as f64, out[d + 2] as f64];
                 if let Some(blurred) = &blurred {
                     let src_i = (y * inner_w + x) * 3;
-                    out[d..d + 3].copy_from_slice(&blurred[src_i..src_i + 3]);
+                    cur = [
+                        blurred[src_i] as f64,
+                        blurred[src_i + 1] as f64,
+                        blurred[src_i + 2] as f64,
+                    ];
                 }
                 if let Some((opacity, (dr, dg, db))) = dim_best {
                     let dim = [dr, dg, db];
                     for c in 0..3 {
-                        out[d + c] = (out[d + c] as f64 * (1.0 - opacity) + dim[c] * opacity)
-                            .round() as u8;
+                        cur[c] = cur[c] * (1.0 - opacity) + dim[c] * opacity;
+                    }
+                }
+                if m == 255 {
+                    for c in 0..3 {
+                        out[d + c] = cur[c].round() as u8;
+                    }
+                } else {
+                    let mf = m as f64 / 255.0;
+                    for c in 0..3 {
+                        out[d + c] = (cur[c] * mf + out[d + c] as f64 * (1.0 - mf)).round() as u8;
                     }
                 }
             }
         }
     }
 
-    // Viền từng vùng: đi dọc chu vi hình chữ nhật bo góc, đóng dấu đĩa bán
-    // kính t/2 (nét đứt theo độ dài cung). Viền nằm trong mép vùng.
+    // Viền từng vùng: đi dọc chu vi hình chữ nhật bo góc (chưa kẹp), đóng dấu
+    // vào mặt nạ cục bộ rồi blend màu viền ĐÚNG 1 LẦN mỗi pixel theo `rect.alpha`
+    // và cắt theo `mask` bo góc màn hình (không cộng dồn alpha, không tạo viền giả).
     for (region, rect) in regions.iter().zip(rects.iter()) {
         if region.border_width <= 0.01 || rect.x1 <= rect.x0 || rect.y1 <= rect.y0 {
             continue;
@@ -3054,27 +3467,37 @@ fn draw_highlight_regions(
         if rect.alpha <= 0.001 {
             continue;
         }
+        let rw = rect.x1 - rect.x0;
+        let rh = rect.y1 - rect.y0;
         let t_px = (region.border_width.clamp(0.0, 16.0) * scale_px)
             .round()
-            .clamp(1.0, ((rect.x1 - rect.x0).min(rect.y1 - rect.y0) as f64 / 2.0).max(1.0));
+            .clamp(1.0, (rw.min(rh) / 2.0).max(1.0));
         let (br, bgc, bb) = parse_hex_color_or(&region.border_color, (53.0, 167.0, 255.0));
         let border = [br, bgc, bb];
         let dashed = region.border_style == "dashed";
         let dash = (t_px * 3.0).max(6.0);
         let period = dash * 2.0;
         let half = t_px / 2.0;
-        let (x0, y0, x1, y1) = (
-            rect.x0 as f64,
-            rect.y0 as f64,
-            rect.x1 as f64,
-            rect.y1 as f64,
-        );
+        let (x0, y0, x1, y1) = (rect.x0, rect.y0, rect.x1, rect.y1);
         let rad = rect
             .radius
-            .min((x1 - x0) / 2.0)
-            .min((y1 - y0) / 2.0)
+            .min(rw / 2.0)
+            .min(rh / 2.0)
             .max(0.0);
         let rc = (rad - half).max(0.0); // bán kính đường tâm viền
+        let stamp_r = half.ceil() as i64;
+        // Bbox viền đã cắt vào khung màn hình: nếu ngoài hoàn toàn thì bỏ qua sớm.
+        let bx0 = ((x0.floor() as i64) - stamp_r).max(ix0);
+        let by0 = ((y0.floor() as i64) - stamp_r).max(iy0);
+        let bx1 = ((x1.ceil() as i64) + stamp_r).min(ix1);
+        let by1 = ((y1.ceil() as i64) + stamp_r).min(iy1);
+        if bx1 <= bx0 || by1 <= by0 {
+            continue;
+        }
+        let bw = (bx1 - bx0) as usize;
+        let bh = (by1 - by0) as usize;
+        let mut border_mask = vec![0u8; bw * bh];
+
         // Các đoạn chu vi: (điểm đầu, điểm cuối) thẳng + cung góc.
         // Sinh điểm mẫu mỗi ~0.5px kèm độ dài cung tích lũy.
         let mut pts: Vec<(f64, f64, f64)> = Vec::new();
@@ -3110,9 +3533,14 @@ fn draw_highlight_regions(
         push_arc(&mut pts, &mut arc, l + rc, bt - rc, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
         push_seg(&mut pts, &mut arc, l, bt - rc, l, tp + rc);
         push_arc(&mut pts, &mut arc, l + rc, tp + rc, std::f64::consts::PI, 3.0 * std::f64::consts::FRAC_PI_2);
-        let stamp_r = half.ceil() as i64;
+
         for (cx, cy, dist) in pts {
             if dashed && dist.rem_euclid(period) >= dash {
+                continue;
+            }
+            let cx_i = cx.round() as i64;
+            let cy_i = cy.round() as i64;
+            if cx_i + stamp_r < bx0 || cx_i - stamp_r >= bx1 || cy_i + stamp_r < by0 || cy_i - stamp_r >= by1 {
                 continue;
             }
             for dy in -stamp_r..=stamp_r {
@@ -3120,36 +3548,67 @@ fn draw_highlight_regions(
                     if (dx * dx + dy * dy) as f64 > half * half + 0.01 {
                         continue;
                     }
-                    let px = cx.round() as i64 + dx;
-                    let py = cy.round() as i64 + dy;
-                    if px < ix0 || px >= ix1 || py < iy0 || py >= iy1 {
+                    let px = cx_i + dx;
+                    let py = cy_i + dy;
+                    if px < bx0 || px >= bx1 || py < by0 || py >= by1 {
                         continue;
                     }
-                    let d = (py as usize * canvas_w + px as usize) * 3;
-                    for c in 0..3 {
-                        out[d + c] = (out[d + c] as f64 * (1.0 - rect.alpha)
-                            + border[c] * rect.alpha)
-                            .round() as u8;
-                    }
+                    border_mask[(py - by0) as usize * bw + (px - bx0) as usize] = 1;
+                }
+            }
+        }
+        for ly in 0..bh {
+            let py = (by0 + ly as i64) as usize;
+            let my = py - pad_y;
+            let row_off = ly * bw;
+            for lx in 0..bw {
+                if border_mask[row_off + lx] == 0 {
+                    continue;
+                }
+                let px = (bx0 + lx as i64) as usize;
+                let mx = px - pad_x;
+                let m = mask.get(my * inner_w + mx).copied().unwrap_or(255);
+                if m == 0 {
+                    continue;
+                }
+                let eff_a = rect.alpha * (m as f64 / 255.0);
+                let d = (py * canvas_w + px) * 3;
+                for c in 0..3 {
+                    out[d + c] =
+                        (out[d + c] as f64 * (1.0 - eff_a) + border[c] * eff_a).round() as u8;
                 }
             }
         }
     }
 }
 
-/// Dựng các "chữ" keycap từ sự kiện phím tắt: hiện 1.4s, gộp lần lặp cùng
-/// tổ hợp trong cửa sổ. Tái dùng pipeline pill chữ nên preview/export khớp.
-fn keystroke_overlays(events: &[CursorEvent], size: f64) -> Vec<TextOverlay> {
+/// Dựng các "chữ" keycap từ sự kiện phím tắt: hiện tối đa 1.4s, lọc bỏ phím
+/// ngoài trim hoặc trong đoạn cắt ripple, gộp lần lặp cùng tổ hợp và cắt
+/// `end` của phím cũ khi có phím mới để không bao giờ chồng chữ lên nhau.
+/// Nền alpha 0.82 và padding ngang 0.55em khớp CSS preview `.keycap-pill`.
+fn keystroke_overlays(
+    events: &[CursorEvent],
+    size: f64,
+    trim_start: f64,
+    trim_end: f64,
+    cuts: &[(f64, f64)],
+) -> Vec<TextOverlay> {
     let mut out: Vec<TextOverlay> = Vec::new();
     for e in events.iter().filter(|e| e.kind == "key") {
         let Some(label) = e.key.as_deref().filter(|k| !k.trim().is_empty()) else {
             continue;
         };
         let t = e.t as f64 / 1000.0;
+        if t < trim_start - 0.001 || t > trim_end + 0.001 || in_cut(t, cuts) {
+            continue;
+        }
         if let Some(last) = out.last_mut() {
             if last.text == label && t <= last.end {
                 last.end = t + 1.4;
                 continue;
+            }
+            if t < last.end {
+                last.end = t;
             }
         }
         out.push(TextOverlay {
@@ -3157,7 +3616,7 @@ fn keystroke_overlays(events: &[CursorEvent], size: f64) -> Vec<TextOverlay> {
             start: t,
             end: t + 1.4,
             x: 0.5,
-            y: 0.93,
+            y: 0.945,
             size: size.clamp(16.0, 64.0),
             color: "#ffffff".into(),
             bg_enabled: true,
@@ -3165,8 +3624,11 @@ fn keystroke_overlays(events: &[CursorEvent], size: f64) -> Vec<TextOverlay> {
             bg_radius: 0.35,
             bold: true,
             italic: false,
+            bg_alpha: 0.82,
+            pad_x_em: 0.55,
         });
     }
+    out.retain(|o| o.end > o.start + 1e-6);
     out
 }
 
@@ -3250,7 +3712,14 @@ pub fn run_export(
         return Err(format!("Không thấy file video: {input_path}"));
     }
 
-    let (src_w, src_h, probed_dur, avg_fps, tbr) = probe_video(ffmpeg, &input_path);
+    let (src_w, src_h, probed_dur_raw, avg_fps, tbr) = probe_video(ffmpeg, &input_path);
+    let probed_dur = if probed_dur_raw > 0.0 {
+        probed_dur_raw
+    } else {
+        opts.duration_hint
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .unwrap_or(0.0)
+    };
 
     // Chuẩn hóa khoảng cắt đầu/cuối (trim in/out).
     let mut trim_start = opts.trim_start.unwrap_or(0.0).max(0.0);
@@ -3284,8 +3753,15 @@ pub fn run_export(
 
     let mut moves = events;
     moves.sort_by_key(|e| e.t);
+    // Chỉ giữ sự kiện chuột (move/click) cho con trỏ + idle — bỏ `kind == "key"`
+    // có tọa độ giả (0.5, 0.5) để chuột không giật về tâm mỗi lần bấm phím tắt.
+    let pointer_moves: Vec<CursorEvent> = moves
+        .iter()
+        .filter(|e| e.kind != "key")
+        .cloned()
+        .collect();
     // Lọc click nằm trong đoạn cắt để cụm camera không bị kéo về các click đã cắt bỏ.
-    let active_events: Vec<CursorEvent> = moves
+    let active_events: Vec<CursorEvent> = pointer_moves
         .iter()
         .filter(|e| {
             if e.kind != "click" {
@@ -3307,7 +3783,7 @@ pub fn run_export(
     let smoothing = opts.smoothing.clamp(0.0, 1.0);
     // Mốc hoạt động chuột cho ẩn-khi-đứng-yên (rỗng khi tắt option).
     let cursor_activity = if opts.cursor_hide_idle {
-        cursor_activity_times(&moves)
+        cursor_activity_times(&pointer_moves)
     } else {
         Vec::new()
     };
@@ -3406,7 +3882,7 @@ pub fn run_export(
     };
     let mask = build_rounded_mask(inner_w, inner_h, radius);
     const CURSOR_SPRITE_SIZE: usize = 128;
-    let cursor_sprite = if !moves.is_empty() {
+    let cursor_sprite = if !pointer_moves.is_empty() {
         Some(build_macos_cursor_sprite(CURSOR_SPRITE_SIZE, &opts.cursor_style))
     } else {
         None
@@ -3422,7 +3898,13 @@ pub fn run_export(
     // Chữ chèn: render sẵn lớp trong suốt, compositor vẽ pill bo góc khớp preview.
     let mut all_text_overlays = opts.text_overlays.clone();
     if opts.keystrokes_enabled {
-        all_text_overlays.extend(keystroke_overlays(&moves, opts.keystroke_size));
+        all_text_overlays.extend(keystroke_overlays(
+            &moves,
+            opts.keystroke_size,
+            trim_start,
+            trim_end_abs,
+            &cuts_norm,
+        ));
     }
     let text_pills = render_text_pills(
         ffmpeg,
@@ -3761,6 +4243,7 @@ pub fn run_export(
     // Frame nguồn hiện giữ: tốc độ <1 dùng lại frame (slow-motion), tốc độ >1
     // đọc bỏ qua frame thừa. Decoder vẫn chạy fps xuất theo thời gian nguồn.
     let mut src_holder: Option<Vec<u8>> = None;
+    let mut colored_src_buf: Vec<u8> = Vec::new();
     let mut src_holder_idx: i64 = -1;
     let mut next_src_idx: u64 = 0;
     let mut decoder_eof = false;
@@ -3786,8 +4269,14 @@ pub fn run_export(
             None => break,
         };
         // Đóng băng hình (vùng nổi bật bật freezeFrame): frame nguồn + camera +
-        // con trỏ giữ tại start của vùng; chữ/media/viền vẫn theo t thật.
-        let scene_t = freeze_scene_time(&opts.highlight_regions, t);
+        // con trỏ giữ tại start của vùng (kẹp >= trim_start, bỏ qua nếu trong cut);
+        // chữ/media/viền vẫn theo t thật.
+        let scene_t = freeze_scene_time_clamped(
+            &opts.highlight_regions,
+            t,
+            trim_start,
+            &cuts_norm,
+        );
         let desired_idx = ((scene_t - trim_start) * export_fps as f64).floor().max(0.0) as u64;
         while !decoder_eof
             && (src_holder.is_none() || (src_holder_idx as u64) < desired_idx)
@@ -3865,9 +4354,26 @@ pub fn run_export(
 
         let cam = camera_at(&clusters, scene_t, &cam_cfg);
 
+        // 0. Bộ lọc màu (toàn video / đoạn ghi đè / vùng khoanh screen-space):
+        //    chỉ tác động frame video nguồn TRƯỚC khi ghép nền/chữ/con trỏ/media.
+        let frame_for_screen: &[u8] = if apply_color_filters_to_frame(
+            src_buf,
+            &mut colored_src_buf,
+            dec_w,
+            dec_h,
+            &opts.color_filter,
+            &opts.color_segments,
+            &opts.color_regions,
+            t,
+        ) {
+            &colored_src_buf
+        } else {
+            src_buf
+        };
+
         // 1. Sub-pixel bilinear zoom/pan + nền gradient + bóng đổ + mặt nạ bo góc.
         render_screen_parallel(
-            src_buf,
+            frame_for_screen,
             dec_w,
             dec_h,
             &bg_rgb,
@@ -3891,7 +4397,7 @@ pub fn run_export(
             .collect();
         draw_highlight_regions(
             &mut out_buf, canvas_w, canvas_h, pad_x, pad_y, inner_w, inner_h,
-            &cam, &active_highlight, t,
+            &mask, &cam, &active_highlight, t,
         );
 
         // 1b. Vùng mờ dữ liệu nhạy cảm (screen space, bám camera) — vẽ sau
@@ -3900,7 +4406,7 @@ pub fn run_export(
             if region.end > region.start && t >= region.start && t <= region.end {
                 draw_blur_region(
                     &mut out_buf, canvas_w, canvas_h, pad_x, pad_y, inner_w, inner_h,
-                    &cam, region,
+                    &mask, &cam, region,
                 );
             }
         }
@@ -3969,7 +4475,7 @@ pub fn run_export(
         if let Some(ref sprite) = cursor_sprite {
             let cursor_alpha = cursor_idle_alpha(&cursor_activity, scene_t, opts.cursor_hide_idle);
             if cursor_alpha > 0.004 && cursor_visible_at(&clicks, scene_t, &opts.cursor_visibility) {
-            let (cx_raw, cy_raw) = cursor_at(&moves, &clicks, scene_t, smoothing);
+            let (cx_raw, cy_raw) = cursor_at(&pointer_moves, &clicks, scene_t, smoothing);
             let fx = 0.5 + (cx_raw - cam.cx_eff) * cam.scale;
             let fy = 0.5 + (cy_raw - cam.cy_eff) * cam.scale;
             if (-0.06..=1.06).contains(&fx) && (-0.06..=1.06).contains(&fy) {
@@ -4042,11 +4548,19 @@ pub fn run_export(
     for rt in media_runtimes.iter_mut() {
         rt.shutdown();
     }
+    let mut decoder_stopped_early = false;
     if abort.is_some() {
         // Giết cả hai FFmpeg để writer/reader đang chặn pipe được giải phóng.
         let _ = decoder.kill();
         let _ = encoder.kill();
     } else {
+        // Khi đóng băng hình hoặc cắt ripple ở cuối clip, vòng lặp hoàn tất bình thường
+        // trước khi decoder chạy tới EOF: đóng decoder chủ động và bỏ qua mã thoát
+        // Broken pipe/SIGPIPE của decoder để không tự xóa file đã xuất xong (P0-1).
+        if !decoder_eof {
+            decoder_stopped_early = true;
+            let _ = decoder.kill();
+        }
         progress(97.0);
     }
     let writer_res = writer_handle
@@ -4102,7 +4616,7 @@ pub fn run_export(
         let tail: String = tail.chars().rev().take(300).collect::<String>().chars().rev().collect();
         return Err(format!("{e} Chi tiết FFmpeg: {tail}"));
     }
-    if dec_status.map(|s| !s.success()).unwrap_or(true) {
+    if !decoder_stopped_early && dec_status.map(|s| !s.success()).unwrap_or(true) {
         let _ = std::fs::remove_file(&out_path);
         return Err(format!("FFmpeg giải mã lỗi: {}", dec_err.trim()));
     }
@@ -4224,7 +4738,8 @@ mod ripple_blur_key_tests {
             id: 1, start: 0.0, end: 1.0, x: 0.0, y: 0.0, w: 1.0, h: 1.0,
             strength: 32.0, mode: "pixelate".into(),
         };
-        draw_blur_region(&mut out, w, h, 0, 0, w, h, &cam, &region);
+        let mask = vec![255u8; w * h];
+        draw_blur_region(&mut out, w, h, 0, 0, w, h, &mask, &cam, &region);
         let mid = out[(32 * w + 32) * 3];
         assert!((100..=155).contains(&mid), "pixelate phải ra xám, got {mid}");
     }
@@ -4237,10 +4752,87 @@ mod ripple_blur_key_tests {
         let overlays = keystroke_overlays(
             &[mk(1000, "Ctrl+S"), mk(1800, "Ctrl+S"), mk(5000, "Ctrl+Z")],
             30.0,
+            0.0,
+            10.0,
+            &[],
         );
         assert_eq!(overlays.len(), 2);
         assert_eq!(overlays[0].text, "Ctrl+S");
         assert!((overlays[0].end - 3.2).abs() < 1e-9);
+        assert!((overlays[0].bg_alpha - 0.82).abs() < 1e-9);
+    }
+
+    #[test]
+    fn keystroke_overlays_truncate_overlap_and_filter_cuts() {
+        let mk = |t: u64, key: &str| CursorEvent {
+            t, x: 0.5, y: 0.5, kind: "key".into(), key: Some(key.into()),
+        };
+        // P1-10: Ctrl+C lúc 1.0s và Ctrl+V lúc 1.5s -> cắt end của Ctrl+C về 1.5s;
+        // Ctrl+X lúc 4.5s trong đoạn cắt [3.0, 5.0] phải bị loại bỏ.
+        let overlays = keystroke_overlays(
+            &[mk(1000, "Ctrl+C"), mk(1500, "Ctrl+V"), mk(4500, "Ctrl+X"), mk(6000, "Ctrl+A")],
+            30.0,
+            0.0,
+            10.0,
+            &[(3.0, 5.0)],
+        );
+        assert_eq!(overlays.len(), 3);
+        assert_eq!(overlays[0].text, "Ctrl+C");
+        assert!((overlays[0].end - 1.5).abs() < 1e-9, "phải cắt end về 1.5s để không chồng chữ");
+        assert_eq!(overlays[1].text, "Ctrl+V");
+        assert!((overlays[1].start - 1.5).abs() < 1e-9);
+        assert_eq!(overlays[2].text, "Ctrl+A");
+    }
+
+    #[test]
+    fn cursor_ignores_key_events_at_center() {
+        // P1-5: event kind="key" ở (0.5, 0.5) không được làm chuột giật về giữa màn hình
+        // và không được đánh thức cursor_activity_times.
+        let events = vec![
+            CursorEvent { t: 0, x: 0.1, y: 0.1, kind: "move".into(), key: None },
+            CursorEvent { t: 1000, x: 0.5, y: 0.5, kind: "key".into(), key: Some("Ctrl+S".into()) },
+            CursorEvent { t: 2000, x: 0.1, y: 0.1, kind: "move".into(), key: None },
+        ];
+        let (x, y) = cursor_at(&events, &[], 1.0, 0.5);
+        assert!((x - 0.1).abs() < 1e-6 && (y - 0.1).abs() < 1e-6, "got ({x},{y})");
+        let act = cursor_activity_times(&events);
+        assert_eq!(act, vec![0.0], "event key không được tính là hoạt động chuột");
+    }
+
+    #[test]
+    fn gif_source_resolution_is_capped_at_720p() {
+        // P1-4: GIF với resolution = "source" phải kẹp cạnh ngắn <= 720 cho mọi tỉ lệ.
+        for ratio in [
+            AspectRatio::Original,
+            AspectRatio::Ratio16x9,
+            AspectRatio::Ratio9x16,
+            AspectRatio::Ratio1x1,
+        ] {
+            let (cw, ch, _, _, _, _) =
+                compute_layout(1920, 1080, 5.0, ratio, ExportFormat::Gif, "source");
+            let short_edge = cw.min(ch);
+            assert!(
+                short_edge <= 720,
+                "GIF source ở {ratio:?} vượt 720p: {cw}x{ch}"
+            );
+        }
+    }
+
+    #[test]
+    fn cursor_dot_sprite_has_round_shadow_not_arrow() {
+        // P2-4: style "dot" không được vẽ bóng hình đuôi mũi tên ở (gx=14, gy=26).
+        let sprite = build_macos_cursor_sprite(128, "dot");
+        let px = (14.0 / 32.0 * 128.0) as usize;
+        let py = (26.0 / 32.0 * 128.0) as usize;
+        let alpha = sprite[(py * 128 + px) * 4 + 3];
+        assert_eq!(alpha, 0, "đuôi mũi tên không được có bóng ở style dot, alpha={alpha}");
+    }
+
+    #[test]
+    fn drawtext_path_escapes_single_quotes() {
+        // P2-7: đường dẫn có dấu nháy đơn không làm vỡ cú pháp single-quoted filter.
+        let esc = escape_drawtext_path(Path::new("C:\\Users\\O'Brien\\a:b.txt"));
+        assert_eq!(esc, "C\\:/Users/O'\\''Brien/a\\:b.txt");
     }
 
     fn hl_region() -> HighlightRegion {
@@ -4264,7 +4856,8 @@ mod ripple_blur_key_tests {
             k: 0.0, scale: 1.0, cx_eff: 0.5, cy_eff: 0.5,
             left: 0.0, top: 0.0, view_w: 1.0,
         };
-        draw_highlight_regions(&mut out, w, h, 0, 0, w, h, &cam, &[&hl_region()], 3.5);
+        let mask = vec![255u8; w * h];
+        draw_highlight_regions(&mut out, w, h, 0, 0, w, h, &mask, &cam, &[&hl_region()], 3.5);
         let px = |x: usize, y: usize| {
             let i = (y * w + x) * 3;
             [out[i], out[i + 1], out[i + 2]]
@@ -4277,6 +4870,84 @@ mod ripple_blur_key_tests {
         );
         // Viền dày 4px ở thang 1280 -> 4*128/1280 = 0.4 -> tối thiểu 1px tại mép vùng (32,64).
         assert_eq!(px(33, 64), [255, 0, 0], "mép vùng phải là viền đỏ");
+    }
+
+    #[test]
+    fn highlight_border_alpha_not_accumulated_and_respects_screen_mask() {
+        // P1-2: viền dày 8px ở canvas 1280 (t_px = 8) tại fade ~ 0.2 trên nền đen
+        // chỉ blend đúng 1 lần -> kênh R nằm quanh ~51 (20% của 255), không vọt >100.
+        let (w, h) = (1280usize, 200usize);
+        let mut out = vec![0u8; w * h * 3];
+        let cam = CameraState {
+            k: 0.0, scale: 1.0, cx_eff: 0.5, cy_eff: 0.5,
+            left: 0.0, top: 0.0, view_w: 1.0,
+        };
+        let mut region = hl_region();
+        region.start = 2.0;
+        region.end = 5.0;
+        region.x = 0.2;
+        region.y = 0.2;
+        region.w = 0.6;
+        region.h = 0.6;
+        region.blur_enabled = false;
+        region.dim_enabled = false;
+        region.border_width = 8.0;
+        region.border_radius = 0.0;
+        region.border_color = "#ff0000".into();
+        // Tại t = 2.013 -> q = 0.013/0.18 = 0.0722 -> alpha = 1 - (1-q)^3 ≈ 0.201.
+        let t_fade = 2.013;
+        let alpha = highlight_fade_alpha(&region, t_fade);
+        assert!((alpha - 0.20).abs() < 0.02, "alpha={alpha}");
+        let mask = build_rounded_mask(w, h, 24.0);
+        draw_highlight_regions(&mut out, w, h, 0, 0, w, h, &mask, &cam, &[&region], t_fade);
+        // Điểm giữa cạnh trên viền: y = 40..48, x = 640
+        let r_val = out[(44 * w + 640) * 3];
+        assert!(
+            (40..=65).contains(&r_val),
+            "viền alpha ~0.2 không được cộng dồn, expected ~51, got {r_val}"
+        );
+
+        // P1-9: góc bo tròn màn hình (0, 0) nơi mask == 0 không bị dim/blur đè lên.
+        let mut out2 = vec![120u8; 200 * 200 * 3];
+        let mask2 = build_rounded_mask(200, 200, 24.0);
+        assert_eq!(mask2[0], 0);
+        let mut hl2 = hl_region();
+        hl2.dim_enabled = true;
+        hl2.dim_opacity = 0.8;
+        draw_highlight_regions(&mut out2, 200, 200, 0, 0, 200, 200, &mask2, &cam, &[&hl2], 3.5);
+        assert_eq!(out2[0], 120, "góc ngoài bo tròn màn hình phải giữ nguyên màu nền sau highlight");
+        let blur_corner = BlurRegion {
+            id: 1, start: 0.0, end: 5.0, x: 0.0, y: 0.0, w: 0.5, h: 0.5,
+            strength: 12.0, mode: "blur".into(),
+        };
+        draw_blur_region(&mut out2, 200, 200, 0, 0, 200, 200, &mask2, &cam, &blur_corner);
+        assert_eq!(out2[0], 120, "góc ngoài bo tròn màn hình phải giữ nguyên màu nền sau blur");
+    }
+
+    #[test]
+    fn highlight_zoom_clip_does_not_draw_fake_edge_border() {
+        // P1-9: vùng nổi bật kéo ra ngoài mép trái khi zoom -> không vẽ viền giả dọc x=0.
+        let (w, h) = (200usize, 200usize);
+        let mut out = vec![100u8; w * h * 3];
+        let mask = vec![255u8; w * h];
+        let cam = CameraState {
+            k: 1.0, scale: 2.0, cx_eff: 0.5, cy_eff: 0.5,
+            left: 0.25, top: 0.25, view_w: 0.5,
+        };
+        let mut region = hl_region();
+        region.x = 0.1; // fx0 = 0.5 + (0.1 - 0.5)*2 = -0.3 (ngoài khung trái)
+        region.y = 0.35;
+        region.w = 0.4; // fx1 = 0.5 + (0.5 - 0.5)*2 = 0.5 (giữa khung)
+        region.h = 0.3;
+        region.dim_enabled = false;
+        region.blur_enabled = false;
+        region.border_width = 8.0;
+        region.border_radius = 0.0;
+        region.border_color = "#ff0000".into();
+        draw_highlight_regions(&mut out, w, h, 0, 0, w, h, &mask, &cam, &[&region], 3.5);
+        // Cạnh trái x=0, y=100 phải là nền 100 (không có viền đỏ giả).
+        let left_edge = [out[(100 * w + 1) * 3], out[(100 * w + 1) * 3 + 1], out[(100 * w + 1) * 3 + 2]];
+        assert_eq!(left_edge, [100, 100, 100], "không được vẽ viền giả dọc mép trái khi bị zoom cắt");
     }
 
     #[test]
@@ -4293,7 +4964,8 @@ mod ripple_blur_key_tests {
         region.dim_enabled = false;
         region.dim_opacity = 0.0;
         region.border_style = "dashed".into();
-        draw_highlight_regions(&mut out, w, h, 0, 0, w, h, &cam, &[&region], 3.5);
+        let mask = vec![255u8; w * h];
+        draw_highlight_regions(&mut out, w, h, 0, 0, w, h, &mask, &cam, &[&region], 3.5);
         let px = |x: usize, y: usize| out[(y * w + x) * 3];
         assert_eq!(px(4, 4), 200, "ngoài vùng không được đổi khi tắt blur + dim");
         assert_eq!(px(64, 64), 200);
@@ -4326,7 +4998,8 @@ mod ripple_blur_key_tests {
         region.dim_enabled = false;
         region.dim_opacity = 0.0;
         region.border_width = 0.0;
-        draw_highlight_regions(&mut out, w, h, 0, 0, w, h, &cam, &[&region], 3.5);
+        let mask = vec![255u8; w * h];
+        draw_highlight_regions(&mut out, w, h, 0, 0, w, h, &mask, &cam, &[&region], 3.5);
         let outside = out[(8 * w + 8) * 3];
         assert!((90..=165).contains(&outside), "nền ngoài phải mờ thành xám, got {outside}");
         let inside_a = out[(64 * w + 64) * 3];
@@ -4355,7 +5028,8 @@ mod ripple_blur_key_tests {
         let mut b = a.clone();
         b.id = 2;
         b.x = 0.55;
-        draw_highlight_regions(&mut out, w, h, 0, 0, w, h, &cam, &[&a, &b], 3.5);
+        let mask = vec![255u8; w * h];
+        draw_highlight_regions(&mut out, w, h, 0, 0, w, h, &mask, &cam, &[&a, &b], 3.5);
         let corner = out[(4 * w + 4) * 3];
         assert!((105..=125).contains(&corner), "dim 55% một lần -> ~115, got {corner}");
         // Fade: đầu vùng alpha nhỏ, giữa vùng = 1, cuối vùng nhỏ dần.
@@ -4373,7 +5047,24 @@ mod ripple_blur_key_tests {
         region.freeze_frame = true;
         assert_eq!(freeze_scene_time(&[region.clone()], 3.5), 2.0, "đóng băng tại start");
         assert_eq!(freeze_scene_time(&[region.clone()], 5.0), 5.0, "hết vùng thì chạy tiếp");
-        assert_eq!(freeze_scene_time(&[region], 1.0), 1.0);
+        assert_eq!(freeze_scene_time(&[region.clone()], 1.0), 1.0);
+
+        // P1-3: r.start < trim_start được kẹp lên trim_start; 2 vùng chồng đảo thứ tự
+        // chọn vùng bắt đầu sớm hơn để không giật lùi; r.start trong đoạn cắt bị bỏ qua.
+        let mut a = region.clone();
+        a.id = 10;
+        a.start = 3.0;
+        a.end = 5.0;
+        let mut b = region.clone();
+        b.id = 11;
+        b.start = 2.0;
+        b.end = 6.0;
+        // Thứ tự mảng [A(3..5), B(2..6)]: tại t=3.5 chọn 2.0 (sớm nhất) để đơn điệu!
+        assert_eq!(freeze_scene_time_clamped(&[a.clone(), b.clone()], 3.5, 0.0, &[]), 2.0);
+        // Kẹp theo trim_start = 2.5 -> trả 2.5 thay vì 2.0.
+        assert_eq!(freeze_scene_time_clamped(&[b.clone()], 3.5, 2.5, &[]), 2.5);
+        // r.start nằm trong đoạn cắt [1.5, 2.5] -> bỏ qua freeze, trả t thật 3.5.
+        assert_eq!(freeze_scene_time_clamped(&[b], 3.5, 0.0, &[(1.5, 2.5)]), 3.5);
 
         // Tick zoom chuột tắt -> không cụm zoom nào; bật -> như cũ.
         let events = vec![CursorEvent {
@@ -4392,17 +5083,9 @@ mod pill_gradient_tests {
     #[test]
     fn text_pill_corners_rounded_not_square() {
         let (w, h) = (200usize, 100usize);
-        // Lớp chữ giả: hộp đặc alpha ở giữa.
-        let mut rgba = vec![0u8; w * h * 4];
-        for y in 40..60 {
-            for x in 60..140 {
-                let i = (y * w + x) * 4;
-                rgba[i] = 255;
-                rgba[i + 1] = 255;
-                rgba[i + 2] = 255;
-                rgba[i + 3] = 255;
-            }
-        }
+        // Lớp chữ cắt gọn đúng bbox (60..=139, 40..=59) -> 80x20x4 bytes.
+        let (bw, bh) = (80usize, 20usize);
+        let rgba = vec![255u8; bw * bh * 4];
         let pill = TextPill {
             start: 0.0,
             end: 1.0,
@@ -4412,7 +5095,10 @@ mod pill_gradient_tests {
             bg_enabled: true,
             bg_rgb: (0.0, 0.0, 0.0),
             bg_radius_em: 0.3,
+            bg_alpha: 0.45,
+            pad_x_em: 0.45,
         };
+        assert_eq!(pill.rgba.len(), bw * bh * 4);
         let mut out = vec![200u8; w * h * 3];
         draw_text_pill(&mut out, w, h, &pill);
         let px = |x: usize, y: usize| out[(y * w + x) * 3];
@@ -4452,5 +5138,191 @@ mod pill_gradient_tests {
         }
         assert!(bg_preset_bytes("").is_none());
         assert!(bg_preset_bytes("unknown-id").is_none());
+    }
+
+    #[test]
+    fn run_export_succeeds_with_end_freeze_frame_and_end_ripple_cut() {
+        // P0-1: Tự sinh clip mẫu 4s bằng FFmpeg trong temp dir rồi kiểm tra
+        // run_export không tự xóa file thành phẩm khi:
+        // (a) vùng nổi bật bật freeze_frame chạm cuối clip [2.5, 4.0], và
+        // (b) cắt ripple phần cuối clip [2.5, 4.0].
+        let ffmpeg = PathBuf::from(
+            std::env::var("FFMPEG_PATH").unwrap_or_else(|_| "/usr/bin/ffmpeg".to_string()),
+        );
+        if !ffmpeg.exists() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "ssr-p01-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sample = dir.join("sample4s.mp4");
+        let st = crate::hidden_command(&ffmpeg)
+            .args([
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=4",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            ])
+            .arg(&sample)
+            .status()
+            .expect("spawn ffmpeg sample");
+        assert!(st.success(), "tạo clip mẫu 4s thất bại");
+
+        // (a) freeze_frame [2.5, 4.0] chạm cuối clip
+        let mut opts_freeze = ExportOptions::default();
+        opts_freeze.fps = Some(15);
+        opts_freeze.compression = "light".into();
+        opts_freeze.highlight_regions = vec![HighlightRegion {
+            id: 1,
+            start: 2.5,
+            end: 4.0,
+            x: 0.2,
+            y: 0.2,
+            w: 0.5,
+            h: 0.5,
+            blur_enabled: false,
+            blur_strength: 12.0,
+            dim_enabled: true,
+            dim_color: "#000000".into(),
+            dim_opacity: 0.5,
+            border_color: "#35a7ff".into(),
+            border_width: 2.0,
+            border_radius: 6.0,
+            border_style: "solid".into(),
+            freeze_frame: true,
+        }];
+        let out_a = run_export(
+            &ffmpeg,
+            &dir,
+            sample.to_string_lossy().to_string(),
+            Vec::new(),
+            opts_freeze,
+            &|_| {},
+        )
+        .expect("P0-1(a): run_export với freezeFrame chạm cuối clip phải thành công");
+        assert!(PathBuf::from(&out_a).is_file(), "file xuất (a) phải tồn tại");
+        assert!(std::fs::metadata(&out_a).unwrap().len() > 1000);
+
+        // (b) ripple cut [2.5, 4.0] bỏ phần cuối clip
+        let mut opts_cut = ExportOptions::default();
+        opts_cut.fps = Some(15);
+        opts_cut.compression = "light".into();
+        opts_cut.cut_ranges = vec![CutRange {
+            id: 2,
+            start: 2.5,
+            end: 4.0,
+        }];
+        let out_b = run_export(
+            &ffmpeg,
+            &dir,
+            sample.to_string_lossy().to_string(),
+            Vec::new(),
+            opts_cut,
+            &|_| {},
+        )
+        .expect("P0-1(b): run_export với cut ripple chạm cuối clip phải thành công");
+        assert!(PathBuf::from(&out_b).is_file(), "file xuất (b) phải tồn tại");
+        assert!(std::fs::metadata(&out_b).unwrap().len() > 1000);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn color_filter_math_bounds_segment_override_and_region_order() {
+        // 1. Gốc (identity) giữ nguyên pixel mọi giá trị.
+        let id_m = color_grade_matrix(&ColorGrade::default());
+        assert_eq!(apply_color_matrix_rgb(123, 45, 200, &id_m), [123, 45, 200]);
+
+        // 2. Sáng tăng/giảm + kẹp biên 0/255.
+        let bright = color_grade_matrix(&ColorGrade { brightness: 50.0, ..Default::default() });
+        assert_eq!(apply_color_matrix_rgb(100, 100, 100, &bright), [151, 151, 151]);
+        assert_eq!(apply_color_matrix_rgb(240, 240, 240, &bright), [255, 255, 255]);
+        let dark = color_grade_matrix(&ColorGrade { brightness: -100.0, ..Default::default() });
+        assert_eq!(apply_color_matrix_rgb(50, 50, 50, &dark), [0, 0, 0]);
+
+        // 3. Tương phản (+100 -> 2x quanh 0.5): 192 -> 255, 64 -> 0, 128 (0.502) -> 129.
+        let hi_c = color_grade_matrix(&ColorGrade { contrast: 100.0, ..Default::default() });
+        assert_eq!(apply_color_matrix_rgb(192, 64, 128, &hi_c), [255, 0, 129]);
+
+        // 4. Bão hòa -100 -> xám thuần (R == G == B).
+        let bw = color_grade_matrix(&ColorGrade { saturation: -100.0, ..Default::default() });
+        let g_px = apply_color_matrix_rgb(200, 100, 50, &bw);
+        assert_eq!(g_px[0], g_px[1]);
+        assert_eq!(g_px[1], g_px[2]);
+
+        // 5. Ấm (+50) tăng R, giảm B; Lạnh (-50) giảm R, tăng B.
+        let warm = color_grade_matrix(&ColorGrade { temperature: 50.0, ..Default::default() });
+        let w_px = apply_color_matrix_rgb(128, 128, 128, &warm);
+        assert!(w_px[0] > w_px[1] && w_px[1] > w_px[2], "warm={w_px:?}");
+        let cool = color_grade_matrix(&ColorGrade { temperature: -50.0, ..Default::default() });
+        let c_px = apply_color_matrix_rgb(128, 128, 128, &cool);
+        assert!(c_px[2] > c_px[1] && c_px[1] > c_px[0], "cool={c_px:?}");
+
+        // 6. Sepia (brightness=4, contrast=10, saturation=-100, temperature=65):
+        // mọi màu kể cả xanh dương thuần chuyển sang tông nâu ấm R > G > B.
+        let sepia = color_grade_matrix(&ColorGrade {
+            preset: "sepia".into(),
+            brightness: 4.0,
+            contrast: 10.0,
+            saturation: -100.0,
+            temperature: 65.0,
+        });
+        let s_mid = apply_color_matrix_rgb(128, 128, 128, &sepia);
+        assert!(s_mid[0] > s_mid[1] && s_mid[1] > s_mid[2], "sepia mid={s_mid:?}");
+        let s_blue = apply_color_matrix_rgb(0, 0, 255, &sepia);
+        assert!(s_blue[0] > s_blue[1] && s_blue[1] > s_blue[2], "sepia blue={s_blue:?}");
+
+        // 7. Đoạn thời gian GHI ĐÈ toàn video (không cộng dồn).
+        let global = ColorGrade { brightness: 50.0, ..Default::default() };
+        let segs = vec![ColorSegment {
+            id: 1,
+            start: 2.0,
+            end: 5.0,
+            brightness: -50.0,
+            ..Default::default()
+        }];
+        assert_eq!(effective_color_at(1.0, &global, &segs).brightness, 50.0);
+        assert_eq!(effective_color_at(3.0, &global, &segs).brightness, -50.0);
+        assert_eq!(effective_color_at(5.0, &global, &segs).brightness, 50.0);
+
+        // 8. Vùng khoanh: chỉ áp trong [start, end] và trong hình chữ nhật;
+        //    áp TRÊN cơ sở; nhiều vùng chồng áp tuần tự theo thứ tự danh sách.
+        let (w, h) = (10usize, 10usize);
+        let src = vec![100u8; w * h * 3];
+        let mut dst = Vec::new();
+        let regs = vec![
+            ColorRegion {
+                id: 1, start: 1.0, end: 4.0, x: 0.2, y: 0.2, w: 0.6, h: 0.6,
+                brightness: 50.0, ..Default::default()
+            },
+            ColorRegion {
+                id: 2, start: 1.0, end: 4.0, x: 0.4, y: 0.4, w: 0.4, h: 0.4,
+                saturation: -100.0, temperature: 50.0, ..Default::default()
+            },
+        ];
+        // Ngoài [start, end] (t=0.5) và global Gốc -> trả false (không sửa gì).
+        assert!(!apply_color_filters_to_frame(&src, &mut dst, w, h, &ColorGrade::default(), &[], &regs, 0.5));
+        // Trong [start, end] (t=2.0) với global brightness = +25:
+        let g25 = ColorGrade { brightness: 25.0, ..Default::default() };
+        assert!(apply_color_filters_to_frame(&src, &mut dst, w, h, &g25, &[], &regs, 2.0));
+        let px = |x: usize, y: usize| {
+            let i = (y * w + x) * 3;
+            [dst[i], dst[i + 1], dst[i + 2]]
+        };
+        // Ngoài mọi vùng (0, 0): chỉ có global +25 (+26 từ 100 -> 126).
+        let p_out = px(0, 0);
+        assert_eq!(p_out, apply_color_matrix_rgb(100, 100, 100, &color_grade_matrix(&g25)));
+        // Chỉ trong vùng 1 (2, 2): global +25 rồi vùng 1 +50.
+        let m_r1 = color_grade_matrix(&ColorGrade { brightness: 50.0, ..Default::default() });
+        let exp_r1 = apply_color_matrix_rgb(p_out[0], p_out[1], p_out[2], &m_r1);
+        assert_eq!(px(2, 2), exp_r1);
+        // Trong cả vùng 1 và vùng 2 (5, 5): áp vùng 1 trước, rồi vùng 2 sau.
+        let m_r2 = color_grade_matrix(&ColorGrade { saturation: -100.0, temperature: 50.0, ..Default::default() });
+        let exp_r12 = apply_color_matrix_rgb(exp_r1[0], exp_r1[1], exp_r1[2], &m_r2);
+        assert_eq!(px(5, 5), exp_r12);
     }
 }

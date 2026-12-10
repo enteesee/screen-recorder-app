@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Idempotent macOS code-signing & installation script for Quay Man Hinh Thong Minh.
+# Idempotent macOS code-signing & installation script for Smart Screen Recorder.
 # - Uses a dedicated dev keychain (~/Library/Keychains/enteesee-dev.keychain-db)
 # - Never uses sudo and never modifies login.keychain-db
 # - Generates a stable self-signed code-signing certificate once and reuses it across builds
@@ -17,10 +17,12 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 CERT_NAME="Enteesee Screen Recorder Dev"
 BUNDLE_ID="com.enteesee.screenrecorder"
-APP_NAME="Quay Man Hinh Thong Minh.app"
+APP_NAME="Smart Screen Recorder.app"
 
 APP_SRC="${REPO_ROOT}/src-tauri/target/release/bundle/macos/${APP_NAME}"
 HELPER_SRC="${REPO_ROOT}/src-tauri/helper/sck-record"
+HELPER_SWIFT="${REPO_ROOT}/src-tauri/helper/sck-record.swift"
+FFMPEG_SRC="${REPO_ROOT}/src-tauri/resources/ffmpeg"
 CURSOR_SRC="${REPO_ROOT}/src-tauri/helper/cursor.png"
 
 INSTALL_DIR="/Applications"
@@ -182,6 +184,10 @@ prepare_bundle_resources() {
     echo "Hãy chạy 'npm run tauri build' trước." >&2
     exit 1
   fi
+  if [[ ! -f "${HELPER_SRC}" && -f "${HELPER_SWIFT}" ]]; then
+    echo "==> Biên dịch helper sck-record từ sck-record.swift"
+    swiftc -O "${HELPER_SWIFT}" -o "${HELPER_SRC}"
+  fi
   if [[ ! -f "${HELPER_SRC}" ]]; then
     echo "Lỗi: không tìm thấy helper tại ${HELPER_SRC}" >&2
     exit 1
@@ -198,6 +204,12 @@ prepare_bundle_resources() {
   cp -f "${HELPER_SRC}" "${res_dir}/sck-record"
   chmod 755 "${res_dir}/sck-record"
 
+  if [[ -f "${FFMPEG_SRC}" ]]; then
+    echo "==> Copy bundled ffmpeg vào Contents/Resources"
+    cp -f "${FFMPEG_SRC}" "${res_dir}/ffmpeg"
+    chmod 755 "${res_dir}/ffmpeg"
+  fi
+
   cp -f "${CURSOR_SRC}" "${res_dir}/cursor.png"
   chmod 644 "${res_dir}/cursor.png"
 
@@ -207,6 +219,16 @@ prepare_bundle_resources() {
 
 sign_bundle() {
   local helper_in_bundle="${APP_SRC}/Contents/Resources/sck-record"
+  local ffmpeg_in_bundle="${APP_SRC}/Contents/Resources/ffmpeg"
+
+  if [[ -f "${ffmpeg_in_bundle}" ]]; then
+    echo "==> Ký bundled ffmpeg (identity=${IDENTITY_SHA1})"
+    codesign --force \
+      --timestamp=none \
+      --keychain "${KEYCHAIN_PATH}" \
+      --sign "${IDENTITY_SHA1}" \
+      "${ffmpeg_in_bundle}"
+  fi
 
   echo "==> Ký helper sck-record (identity=${IDENTITY_SHA1}, id=${BUNDLE_ID})"
   codesign --force \

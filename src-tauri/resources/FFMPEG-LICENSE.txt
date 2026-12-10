@@ -1,19 +1,22 @@
-FFmpeg Windows Binary Notice & License
-======================================
+FFmpeg Binary Notice & License
+==============================
 
-The Windows installer for "Quay Man Hinh Thong Minh" bundles the official
-Windows essentials build of FFmpeg (`ffmpeg.exe`) so that users can export
-MP4 and GIF videos offline without installing FFmpeg separately.
+"Smart Screen Recorder" bundles static builds of FFmpeg so that users on
+Windows and macOS can export MP4 and GIF videos offline without installing
+FFmpeg separately.
 
 - Official upstream project: https://ffmpeg.org/
-- Windows essentials build source: https://www.gyan.dev/ffmpeg/builds/
-  (archive: ffmpeg-release-essentials.zip)
+- Windows x64 essentials build source: https://www.gyan.dev/ffmpeg/builds/
+  (archive: ffmpeg-release-essentials.zip, verified via official SHA-256)
+- macOS universal (arm64 + x86_64) static build source: https://ffmpeg.martin-riedl.de/
+  (linked from https://ffmpeg.org/download.html#build-mac, verified via official SHA-256
+  for both arm64 and amd64 slices and merged with Apple `lipo`)
 - License: GNU General Public License version 3 (GPLv3)
 
-The gyan.dev FFmpeg essentials builds are compiled with `--enable-gpl`
-(including GPL-licensed libraries such as libx264) and are distributed under
-the terms of the GNU General Public License v3.0:
+These FFmpeg builds are compiled with `--enable-gpl` (including GPL-licensed
+libraries such as libx264) and are distributed under the terms of the GNU
+General Public License v3.0:
 https://www.gnu.org/licenses/gpl-3.0.html
 
-When built via CI, the upstream `LICENSE` file from the gyan.dev archive is
-also bundled alongside `ffmpeg.exe` as `FFMPEG-GPL-LICENSE.txt`.
+When built via CI, the upstream GPL license text is also bundled alongside
+the FFmpeg binary when provided by the archive.

@@ -4,6 +4,14 @@
 
 Chạy native trên **macOS và Windows**: giao diện editor dùng chung (**React / TypeScript / Vite**), lõi native viết bằng **Rust (Tauri 2)**, compositor đa luồng sub-pixel + **FFmpeg**.
 
+## Mới ở v0.2.14 (bản test)
+
+- **Bộ lọc màu**: chỉnh sáng, tương phản, bão hòa, ấm/lạnh và preset Gốc/Rõ màu/Ấm/Lạnh/Đen trắng/Sepia cho toàn video, theo đoạn thời gian và theo vùng khoanh màn hình; preview và bản xuất dùng cùng thông số, lưu vào project.
+- **Timeline kiểu DaVinci Resolve**: kéo mục để đổi thời điểm, kéo mép để trim, Alt/Option+kéo để nhân đôi, Ctrl/Cmd+C/V sao chép/dán tại playhead, Alt/Option+V dán thuộc tính có chọn nhóm thuộc tính.
+- **Giao diện sắp xếp lại**: panel trái Quay/Thêm/Màu/Khung/Lớp, inspector chỉ hiện thuộc tính đối tượng đang chọn, panel Xuất riêng, khử setting lặp; thêm phần **? Trợ giúp** mô tả cách dùng và phím tắt.
+- **Sửa lỗi audit P0/P1**: xuất đóng băng hình/cắt cuối video không còn tự xoá thành phẩm, Windows DPI scale, khoanh vùng khi zoom, GIF tối đa 720p, keycap, undo/redo mốc zoom, autosave draft và lệch preview/export.
+- **Release Windows + macOS**: 1 ZIP Windows x64 và 1 ZIP macOS Universal (Intel + Apple Silicon), macOS đóng gói sẵn helper ScreenCaptureKit và FFmpeg; bản macOS chưa notarize nên Gatekeeper có thể yêu cầu mở thủ công.
+
 ## Mới ở v0.2.13 (bản test)
 
 - **Sửa viền vùng nổi bật hiện suốt video trong preview**: viền + tay kéo đổi cỡ nay chỉ hiện trong khoảng start–end của vùng, kể cả khi vùng đang được chọn; trước start/sau end preview ẩn hoàn toàn như bản xuất.

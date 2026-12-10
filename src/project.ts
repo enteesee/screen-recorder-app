@@ -4,6 +4,44 @@
  * để mở lại khôi phục đúng phiên chỉnh sửa.
  */
 
+import {
+  COLOR_PRESETS,
+  DEFAULT_COLOR_GRADE,
+  applyColorMatrixRgb,
+  clampColorParam,
+  colorMatrixToSvgValues,
+  colorPresetLabel,
+  computeColorMatrix,
+  detectColorPreset,
+  gradeFromPreset,
+  isColorGradeIdentity,
+  normalizeColorGrade,
+  patchColorGrade,
+  type ColorGrade,
+  type ColorMatrix3x4,
+  type ColorPresetDef,
+  type ColorPresetId,
+} from "./colorFilter";
+
+export {
+  COLOR_PRESETS,
+  DEFAULT_COLOR_GRADE,
+  applyColorMatrixRgb,
+  clampColorParam,
+  colorMatrixToSvgValues,
+  colorPresetLabel,
+  computeColorMatrix,
+  detectColorPreset,
+  gradeFromPreset,
+  isColorGradeIdentity,
+  normalizeColorGrade,
+  patchColorGrade,
+  type ColorGrade,
+  type ColorMatrix3x4,
+  type ColorPresetDef,
+  type ColorPresetId,
+};
+
 export type ProjectCursorEvent = {
   t: number;
   x: number;
@@ -20,6 +58,27 @@ export type ProjectCutRange = { id: number; start: number; end: number };
 /** Một đoạn tốc độ riêng (thời gian nguồn, giây): speed ghi đè tốc độ toàn cục
  *  trong [start, end]. Các đoạn không chồng nhau (normalizeSpeedSegments). */
 export type ProjectSpeedSegment = { id: number; start: number; end: number; speed: number };
+
+/** Một đoạn thời gian lọc màu riêng: trong [start, end], thông số đoạn GHI ĐÈ
+ *  bộ lọc toàn video (không cộng dồn). Các đoạn không chồng nhau (normalizeColorSegments). */
+export type ProjectColorSegment = ColorGrade & {
+  id: number;
+  start: number;
+  end: number;
+};
+
+/** Một vùng khoanh màn hình lọc màu: x/y/w/h chuẩn hóa 0–1 theo MÀN HÌNH NGUỒN
+ *  (screen space), chỉ áp dụng trong vùng và trong [start, end], chồng TRÊN kết quả
+ *  toàn video / đoạn thời gian theo thứ tự danh sách. */
+export type ProjectColorRegion = ColorGrade & {
+  id: number;
+  start: number;
+  end: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+};
 
 /** Vùng làm mờ dữ liệu nhạy cảm. x/y/w/h chuẩn hóa 0–1 theo MÀN HÌNH NGUỒN
  *  (screen space) nên vùng bám theo nội dung khi camera zoom/pan. */
@@ -167,6 +226,12 @@ export type ProjectEditorState = {
   blurRegions: ProjectBlurRegion[];
   /** Vùng nổi bật (nền ngoài vùng mờ/tối, vùng chọn giữ nét + viền màu). */
   highlightRegions: ProjectHighlightRegion[];
+  /** Bộ lọc màu toàn video (mặc định Gốc = 0/0/0/0). */
+  colorFilter: ColorGrade;
+  /** Danh sách đoạn thời gian lọc màu (ghi đè toàn video trong [start, end]). */
+  colorSegments: ProjectColorSegment[];
+  /** Danh sách vùng khoanh màn hình lọc màu (áp dụng trên toàn video/đoạn theo thứ tự). */
+  colorRegions: ProjectColorRegion[];
   /** Hiện tổ hợp phím tắt (keycap) trong preview + bản xuất. */
   keystrokesEnabled: boolean;
   keystrokeSize: number;
@@ -356,6 +421,38 @@ export function normalizeProject(raw: unknown): ProjectFile {
       };
     });
 
+  const colorFilter = normalizeColorGrade(e.colorFilter);
+  const colorSegsRaw = Array.isArray(e.colorSegments) ? e.colorSegments : [];
+  const colorSegments = normalizeColorSegments(
+    colorSegsRaw
+      .filter((x): x is Record<string, unknown> => !!x && typeof x === "object")
+      .map((x, i) => ({
+        id: num(x.id, i + 1),
+        start: Math.max(0, num(x.start, 0)),
+        end: Math.max(0, num(x.end, 0)),
+        ...normalizeColorGrade(x),
+      }))
+  );
+  const colorRegsRaw = Array.isArray(e.colorRegions) ? e.colorRegions : [];
+  const colorRegions: ProjectColorRegion[] = colorRegsRaw
+    .filter((x): x is Record<string, unknown> => !!x && typeof x === "object")
+    .map((x, i) => {
+      const start = Math.max(0, num(x.start, 0));
+      const endRaw = num(x.end, start + 3);
+      const rx = clamp(num(x.x, 0.25), 0, 0.98);
+      const ry = clamp(num(x.y, 0.25), 0, 0.98);
+      return {
+        id: num(x.id, i + 1),
+        start,
+        end: endRaw > start ? endRaw : start + 0.1,
+        x: rx,
+        y: ry,
+        w: clamp(num(x.w, 0.4), 0.02, 1 - rx),
+        h: clamp(num(x.h, 0.35), 0.02, 1 - ry),
+        ...normalizeColorGrade(x),
+      };
+    });
+
   return {
     version: 1,
     app: "Smart Screen Recorder",
@@ -397,11 +494,11 @@ export function normalizeProject(raw: unknown): ProjectFile {
       bgPresetId: typeof e.bgPresetId === "string" ? e.bgPresetId : "",
       shadowEnabled: bool(e.shadowEnabled, true),
       shadowStrength: clamp(num(e.shadowStrength, 0.52), 0, 1),
-      encoderPreset: ["superfast", "veryfast", "fast", "medium", "slow"].includes(
+      encoderPreset: ["auto", "superfast", "veryfast", "fast", "medium", "slow"].includes(
         typeof e.encoderPreset === "string" ? e.encoderPreset : ""
       )
         ? (e.encoderPreset as string)
-        : "veryfast",
+        : "auto",
       rateMode: e.rateMode === "bitrate" ? "bitrate" : "crf",
       bitrateMbps: clamp(num(e.bitrateMbps, 12), 1, 80),
       trimStart: Math.max(0, num(e.trimStart, 0)),
@@ -412,6 +509,9 @@ export function normalizeProject(raw: unknown): ProjectFile {
       speedSegments,
       blurRegions,
       highlightRegions,
+      colorFilter,
+      colorSegments,
+      colorRegions,
       keystrokesEnabled: bool(e.keystrokesEnabled, true),
       keystrokeSize: clamp(num(e.keystrokeSize, 30), 16, 64),
       textOverlays,
@@ -765,4 +865,170 @@ export function highlightFadeAlpha(
     alpha = Math.min(alpha, 1 - Math.pow(q, 3));
   }
   return Math.min(1, Math.max(0, alpha));
+}
+
+/** Thời điểm preview lý tưởng khi chọn/tạo vùng nổi bật: sau fade-in để thấy ngay hiệu ứng (P1-1). */
+export function highlightPreviewTime(
+  region: Pick<ProjectHighlightRegion, "start" | "end">
+): number {
+  const dur = Math.max(0, region.end - region.start);
+  if (dur <= 0) return region.start;
+  return Math.min(region.end, region.start + Math.min(0.2, dur / 2));
+}
+
+/** Chuyển toạ độ chuột trên khung `.screen` sang screen-space 0..1 khi đang zoom/pan (P0-3). */
+export function screenCoordsFromStagePoint(
+  clientX: number,
+  clientY: number,
+  screenRect: { left: number; top: number; width: number; height: number },
+  cxEff: number,
+  cyEff: number,
+  scale: number
+): { x: number; y: number } {
+  const s = Number.isFinite(scale) && scale > 0.01 ? scale : 1;
+  const fx = (clientX - screenRect.left) / Math.max(1, screenRect.width);
+  const fy = (clientY - screenRect.top) / Math.max(1, screenRect.height);
+  return {
+    x: clamp(cxEff + (fx - 0.5) / s, 0, 1),
+    y: clamp(cyEff + (fy - 0.5) / s, 0, 1),
+  };
+}
+
+/** Kiểm tra vùng mờ có đang hoạt động tại thời điểm t (P1-11, khớp export.rs). */
+export function isBlurRegionActive(
+  region: Pick<ProjectBlurRegion, "start" | "end">,
+  t: number
+): boolean {
+  if (!Number.isFinite(t) || !Number.isFinite(region.start) || !Number.isFinite(region.end)) {
+    return false;
+  }
+  return region.end > region.start && t >= region.start && t <= region.end;
+}
+
+export function activeBlurRegions<T extends Pick<ProjectBlurRegion, "start" | "end">>(
+  regions: readonly T[],
+  t: number
+): T[] {
+  return regions.filter((r) => isBlurRegionActive(r, t));
+}
+
+/** Vùng đóng băng hình đang kích hoạt tại t (P1-3): chọn vùng có start sớm nhất
+ *  (đơn điệu, không giật lùi), kẹp >= trimStart, bỏ qua nếu start nằm trong đoạn cắt. */
+export function freezeSceneTimeClamped(
+  regions: readonly ProjectHighlightRegion[],
+  t: number,
+  trimStart = 0,
+  cuts: ProjectCutRange[] = []
+): { region: ProjectHighlightRegion; sceneTime: number } | null {
+  let best: { region: ProjectHighlightRegion; sceneTime: number } | null = null;
+  for (const r of regions) {
+    if (!r.freezeFrame || r.end <= r.start || t < r.start || t >= r.end) continue;
+    const clamped = Math.max(r.start, trimStart);
+    if (clamped >= r.end || cutAt(clamped, cuts)) continue;
+    if (!best || clamped < best.sceneTime) {
+      best = { region: r, sceneTime: clamped };
+    }
+  }
+  return best;
+}
+
+/** Lọc bỏ event phím tắt (kind === "key") để không kéo con trỏ về tâm (0.5, 0.5) (P1-5). */
+export function filterPointerEvents<T extends ProjectCursorEvent>(events: readonly T[]): T[] {
+  return events.filter((e) => e.kind !== "key");
+}
+
+/** Keycap phím tắt đang hiện tại thời điểm t: lọc ngoài trim và trong đoạn cắt (P1-10). */
+export function activeKeycapAt(
+  events: readonly ProjectCursorEvent[],
+  t: number,
+  trimStart: number,
+  trimEnd: number,
+  cuts: ProjectCutRange[]
+): string | null {
+  let label: string | null = null;
+  for (const e of events) {
+    if (e.kind !== "key" || !e.key) continue;
+    const et = e.t / 1000;
+    if (et > t) break;
+    if (et < trimStart - 0.001 || (trimEnd > 0 && et > trimEnd + 0.001)) continue;
+    if (cutAt(et, cuts)) continue;
+    if (t - et <= 1.4) label = e.key;
+  }
+  return label;
+}
+
+/** Tạo biểu thức CSS `url("...")` an toàn cho đường dẫn chứa `(`, `)`, `'`, `"` (P2-6). */
+export function safeCssUrl(url: string): string {
+  return `url("${url.replace(/["\\]/g, "\\$&")}")`;
+}
+
+// ── Bộ lọc màu theo đoạn thời gian & vùng khoanh màn hình ──────────────────────
+
+/**
+ * Chuẩn hóa đoạn màu: đoạn thêm sau thắng phần chồng nhau (cắt/tách đoạn cũ
+ * quanh đoạn mới), bỏ đoạn quá ngắn (<=0.05s), sắp xếp theo start.
+ */
+export function normalizeColorSegments(segs: ProjectColorSegment[]): ProjectColorSegment[] {
+  let out: ProjectColorSegment[] = [];
+  let nextId = segs.reduce((m, s) => Math.max(m, s.id), 0) + 1;
+  for (const raw of segs) {
+    const grade = normalizeColorGrade(raw);
+    const seg: ProjectColorSegment = {
+      id: raw.id,
+      start: Math.max(0, Number.isFinite(raw.start) ? raw.start : 0),
+      end: Math.max(0, Number.isFinite(raw.end) ? raw.end : 0),
+      ...grade,
+    };
+    if (seg.end - seg.start <= 0.05) continue;
+    const next: ProjectColorSegment[] = [];
+    for (const o of out) {
+      if (o.end <= seg.start + 0.001 || o.start >= seg.end - 0.001) {
+        next.push(o);
+        continue;
+      }
+      if (o.start < seg.start - 0.001) next.push({ ...o, end: seg.start });
+      if (o.end > seg.end + 0.001) next.push({ ...o, id: nextId++, start: seg.end });
+    }
+    next.push(seg);
+    out = next.filter((o) => o.end - o.start > 0.05);
+  }
+  out.sort((a, b) => a.start - b.start);
+  return out;
+}
+
+/** Bộ lọc cơ sở tại thời điểm t: đoạn màu (nếu có) GHI ĐÈ toàn video (không cộng dồn). */
+export function effectiveColorAt(
+  t: number,
+  globalColor: ColorGrade,
+  colorSegments: readonly ProjectColorSegment[]
+): ColorGrade {
+  const seg = colorSegments.find((s) => s.end > s.start && t >= s.start && t < s.end);
+  return seg
+    ? {
+        preset: seg.preset,
+        brightness: seg.brightness,
+        contrast: seg.contrast,
+        saturation: seg.saturation,
+        temperature: seg.temperature,
+      }
+    : globalColor;
+}
+
+/** Kiểm tra vùng lọc màu có đang hoạt động tại t (khớp export.rs). */
+export function isColorRegionActive(
+  region: Pick<ProjectColorRegion, "start" | "end">,
+  t: number
+): boolean {
+  if (!Number.isFinite(t) || !Number.isFinite(region.start) || !Number.isFinite(region.end)) {
+    return false;
+  }
+  return region.end > region.start && t >= region.start && t <= region.end;
+}
+
+/** Các vùng lọc màu đang hoạt động tại t, giữ nguyên thứ tự danh sách (áp tuần tự trên cơ sở). */
+export function activeColorRegions<T extends Pick<ProjectColorRegion, "start" | "end">>(
+  regions: readonly T[],
+  t: number
+): T[] {
+  return regions.filter((r) => isColorRegionActive(r, t));
 }

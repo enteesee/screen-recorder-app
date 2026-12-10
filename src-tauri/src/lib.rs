@@ -124,6 +124,16 @@ fn bundled_ffmpeg_in(exe_dir: &std::path::Path) -> Option<PathBuf> {
     candidates.into_iter().find(|c| c.is_file())
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn bundled_ffmpeg_macos_in(exe_dir: &std::path::Path) -> Option<PathBuf> {
+    let candidates = [
+        exe_dir.join("../Resources/ffmpeg"),
+        exe_dir.join("../Resources/resources/ffmpeg"),
+        exe_dir.join("ffmpeg"),
+    ];
+    candidates.into_iter().find(|c| c.is_file())
+}
+
 fn ffmpeg_path() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("FFMPEG_PATH") {
         let p = PathBuf::from(p);
@@ -140,6 +150,18 @@ fn ffmpeg_path() -> Option<PathBuf> {
             .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         {
             if let Some(bundled) = bundled_ffmpeg_in(&exe_dir) {
+                return Some(bundled);
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Ưu tiên FFmpeg đóng gói trong Smart Screen Recorder.app/Contents/Resources/ffmpeg.
+        if let Some(exe_dir) = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        {
+            if let Some(bundled) = bundled_ffmpeg_macos_in(&exe_dir) {
                 return Some(bundled);
             }
         }
@@ -260,6 +282,46 @@ fn screen_size() -> (u32, u32) {
     (1920, 1080)
 }
 
+/// Đổi toạ độ/kích thước màn hình từ physical px của Tauri sang hệ toạ độ khớp
+/// với API bắt chuột & chọn màn hình của từng OS (P0-2):
+/// - Windows (Per-Monitor V2 DPI-aware): `GetCursorPos()` và `MonitorFromPoint()`
+///   dùng physical px -> GIỮ NGUYÊN physical px, KHÔNG chia `scale`.
+/// - macOS / khác: `CGEventGetLocation()` và `SCDisplay.frame` dùng logical points
+///   -> chia `scale`.
+fn monitor_coords_from_physical(
+    pos_x: i32,
+    pos_y: i32,
+    width: u32,
+    height: u32,
+    scale: f64,
+    is_windows: bool,
+) -> (f64, f64, f64, f64) {
+    if is_windows {
+        (pos_x as f64, pos_y as f64, width as f64, height as f64)
+    } else {
+        let s = scale.max(0.5);
+        (
+            pos_x as f64 / s,
+            pos_y as f64 / s,
+            width as f64 / s,
+            height as f64 / s,
+        )
+    }
+}
+
+/// Chuẩn hóa tọa độ chuột (px, py) theo vùng quay (origin, screen) -> (x, y, inside).
+fn normalize_cursor_pos(
+    px: f64,
+    py: f64,
+    origin: (f64, f64),
+    screen: (f64, f64),
+) -> (f64, f64, bool) {
+    let x = (px - origin.0) / screen.0.max(1.0);
+    let y = (py - origin.1) / screen.1.max(1.0);
+    let inside = (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y);
+    (x, y, inside)
+}
+
 fn monitors_of(app: &tauri::AppHandle) -> Vec<MonitorInfo> {
     let primary_pos = app
         .primary_monitor()
@@ -272,16 +334,24 @@ fn monitors_of(app: &tauri::AppHandle) -> Vec<MonitorInfo> {
             .enumerate()
             .map(|(i, m)| {
                 let scale = m.scale_factor().max(0.5);
+                let (x, y, width, height) = monitor_coords_from_physical(
+                    m.position().x,
+                    m.position().y,
+                    m.size().width,
+                    m.size().height,
+                    scale,
+                    cfg!(target_os = "windows"),
+                );
                 MonitorInfo {
                     index: i,
                     name: m
                         .name()
                         .cloned()
                         .unwrap_or_else(|| format!("Màn hình {}", i + 1)),
-                    x: m.position().x as f64 / scale,
-                    y: m.position().y as f64 / scale,
-                    width: m.size().width as f64 / scale,
-                    height: m.size().height as f64 / scale,
+                    x,
+                    y,
+                    width,
+                    height,
                     scale,
                     primary: primary_pos
                         .map(|pp| pp == (m.position().x, m.position().y))
@@ -335,9 +405,7 @@ fn spawn_cursor_logger(
                 // Tọa độ chuẩn hóa theo vùng quay (monitor/ROI); move ngoài vùng giữ
                 // giá trị ngoài 0..1 để preview/export tự ẩn, click ngoài vùng bị bỏ
                 // để không sinh zoom/highlight sai.
-                let x = (px - origin.0) / screen.0.max(1.0);
-                let y = (py - origin.1) / screen.1.max(1.0);
-                let inside = (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y);
+                let (x, y, inside) = normalize_cursor_pos(px, py, origin, screen);
                 if down && !was_down && inside {
                     events.lock().unwrap().push(CursorEvent { t, x, y, kind: "click".into(), key: None });
                     last_pos = (px, py);
@@ -425,6 +493,7 @@ fn start_recording(
             .unwrap_or_default();
         let candidates = [
             exe_dir.join("../Resources/sck-record"),
+            exe_dir.join("../Resources/resources/sck-record"),
             home().join(".local/bin/sck-record"),
             home().join("screen-recorder-app/src-tauri/helper/sck-record"),
         ];
@@ -439,6 +508,11 @@ fn start_recording(
                 format!("{:.5}", r.width),
                 format!("{:.5}", r.height),
             ]);
+        }
+        // Truyền toạ độ góc trên-trái (logical points) của màn hình đã chọn để
+        // sck-record khớp đúng SCDisplay kể cả khi màn hình phụ đặt bên trái/trên (P1-12).
+        if let Some(ref m) = mon {
+            cmd.args(["--origin", &format!("{:.2}", m.x), &format!("{:.2}", m.y)]);
         }
         let mut child = cmd
             .stdin(Stdio::piped())
@@ -650,6 +724,9 @@ async fn export_video(
     speed_segments: Option<Vec<export::SpeedSegment>>,
     blur_regions: Option<Vec<export::BlurRegion>>,
     highlight_regions: Option<Vec<export::HighlightRegion>>,
+    color_filter: Option<export::ColorGrade>,
+    color_segments: Option<Vec<export::ColorSegment>>,
+    color_regions: Option<Vec<export::ColorRegion>>,
     mouse_zoom_enabled: Option<bool>,
     keystrokes_enabled: Option<bool>,
     keystroke_size: Option<f64>,
@@ -662,6 +739,7 @@ async fn export_video(
     encoder_preset: Option<String>,
     rate_mode: Option<String>,
     bitrate_mbps: Option<f64>,
+    duration_hint: Option<f64>,
 ) -> Result<String, String> {
     let ffmpeg = ffmpeg_path().ok_or("Chưa có FFmpeg trên máy")?;
     let opts = export::ExportOptions {
@@ -697,6 +775,9 @@ async fn export_video(
         speed_segments: speed_segments.unwrap_or_default(),
         blur_regions: blur_regions.unwrap_or_default(),
         highlight_regions: highlight_regions.unwrap_or_default(),
+        color_filter: color_filter.unwrap_or_default(),
+        color_segments: color_segments.unwrap_or_default(),
+        color_regions: color_regions.unwrap_or_default(),
         mouse_zoom_enabled: mouse_zoom_enabled.unwrap_or(true),
         keystrokes_enabled: keystrokes_enabled.unwrap_or(true),
         keystroke_size: keystroke_size.unwrap_or(30.0),
@@ -709,6 +790,7 @@ async fn export_video(
         encoder_preset: encoder_preset.unwrap_or_default(),
         rate_mode: rate_mode.unwrap_or_else(|| "crf".into()),
         bitrate_mbps: bitrate_mbps.unwrap_or(12.0),
+        duration_hint,
     };
     let dir = work_dir();
     tauri::async_runtime::spawn_blocking(move || {
@@ -1491,5 +1573,51 @@ mod tests {
         assert_eq!(export::cursor_idle_alpha(&activity, 2.5, true), 0.0);
         assert_eq!(export::cursor_idle_alpha(&activity, 3.9, true), 0.0);
         assert_eq!(export::cursor_idle_alpha(&activity, 4.0, true), 1.0);
+    }
+
+    #[test]
+    fn windows_dpi_scale_150_preserves_physical_coords_for_cursor_and_roi() {
+        // P0-2: Windows màn hình 1920x1080 physical ở scale 150% (1.5):
+        // monitor_coords_from_physical giữ nguyên physical px (1920x1080),
+        // nên click góc phải-dưới (1728, 972) chuẩn hoá đúng (0.9, 0.9) và inside = true.
+        let (ox, oy, mw, mh) = monitor_coords_from_physical(0, 0, 1920, 1080, 1.5, true);
+        assert_eq!((ox, oy, mw, mh), (0.0, 0.0, 1920.0, 1080.0));
+        let (nx, ny, inside) = normalize_cursor_pos(1728.0, 972.0, (ox, oy), (mw, mh));
+        assert!(inside, "click góc phải-dưới ở Windows 150% phải nằm trong màn hình");
+        assert!((nx - 0.9).abs() < 1e-6 && (ny - 0.9).abs() < 1e-6);
+
+        // Đa màn hình: màn phụ đặt bên phải tại x=1920 (physical), scale 125%:
+        let (sx, sy, sw, sh) = monitor_coords_from_physical(1920, 0, 2560, 1440, 1.25, true);
+        assert_eq!((sx, sy, sw, sh), (1920.0, 0.0, 2560.0, 1440.0));
+        // ROI nửa phải màn phụ (x=0.5, y=0.0, w=0.5, h=1.0):
+        let roi_origin = (sx + 0.5 * sw, sy);
+        let roi_size = (0.5 * sw, sh);
+        let (rx, ry, r_in) = normalize_cursor_pos(1920.0 + 1920.0, 720.0, roi_origin, roi_size);
+        assert!(r_in && (rx - 0.5).abs() < 1e-6 && (ry - 0.5).abs() < 1e-6);
+
+        // macOS Retina 2x (3072x1920 px -> 1536x960 pt): chia scale khớp CGEventGetLocation.
+        let (mx, my, mmw, mmh) = monitor_coords_from_physical(0, 0, 3072, 1920, 2.0, false);
+        assert_eq!((mx, my, mmw, mmh), (0.0, 0.0, 1536.0, 960.0));
+    }
+
+    #[test]
+    fn bundled_ffmpeg_macos_lookup_finds_resources_binary() {
+        let base = std::env::temp_dir().join(format!(
+            "ssr-mac-ff-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let macos_dir = base.join("Contents/MacOS");
+        let res_dir = base.join("Contents/Resources");
+        std::fs::create_dir_all(&macos_dir).unwrap();
+        std::fs::create_dir_all(&res_dir).unwrap();
+        assert!(bundled_ffmpeg_macos_in(&macos_dir).is_none());
+        let ff = res_dir.join("ffmpeg");
+        std::fs::write(&ff, b"#!/bin/sh\n").unwrap();
+        let found = bundled_ffmpeg_macos_in(&macos_dir).expect("phải tìm thấy Resources/ffmpeg");
+        assert_eq!(found.canonicalize().unwrap(), ff.canonicalize().unwrap());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

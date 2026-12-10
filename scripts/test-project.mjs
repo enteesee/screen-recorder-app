@@ -13,7 +13,15 @@ execFileSync("node_modules/.bin/esbuild", [
   "--format=esm",
   `--outfile=${out}`,
 ]);
-const { parseProject, serializeProject, canonicalProject, normalizeProject, keptSegments, outputDuration, sourceToOutput, sourceToOutputClamped, outputToSource, cutAt, normalizeSpeedSegments, effectiveSpeedAt, clampSpeed, parseCoordPercent, formatCoordPercent, updateEventPosition, isHighlightRegionActive, activeHighlightRegions, highlightFadeAlpha } = await import(out);
+const outTl = join(mkdtempSync(join(tmpdir(), "ssrtl-")), "timelineOps.mjs");
+execFileSync("node_modules/.bin/esbuild", [
+  "src/timelineOps.ts",
+  "--bundle",
+  "--format=esm",
+  `--outfile=${outTl}`,
+]);
+const { pasteAttributesToTarget, cloneTimedItem, computeDraggedSpan, snapTime, defaultSelectedAttributeGroups, ATTRIBUTE_GROUPS } = await import(outTl);
+const { parseProject, serializeProject, canonicalProject, normalizeProject, keptSegments, outputDuration, sourceToOutput, sourceToOutputClamped, outputToSource, cutAt, normalizeSpeedSegments, effectiveSpeedAt, clampSpeed, parseCoordPercent, formatCoordPercent, updateEventPosition, isHighlightRegionActive, activeHighlightRegions, highlightFadeAlpha, highlightPreviewTime, screenCoordsFromStagePoint, isBlurRegionActive, activeBlurRegions, freezeSceneTimeClamped, filterPointerEvents, activeKeycapAt, safeCssUrl, COLOR_PRESETS, DEFAULT_COLOR_GRADE, computeColorMatrix, colorMatrixToSvgValues, applyColorMatrixRgb, gradeFromPreset, patchColorGrade, detectColorPreset, normalizeColorSegments, effectiveColorAt, isColorRegionActive, activeColorRegions } = await import(out);
 
 const original = {
   version: 1,
@@ -55,6 +63,14 @@ const original = {
       { id: 999, start: 4, end: 8, x: 0.25, y: 0.2, w: 0.5, h: 0.45, blurEnabled: true, blurStrength: 18, dimEnabled: true, dimColor: "#111827", dimOpacity: 0.55, borderColor: "#22c55e", borderWidth: 6, borderRadius: 10, borderStyle: "dashed", freezeFrame: true },
       { id: 1000, start: 9, end: 11, x: 0.1, y: 0.1, w: 0.4, h: 0.3, blurEnabled: false, blurStrength: 12, dimEnabled: false, dimColor: "#000000", dimOpacity: 0.3, borderColor: "#35a7ff", borderWidth: 0, borderRadius: 6, borderStyle: "solid", freezeFrame: false },
     ],
+    colorFilter: { preset: "warm", brightness: 4, contrast: 8, saturation: 12, temperature: 36 },
+    colorSegments: [
+      { id: 1201, start: 5, end: 10, preset: "bw", brightness: 2, contrast: 16, saturation: -100, temperature: 0 },
+      { id: 1202, start: 18, end: 24, preset: "custom", brightness: 22, contrast: -10, saturation: 15, temperature: -25 },
+    ],
+    colorRegions: [
+      { id: 1301, start: 2, end: 8, x: 0.15, y: 0.2, w: 0.4, h: 0.35, preset: "sepia", brightness: 4, contrast: 10, saturation: -100, temperature: 65 },
+    ],
     keystrokesEnabled: true, keystrokeSize: 34,
     textOverlays: [
       { id: 111, text: "Xin chào", start: 3, end: 6.5, x: 0.5, y: 0.85, size: 44, color: "#facc15", bgEnabled: true, bgColor: "#1e3a8a", bgRadius: 0.5, bold: true, italic: true },
@@ -85,6 +101,9 @@ delete legacy.editor.speedSegments;
 delete legacy.editor.splitPoints;
 delete legacy.editor.blurRegions;
 delete legacy.editor.highlightRegions;
+delete legacy.editor.colorFilter;
+delete legacy.editor.colorSegments;
+delete legacy.editor.colorRegions;
 delete legacy.editor.mouseZoomEnabled;
 delete legacy.editor.keystrokesEnabled;
 delete legacy.editor.keystrokeSize;
@@ -115,6 +134,9 @@ assert.strictEqual(legacyLoaded.editor.globalSpeed, 1);
 assert.deepStrictEqual(legacyLoaded.editor.speedSegments, []);
 assert.deepStrictEqual(legacyLoaded.editor.blurRegions, []);
 assert.deepStrictEqual(legacyLoaded.editor.highlightRegions, []);
+assert.deepStrictEqual(legacyLoaded.editor.colorFilter, DEFAULT_COLOR_GRADE);
+assert.deepStrictEqual(legacyLoaded.editor.colorSegments, []);
+assert.deepStrictEqual(legacyLoaded.editor.colorRegions, []);
 assert.strictEqual(legacyLoaded.editor.mouseZoomEnabled, true);
 assert.strictEqual(legacyLoaded.editor.keystrokesEnabled, true);
 assert.strictEqual(legacyLoaded.editor.exportResolution, "source");
@@ -307,6 +329,191 @@ assert.throws(() => parseProject("{hỏng"), /bị hỏng/);
     !app.includes("(time >= o.start && time <= o.end) || selectedHighlightId === o.id"),
     "không được giữ ngoại lệ selectedHighlightId khiến viền hiện ngoài khoảng start–end"
   );
+  // P1-11: vùng mờ cũng phải lọc theo [start, end], không giữ ngoại lệ selectedBlurId.
+  assert.ok(
+    app.includes("activeBlurRegions(blurRegions, time)"),
+    "preview phải lọc vùng mờ qua helper activeBlurRegions"
+  );
+  assert.ok(
+    !app.includes("(time >= o.start && time <= o.end) || selectedBlurId === o.id"),
+    "không được giữ ngoại lệ selectedBlurId khiến vùng mờ hiện ngoài khoảng start–end"
+  );
+  // P1-8: saveProject phải xóa draft; autosave chỉ ghi khi projectDirty.
+  assert.ok(app.includes('invoke("clear_draft")'), "saveProject phải xóa draft sau khi lưu");
+}
+
+// Hồi quy Group 1 (P0-3, P1-1, P1-3, P1-5, P1-10, P1-11, P2-6):
+{
+  // P0-3: screenCoordsFromStagePoint khi không zoom (scale=1) và khi đang zoom (scale=2, cxEff=0.25)
+  const rect = { left: 100, top: 50, width: 1000, height: 500 };
+  const p1 = screenCoordsFromStagePoint(600, 300, rect, 0.5, 0.5, 1.0);
+  assert.deepStrictEqual(p1, { x: 0.5, y: 0.5 });
+  const p2 = screenCoordsFromStagePoint(600, 300, rect, 0.25, 0.25, 2.0);
+  assert.deepStrictEqual(p2, { x: 0.25, y: 0.25 });
+  const p3 = screenCoordsFromStagePoint(1100, 550, rect, 0.25, 0.25, 2.0);
+  assert.deepStrictEqual(p3, { x: 0.5, y: 0.5 });
+
+  // P1-1: highlightPreviewTime luôn chọn điểm đã qua fade-in (alpha === 1 cho vùng >= 0.36s, > 0 cho vùng ngắn).
+  const hlLong = { start: 4, end: 8 };
+  assert.strictEqual(highlightFadeAlpha(hlLong, highlightPreviewTime(hlLong)), 1);
+  const hlShort = { start: 4, end: 4.2 };
+  assert.ok(highlightFadeAlpha(hlShort, highlightPreviewTime(hlShort)) > 0.9);
+
+  // P1-3: freezeSceneTimeClamped sắp theo start sớm nhất, kẹp >= trimStart, bỏ qua nếu start trong đoạn cắt.
+  const baseHl = original.editor.highlightRegions[0];
+  const fA = { ...baseHl, id: 1, start: 3, end: 5, freezeFrame: true };
+  const fB = { ...baseHl, id: 2, start: 2, end: 6, freezeFrame: true };
+  assert.strictEqual(freezeSceneTimeClamped([fA, fB], 3.5, 0, [])?.sceneTime, 2);
+  assert.strictEqual(freezeSceneTimeClamped([fB], 3.5, 2.5, [])?.sceneTime, 2.5);
+  assert.strictEqual(freezeSceneTimeClamped([fB], 3.5, 0, [{ id: 1, start: 1.5, end: 2.5 }]), null);
+
+  // P1-5: filterPointerEvents loại bỏ kind === "key".
+  assert.strictEqual(filterPointerEvents(original.events).some((e) => e.kind === "key"), false);
+
+  // P1-10: activeKeycapAt lọc phím trong đoạn cắt và chỉ hiện key mới nhất.
+  const kEvs = [
+    { t: 1000, x: 0.5, y: 0.5, kind: "key", key: "Ctrl+C" },
+    { t: 1500, x: 0.5, y: 0.5, kind: "key", key: "Ctrl+V" },
+    { t: 4500, x: 0.5, y: 0.5, kind: "key", key: "Ctrl+X" },
+  ];
+  assert.strictEqual(activeKeycapAt(kEvs, 1.2, 0, 10, []), "Ctrl+C");
+  assert.strictEqual(activeKeycapAt(kEvs, 1.7, 0, 10, []), "Ctrl+V");
+  assert.strictEqual(activeKeycapAt(kEvs, 5.2, 0, 10, [{ id: 1, start: 3, end: 5 }]), null);
+
+  // P1-11: activeBlurRegions lọc nghiêm ngặt theo [start, end].
+  const br = original.editor.blurRegions[0]; // [3, 9]
+  assert.strictEqual(isBlurRegionActive(br, 2.9), false);
+  assert.strictEqual(isBlurRegionActive(br, 5), true);
+  assert.strictEqual(activeBlurRegions([br], 9.1).length, 0);
+
+  // P2-6: safeCssUrl bọc ngoặc kép giữ nguyên (1) và ' hợp lệ trong CSS.
+  assert.strictEqual(safeCssUrl("asset://localhost/bg (1)'s.png"), 'url("asset://localhost/bg (1)\'s.png")');
+}
+
+// Bộ lọc màu (toàn video + đoạn thời gian + vùng khoanh): preset, công thức khớp Rust, normalize/clamp, override.
+{
+  assert.strictEqual(COLOR_PRESETS.length >= 6, true);
+  const sepia = gradeFromPreset("sepia");
+  assert.strictEqual(sepia.preset, "sepia");
+  // Kéo slider lệch preset -> tự chuyển thành "custom".
+  const tweaked = patchColorGrade(sepia, { brightness: 12 });
+  assert.strictEqual(tweaked.preset, "custom");
+  assert.strictEqual(tweaked.brightness, 12);
+  // Đặt lại về đúng giá trị preset -> tự nhận lại preset.
+  assert.strictEqual(detectColorPreset({ ...tweaked, brightness: sepia.brightness }), "sepia");
+
+  // Công thức ma trận 3×4 khớp từng byte với Rust export.rs::color_filter_math_bounds_segment_override_and_region_order:
+  const idM = computeColorMatrix(DEFAULT_COLOR_GRADE);
+  assert.deepStrictEqual(applyColorMatrixRgb(123, 45, 200, idM), [123, 45, 200]);
+  const brightM = computeColorMatrix({ brightness: 50, contrast: 0, saturation: 0, temperature: 0 });
+  assert.deepStrictEqual(applyColorMatrixRgb(100, 100, 100, brightM), [151, 151, 151]);
+  assert.deepStrictEqual(applyColorMatrixRgb(240, 240, 240, brightM), [255, 255, 255]);
+  const darkM = computeColorMatrix({ brightness: -100, contrast: 0, saturation: 0, temperature: 0 });
+  assert.deepStrictEqual(applyColorMatrixRgb(50, 50, 50, darkM), [0, 0, 0]);
+  const hiCM = computeColorMatrix({ brightness: 0, contrast: 100, saturation: 0, temperature: 0 });
+  assert.deepStrictEqual(applyColorMatrixRgb(192, 64, 128, hiCM), [255, 0, 129]);
+  const bwM = computeColorMatrix({ brightness: 0, contrast: 0, saturation: -100, temperature: 0 });
+  const bwPx = applyColorMatrixRgb(200, 100, 50, bwM);
+  assert.strictEqual(bwPx[0], bwPx[1]);
+  assert.strictEqual(bwPx[1], bwPx[2]);
+  const sepiaM = computeColorMatrix(sepia);
+  const spBlue = applyColorMatrixRgb(0, 0, 255, sepiaM);
+  assert.ok(spBlue[0] > spBlue[1] && spBlue[1] > spBlue[2]);
+  assert.strictEqual(colorMatrixToSvgValues(idM).split(" ").length, 20);
+
+  // Đoạn thời gian GHI ĐÈ toàn video + chuẩn hóa không chồng lấn.
+  const normSegs = normalizeColorSegments([
+    { id: 1, start: 0, end: 10, ...gradeFromPreset("warm") },
+    { id: 2, start: 4, end: 6, ...gradeFromPreset("cool") },
+  ]);
+  assert.strictEqual(normSegs.length, 3);
+  assert.strictEqual(normSegs[1].preset, "cool");
+  assert.strictEqual(effectiveColorAt(5, gradeFromPreset("vivid"), normSegs).preset, "cool");
+  assert.strictEqual(effectiveColorAt(12, gradeFromPreset("vivid"), normSegs).preset, "vivid");
+
+  // Vùng lọc màu chỉ active trong [start, end], giữ thứ tự danh sách.
+  const cr = original.editor.colorRegions[0]; // [2, 8]
+  assert.strictEqual(isColorRegionActive(cr, 1.99), false);
+  assert.strictEqual(isColorRegionActive(cr, 5), true);
+  assert.strictEqual(activeColorRegions([cr], 8.01).length, 0);
+
+  // Dữ liệu bộ lọc màu hỏng/NaN/ngoài biên phải được kẹp sạch khi mở project.
+  const messy = JSON.parse(serializeProject(original));
+  messy.editor.colorFilter = { preset: "bad", brightness: 999, contrast: -500, saturation: "NaN", temperature: Infinity };
+  messy.editor.colorRegions = [{ id: 1, start: -3, end: -2, x: 5, y: -1, w: 0, h: 10, brightness: 150 }];
+  const fixed = parseProject(JSON.stringify(messy));
+  assert.deepStrictEqual(fixed.editor.colorFilter, {
+    preset: "custom", brightness: 100, contrast: -100, saturation: 0, temperature: 0,
+  });
+  assert.strictEqual(fixed.editor.colorRegions.length, 1);
+  assert.strictEqual(fixed.editor.colorRegions[0].start, 0);
+  assert.ok(fixed.editor.colorRegions[0].end > fixed.editor.colorRegions[0].start);
+  assert.strictEqual(fixed.editor.colorRegions[0].brightness, 100);
+}
+
+// DaVinci Resolve Timeline Ops: copy/paste attributes, clone, drag move/trim, snapping.
+{
+  // 1. Dán thuộc tính Text: giữ nguyên id, start, end, nội dung chữ đích khi không chọn "content".
+  const srcText = {
+    id: 1, text: "Nguồn", start: 1, end: 4, x: 0.2, y: 0.3, size: 52, color: "#facc15",
+    bgEnabled: true, bgColor: "#1e3a8a", bgRadius: 0.6, bold: true, italic: true,
+  };
+  const dstText = {
+    id: 2, text: "Đích giữ nguyên", start: 8, end: 12, x: 0.5, y: 0.85, size: 30, color: "#ffffff",
+    bgEnabled: false, bgColor: "#000000", bgRadius: 0.2, bold: false, italic: false,
+  };
+  const pasted = pasteAttributesToTarget(
+    { kind: "text", item: srcText },
+    { kind: "text", item: dstText },
+    defaultSelectedAttributeGroups("text") // mặc định không chọn "content"
+  );
+  assert.ok(pasted && pasted.kind === "text");
+  assert.strictEqual(pasted.item.id, 2);
+  assert.strictEqual(pasted.item.start, 8);
+  assert.strictEqual(pasted.item.end, 12);
+  assert.strictEqual(pasted.item.text, "Đích giữ nguyên");
+  assert.strictEqual(pasted.item.size, 52);
+  assert.strictEqual(pasted.item.color, "#facc15");
+  assert.strictEqual(pasted.item.bgColor, "#1e3a8a");
+  assert.strictEqual(pasted.item.italic, true);
+
+  // Dán thuộc tính khác loại phải trả null (chặn chép sai loại).
+  assert.strictEqual(
+    pasteAttributesToTarget(
+      { kind: "text", item: srcText },
+      { kind: "blur", item: original.editor.blurRegions[0] },
+      ["style"]
+    ),
+    null
+  );
+
+  // Mọi 8 loại đối tượng đều có nhóm thuộc tính hợp lệ.
+  for (const k of ["text", "media", "blur", "highlight", "speed", "colorSegment", "colorRegion", "click"]) {
+    assert.ok(ATTRIBUTE_GROUPS[k].length >= 1, `thiếu nhóm thuộc tính cho ${k}`);
+  }
+
+  // 2. Nhân đôi tại playhead / kẹp cuối video.
+  const cloned = cloneTimedItem(srcText, 9.0, 10.0, 999);
+  assert.ok(cloned);
+  assert.strictEqual(cloned.id, 999);
+  assert.strictEqual(cloned.start, 7); // dài 3s, kẹp trong 10s -> [7, 10]
+  assert.strictEqual(cloned.end, 10);
+  assert.strictEqual(cloned.color, "#facc15");
+
+  // 3. Snapping & kéo thân / mép trên timeline.
+  const sn = snapTime(4.92, [0, 5.0, 10.0], 0.15, true);
+  assert.strictEqual(sn.time, 5.0);
+  assert.strictEqual(sn.snappedTo, 5.0);
+  assert.strictEqual(snapTime(4.92, [0, 5.0, 10.0], 0.15, false).snappedTo, null);
+
+  // Kéo thân [1, 4] tiến +3.92s -> rawStart=4.92 hút vào mốc 5.0 -> [5, 8].
+  const moved = computeDraggedSpan("move", 1, 4, 3.92, 20, [5.0], 0.15, true);
+  assert.deepStrictEqual(moved, { start: 5, end: 8, snappedTo: 5 });
+
+  // Kéo mép phải [5, 8] lùi quá nhỏ (-2.95) -> kẹp minLen = 0.1 -> [5, 5.1].
+  const trimmed = computeDraggedSpan("trim-end", 5, 8, -2.95, 20, [], 0.15, true);
+  assert.strictEqual(trimmed.start, 5);
+  assert.strictEqual(trimmed.end, 5.1);
 }
 
 console.log("test-project: PASS (round-trip gồm cắt/tốc độ/mờ/nổi bật+đóng băng/tắt zoom chuột/phím/độ phân giải/sửa X-Y mốc click, project cũ mở được với tốc độ 1x mặc định, media hỏng bị lọc/kẹp, ánh xạ ripple + tốc độ đúng, lọc vùng nổi bật theo start–end khớp export)");

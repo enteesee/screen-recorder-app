@@ -1,0 +1,434 @@
+# Workflow hợp nhất build & release cho Smart Screen Recorder:
+# - Job `build-windows`: chạy Rust unit tests (--locked), tải & verify SHA-256 FFmpeg
+#   Windows essentials (gyan.dev), build bộ cài NSIS và nén thành 1 file Windows x64 ZIP.
+# - Job `build-macos`: chạy Rust unit tests (--locked), biên dịch helper `sck-record`
+#   universal (arm64 + x86_64, macOS 12.3+), tải & verify SHA-256 FFmpeg static chính thức
+#   (martin-riedl.de, nguồn liên kết từ ffmpeg.org) cho cả arm64 + amd64 rồi gộp bằng `lipo`
+#   thành FFmpeg universal thật (kiểm tra `otool -L` không dính Homebrew & chạy `-version`),
+#   build Tauri `universal-apple-darwin`, xác minh cả 3 binary đều universal (`arm64` + `x86_64`),
+#   ký ad-hoc từ trong ra ngoài và nén 1 file `.zip` bằng `ditto -c -k --keepParent`.
+# - Job `publish-release`: chỉ chạy sau khi CẢ HAI job Windows & macOS xong -> tránh hoàn toàn
+#   race condition tạo release hoặc ghi đè release notes giữa Windows và macOS.
+
+name: Build & Release (Windows + macOS)
+
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Tag để tạo/cập nhật GitHub Release (ví dụ: v0.2.14). Để trống nếu chỉ build artifact."
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows x64 ZIP
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ./src-tauri -> target
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run frontend checks & project tests
+        run: |
+          npx tsc --noEmit
+          node scripts/test-project.mjs
+
+      - name: Run Rust unit tests (--locked)
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+
+      - name: Download official FFmpeg Windows essentials (gyan.dev)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ffmpegUrl = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+          $shaUrl = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.sha256"
+          $zipPath = Join-Path $env:RUNNER_TEMP "ffmpeg-release-essentials.zip"
+          $extractDir = Join-Path $env:RUNNER_TEMP "ffmpeg-extract"
+          $resourcesDir = Join-Path $PWD "src-tauri\resources"
+
+          New-Item -ItemType Directory -Force -Path $resourcesDir | Out-Null
+          if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
+
+          Write-Host "Downloading FFmpeg essentials from $ffmpegUrl ..."
+          curl.exe -fsSL --retry 3 --retry-delay 5 -o $zipPath $ffmpegUrl
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to download FFmpeg archive (exit $LASTEXITCODE)"
+          }
+
+          Write-Host "Verifying SHA-256 checksum ..."
+          $shaRaw = curl.exe -fsSL --retry 3 --retry-delay 5 $shaUrl
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to download FFmpeg SHA-256 checksum (exit $LASTEXITCODE)"
+          }
+          $expectedSha = (($shaRaw -join " ").Trim().Split()[0]).ToLowerInvariant()
+          $actualSha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha -ne $expectedSha) {
+            throw "FFmpeg SHA-256 mismatch: expected $expectedSha, got $actualSha"
+          }
+          Write-Host "SHA-256 verified: $actualSha"
+
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+
+          $ffmpegExe = Get-ChildItem -Path $extractDir -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          if (-not $ffmpegExe) {
+            throw "ffmpeg.exe not found inside extracted gyan.dev archive"
+          }
+          $bundledFfmpeg = Join-Path $resourcesDir "ffmpeg.exe"
+          Copy-Item -Path $ffmpegExe.FullName -Destination $bundledFfmpeg -Force
+
+          $licenseFile = Get-ChildItem -Path $extractDir -Recurse -File | Where-Object { $_.Name -match "^LICENSE(\.txt)?$" } | Select-Object -First 1
+          if ($licenseFile) {
+            Copy-Item -Path $licenseFile.FullName -Destination (Join-Path $resourcesDir "FFMPEG-GPL-LICENSE.txt") -Force
+          }
+
+          $sizeMB = [math]::Round((Get-Item $bundledFfmpeg).Length / 1MB, 1)
+          Write-Host "Bundled ffmpeg.exe ready: $bundledFfmpeg ($sizeMB MB)"
+
+          $verLines = & $bundledFfmpeg -version
+          if ($LASTEXITCODE -ne 0) {
+            throw "Bundled ffmpeg.exe failed to run -version (exit $LASTEXITCODE)"
+          }
+          $verLines | Select-Object -First 2 | ForEach-Object { Write-Host $_ }
+
+          Remove-Item -Force $zipPath
+          Remove-Item -Recurse -Force $extractDir
+
+      - name: Build Tauri app (NSIS bundle with bundled FFmpeg)
+        run: npm run tauri build -- --bundles nsis --config src-tauri/tauri.windows.conf.json
+
+      - name: Verify bundled FFmpeg and package Windows x64 ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $targetFfmpeg = "src-tauri\target\release\resources\ffmpeg.exe"
+          if (-not (Test-Path $targetFfmpeg)) {
+            throw "Expected bundled FFmpeg at $targetFfmpeg, but it was not copied by Tauri build"
+          }
+          $installers = @(Get-ChildItem -Path "src-tauri\target\release\bundle\nsis" -Filter "*.exe")
+          if ($installers.Count -eq 0) {
+            throw "No NSIS .exe installer found in src-tauri\target\release\bundle\nsis"
+          }
+          $outDir = Join-Path $env:RUNNER_TEMP "release-windows"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          foreach ($exe in $installers) {
+            $sizeMB = [math]::Round($exe.Length / 1MB, 1)
+            Write-Host "NSIS installer: $($exe.Name) ($sizeMB MB)"
+            if ($exe.Length -lt 15MB) {
+              throw "NSIS installer $($exe.Name) is unexpectedly small ($sizeMB MB) - FFmpeg may not have been bundled"
+            }
+            $zipName = [System.IO.Path]::ChangeExtension($exe.Name, ".zip")
+            $zipPath = Join-Path $outDir $zipName
+            if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+            Compress-Archive -Path $exe.FullName -DestinationPath $zipPath -CompressionLevel Optimal
+            $zipMB = [math]::Round((Get-Item $zipPath).Length / 1MB, 1)
+            Write-Host "Windows ZIP ready: $zipName ($zipMB MB)"
+          }
+
+      - name: Upload Windows x64 ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-zip
+          path: ${{ runner.temp }}/release-windows/*.zip
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS Universal ZIP
+    runs-on: macos-14
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable (arm64 + x86_64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ./src-tauri -> target
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run frontend checks & project tests
+        run: |
+          npx tsc --noEmit
+          node scripts/test-project.mjs
+
+      - name: Run Rust unit tests (--locked)
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+
+      - name: Compile universal ScreenCaptureKit helper (sck-record)
+        run: |
+          set -euo pipefail
+          mkdir -p src-tauri/resources "${RUNNER_TEMP}/sck-build"
+          swiftc -O -target arm64-apple-macosx12.3 \
+            src-tauri/helper/sck-record.swift \
+            -o "${RUNNER_TEMP}/sck-build/sck-record-arm64"
+          swiftc -O -target x86_64-apple-macosx12.3 \
+            src-tauri/helper/sck-record.swift \
+            -o "${RUNNER_TEMP}/sck-build/sck-record-x86_64"
+          lipo -create \
+            "${RUNNER_TEMP}/sck-build/sck-record-arm64" \
+            "${RUNNER_TEMP}/sck-build/sck-record-x86_64" \
+            -output src-tauri/resources/sck-record
+          chmod 755 src-tauri/resources/sck-record
+          ARCHS="$(lipo -archs src-tauri/resources/sck-record)"
+          echo "sck-record archs: ${ARCHS}"
+          echo "${ARCHS}" | grep -q "arm64"
+          echo "${ARCHS}" | grep -q "x86_64"
+
+      - name: Download & verify official static macOS FFmpeg (arm64 + amd64 -> universal)
+        run: |
+          set -euo pipefail
+          WORK="${RUNNER_TEMP}/ffmpeg-macos"
+          rm -rf "${WORK}"
+          mkdir -p "${WORK}" src-tauri/resources
+
+          fetch_slice() {
+            local arch="$1"
+            local expected_mach="$2"
+            local redirect="https://ffmpeg.martin-riedl.de/redirect/latest/macos/${arch}/release/ffmpeg.zip"
+            local resolved
+            resolved="$(curl -fsSLI --retry 3 --retry-delay 5 -o /dev/null -w '%{url_effective}' "${redirect}")"
+            echo "Resolved FFmpeg (${arch}): ${resolved}"
+
+            local zip_path="${WORK}/ffmpeg-${arch}.zip"
+            local sha_path="${WORK}/ffmpeg-${arch}.zip.sha256"
+            curl -fsSL --retry 3 --retry-delay 5 -o "${zip_path}" "${resolved}"
+            curl -fsSL --retry 3 --retry-delay 5 -o "${sha_path}" "${resolved}.sha256"
+
+            local expected_sha actual_sha
+            expected_sha="$(awk '{print tolower($1)}' "${sha_path}" | tr -d '\r\n')"
+            actual_sha="$(shasum -a 256 "${zip_path}" | awk '{print tolower($1)}')"
+            if [[ -z "${expected_sha}" || "${actual_sha}" != "${expected_sha}" ]]; then
+              echo "SHA-256 mismatch for ${arch}: expected=${expected_sha}, actual=${actual_sha}" >&2
+              exit 1
+            fi
+            echo "SHA-256 verified (${arch}): ${actual_sha}"
+
+            local ex_dir="${WORK}/extract-${arch}"
+            mkdir -p "${ex_dir}"
+            ditto -x -k "${zip_path}" "${ex_dir}"
+            local bin
+            bin="$(find "${ex_dir}" -type f -name "ffmpeg" | head -n 1)"
+            if [[ -z "${bin}" || ! -f "${bin}" ]]; then
+              echo "ffmpeg binary not found inside ${zip_path}" >&2
+              exit 1
+            fi
+            chmod 755 "${bin}"
+
+            local slice_arch
+            slice_arch="$(lipo -archs "${bin}")"
+            echo "Slice ${arch} lipo -archs: ${slice_arch}"
+            if [[ "${slice_arch}" != "${expected_mach}" ]]; then
+              echo "Unexpected slice architecture: got '${slice_arch}', expected '${expected_mach}'" >&2
+              exit 1
+            fi
+
+            # Kiểm tra bắt buộc không phụ thuộc dylib Homebrew / /usr/local.
+            local deps
+            deps="$(otool -L "${bin}" | tail -n +2 | awk '{print $1}')"
+            echo "Dynamic deps (${arch}):"
+            echo "${deps}"
+            if echo "${deps}" | grep -Eq '^(/opt/homebrew|/usr/local)'; then
+              echo "FFmpeg (${arch}) depends on non-system dylib!" >&2
+              exit 1
+            fi
+
+            cp "${bin}" "${WORK}/ffmpeg-${expected_mach}"
+          }
+
+          fetch_slice "arm64" "arm64"
+          fetch_slice "amd64" "x86_64"
+
+          lipo -create \
+            "${WORK}/ffmpeg-arm64" \
+            "${WORK}/ffmpeg-x86_64" \
+            -output src-tauri/resources/ffmpeg
+          chmod 755 src-tauri/resources/ffmpeg
+
+          UNI_ARCHS="$(lipo -archs src-tauri/resources/ffmpeg)"
+          echo "Universal FFmpeg archs: ${UNI_ARCHS}"
+          echo "${UNI_ARCHS}" | grep -q "arm64"
+          echo "${UNI_ARCHS}" | grep -q "x86_64"
+
+          src-tauri/resources/ffmpeg -version | head -n 2
+          rm -rf "${WORK}"
+
+      - name: Build Tauri macOS Universal app bundle
+        run: npm run tauri build -- --bundles app --target universal-apple-darwin --config src-tauri/tauri.macos.conf.json
+
+      - name: Verify universal app, ad-hoc sign inside-out, and package ZIP via ditto
+        run: |
+          set -euo pipefail
+          APP_PATH="src-tauri/target/universal-apple-darwin/release/bundle/macos/Smart Screen Recorder.app"
+          if [[ ! -d "${APP_PATH}" ]]; then
+            echo "App bundle not found at ${APP_PATH}" >&2
+            exit 1
+          fi
+
+          RES_DIR="${APP_PATH}/Contents/Resources"
+          mkdir -p "${RES_DIR}"
+
+          # Đảm bảo vị trí chuẩn Contents/Resources/sck-record và Contents/Resources/ffmpeg.
+          if [[ ! -f "${RES_DIR}/sck-record" && -f "${RES_DIR}/resources/sck-record" ]]; then
+            mv "${RES_DIR}/resources/sck-record" "${RES_DIR}/sck-record"
+          fi
+          if [[ ! -f "${RES_DIR}/ffmpeg" && -f "${RES_DIR}/resources/ffmpeg" ]]; then
+            mv "${RES_DIR}/resources/ffmpeg" "${RES_DIR}/ffmpeg"
+          fi
+          if [[ ! -f "${RES_DIR}/FFMPEG-LICENSE.txt" && -f "${RES_DIR}/resources/FFMPEG-LICENSE.txt" ]]; then
+            mv "${RES_DIR}/resources/FFMPEG-LICENSE.txt" "${RES_DIR}/FFMPEG-LICENSE.txt"
+          fi
+
+          chmod 755 "${RES_DIR}/sck-record" "${RES_DIR}/ffmpeg"
+
+          MAIN_BIN="${APP_PATH}/Contents/MacOS/Smart Screen Recorder"
+          for bin in "${MAIN_BIN}" "${RES_DIR}/sck-record" "${RES_DIR}/ffmpeg"; do
+            if [[ ! -x "${bin}" ]]; then
+              echo "Missing or non-executable binary: ${bin}" >&2
+              exit 1
+            fi
+            archs="$(lipo -archs "${bin}")"
+            echo "Verified universal binary: ${bin} -> [${archs}]"
+            echo "${archs}" | grep -q "arm64"
+            echo "${archs}" | grep -q "x86_64"
+          done
+
+          test -f "${RES_DIR}/FFMPEG-LICENSE.txt"
+          "${RES_DIR}/ffmpeg" -version | head -n 2
+
+          # Ký ad-hoc từ trong ra ngoài (chưa có Apple Developer ID / notarization).
+          xattr -cr "${APP_PATH}"
+          codesign --force --sign - "${RES_DIR}/ffmpeg"
+          codesign --force --sign - "${RES_DIR}/sck-record"
+          codesign --force --sign - "${APP_PATH}"
+          codesign --verify --deep --strict --verbose=2 "${APP_PATH}"
+
+          VERSION="$(node -p "require('./package.json').version")"
+          OUT_DIR="${RUNNER_TEMP}/release-macos"
+          mkdir -p "${OUT_DIR}"
+          ZIP_NAME="Smart.Screen.Recorder_${VERSION}_macos-universal.app.zip"
+          ZIP_PATH="${OUT_DIR}/${ZIP_NAME}"
+          rm -f "${ZIP_PATH}"
+
+          ditto -c -k --keepParent "${APP_PATH}" "${ZIP_PATH}"
+          ls -lh "${ZIP_PATH}"
+
+      - name: Upload macOS Universal ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-universal-zip
+          path: ${{ runner.temp }}/release-macos/*.zip
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish Unified GitHub Release (Windows + macOS)
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download Windows & macOS ZIP artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify only ZIP release assets exist
+        run: |
+          set -euo pipefail
+          ls -la release-assets
+          COUNT_ZIP="$(find release-assets -maxdepth 1 -type f -name '*.zip' | wc -l)"
+          COUNT_OTHER="$(find release-assets -maxdepth 1 -type f ! -name '*.zip' | wc -l)"
+          if [[ "${COUNT_ZIP}" -ne 2 || "${COUNT_OTHER}" -ne 0 ]]; then
+            echo "Expected exactly 2 ZIP assets (Windows x64 + macOS Universal), got zip=${COUNT_ZIP}, other=${COUNT_OTHER}" >&2
+            exit 1
+          fi
+
+      - name: Create or update unified GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          TAG="${RELEASE_TAG}"
+          if [[ -z "${TAG}" ]]; then
+            echo "Release tag is empty" >&2
+            exit 1
+          fi
+
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          printf '%s\n' \
+            '### Tải về (2 gói ZIP: Windows x64 + macOS Universal)' \
+            '' \
+            '#### 1. Windows 10/11 (64-bit)' \
+            '- Tải file `*_x64-setup.zip`, giải nén rồi chạy bộ cài `.exe` bên trong.' \
+            '- **Đã đóng gói sẵn FFmpeg** (bản chính thức [gyan.dev essentials](https://www.gyan.dev/ffmpeg/builds/), giấy phép **GPLv3**) — không cần cài thêm FFmpeg.' \
+            '- Do ứng dụng **chưa được ký chứng chỉ số Authenticode**, nếu Windows SmartScreen hiện *"Windows protected your PC"*, bấm **More info (Thông tin thêm)** → **Run anyway (Vẫn chạy)**.' \
+            '' \
+            '#### 2. macOS 12.3+ (Universal: Apple Silicon arm64 + Intel x86_64)' \
+            '- Tải file `*_macos-universal.app.zip`, giải nén rồi kéo **Smart Screen Recorder.app** vào thư mục `/Applications`.' \
+            '- **Universal thật**: cả ứng dụng chính, helper quay màn hình `sck-record` (ScreenCaptureKit) và FFmpeg đóng gói sẵn (`ffmpeg.martin-riedl.de`, nguồn liên kết từ [ffmpeg.org](https://ffmpeg.org/download.html#build-mac), giấy phép **GPLv3**) đều là binary universal (`arm64` + `x86_64`) — chạy ngay không cần Homebrew hay cài FFmpeg rời.' \
+            '- **Lưu ý ký số & Gatekeeper**: bản phát hành hiện chỉ **ký ad-hoc (chưa có chứng chỉ Apple Developer ID và chưa notarized)**. Khi tải từ trình duyệt, macOS Gatekeeper có thể chặn mở lần đầu:' \
+            '  - Cách 1: mở **System Settings → Privacy & Security** → kéo xuống bấm **Open Anyway** cho *Smart Screen Recorder*.' \
+            '  - Cách 2 (Terminal): chạy `xattr -dr com.apple.quarantine "/Applications/Smart Screen Recorder.app"` rồi mở lại app.' \
+            '- **Quyền quay màn hình (TCC)**: cấp quyền tại **System Settings → Privacy & Security → Screen Recording** rồi khởi động lại app. Do bản ad-hoc chưa có Developer ID cố định, khi nâng cấp phiên bản mới bạn có thể cần gỡ và bật lại quyền Screen Recording một lần.' \
+            > "${NOTES_FILE}"
+
+          shopt -s nullglob
+          ASSETS=(release-assets/*.zip)
+
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json tagName >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; uploading Windows + macOS ZIP assets..."
+            gh release upload "${TAG}" "${ASSETS[@]}" --repo "${GITHUB_REPOSITORY}" --clobber
+
+            # Dọn asset .exe/.dmg trực tiếp nếu từng tồn tại từ bản cũ.
+            OLD_NON_ZIP="$(gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets[] | select(.name | endswith(".exe") or endswith(".dmg")) | .name')"
+            while IFS= read -r name; do
+              if [[ -n "${name}" ]]; then
+                gh release delete-asset "${TAG}" "${name}" --repo "${GITHUB_REPOSITORY}" --yes
+              fi
+            done <<< "${OLD_NON_ZIP}"
+
+            gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" --notes-file "${NOTES_FILE}"
+          else
+            echo "Creating unified GitHub Release ${TAG}..."
+            gh release create "${TAG}" "${ASSETS[@]}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "Smart Screen Recorder ${TAG}" \
+              --notes-file "${NOTES_FILE}" \
+              --target "${GITHUB_SHA}"
+          fi

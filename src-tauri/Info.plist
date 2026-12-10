@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>LSApplicationCategoryType</key>
+  <string>public.app-category.video</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>Smart Screen Recorder cần quyền Ghi màn hình (Screen Recording) để quay màn hình hoặc vùng khoanh bạn chọn.</string>
+</dict>
+</plist>
