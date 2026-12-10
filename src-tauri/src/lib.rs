@@ -587,6 +587,8 @@ async fn export_video(
     padding_pct: Option<f64>,
     border_radius: Option<f64>,
     stability: Option<f64>,
+    anticipate: Option<bool>,
+    zoom_lead: Option<f64>,
     aspect_ratio: Option<String>,
     format: Option<String>,
     trim_start: Option<f64>,
@@ -607,6 +609,8 @@ async fn export_video(
             zoom_out: zoom_out.unwrap_or(1.35),
             hold,
             stability: stability.unwrap_or(0.75),
+            anticipate: anticipate.unwrap_or(true),
+            lead: zoom_lead.unwrap_or(0.7),
         },
         highlight,
         smoothing: smoothing.unwrap_or(0.55),
@@ -837,6 +841,8 @@ mod tests {
             zoom_out: 1.35,
             hold: 1.8,
             stability: 0.75,
+            anticipate: true,
+            lead: 0.7,
         };
         let events = vec![
             CursorEvent { t: 2000, x: 0.08, y: 0.05, kind: "click".into() },
@@ -873,6 +879,45 @@ mod tests {
         }
         assert!(max_dscale < 0.06, "thay đổi scale quá gắt: {max_dscale}");
         assert!(max_dc < 0.04, "thay đổi tâm quá gắt: {max_dc}");
+    }
+
+    #[test]
+    fn camera_anticipatory_zoom_arrives_by_click() {
+        let cfg = export::CameraConfig::default(); // anticipate=true, lead=0.7, zoom=1.65
+        let events = vec![CursorEvent { t: 5000, x: 0.80, y: 0.30, kind: "click".into() }];
+        let clusters = export::build_clusters(&events, &cfg);
+        assert_eq!(clusters.len(), 1);
+        // Zoom bắt đầu 0.7s trước click và đầy đúng lúc click.
+        assert!((clusters[0].enter_start - 4.3).abs() < 1e-9, "enter_start={}", clusters[0].enter_start);
+        assert!((clusters[0].enter_end - 5.0).abs() < 1e-9, "enter_end={}", clusters[0].enter_end);
+        let before = export::camera_at(&clusters, 4.29, &cfg);
+        assert!((before.scale - 1.0).abs() < 1e-9, "trước lead phải chưa zoom: {}", before.scale);
+        let mid = export::camera_at(&clusters, 4.65, &cfg);
+        assert!(mid.scale > 1.15 && mid.scale < 1.55, "giữa lead zoom dở dang: {}", mid.scale);
+        assert!(mid.cx_eff > 0.55, "tâm phải trượt dần về điểm click: {}", mid.cx_eff);
+        let at_click = export::camera_at(&clusters, 5.0, &cfg);
+        assert!((at_click.scale - 1.65).abs() < 1e-3, "đúng lúc click phải đầy zoom: {}", at_click.scale);
+        let held = export::camera_at(&clusters, 6.0, &cfg);
+        assert!((held.scale - 1.65).abs() < 1e-3, "giữ zoom sau click: {}", held.scale);
+
+        // Click quá sớm: lead kẹp ở đầu video, vẫn đầy zoom tại click.
+        let early = vec![CursorEvent { t: 200, x: 0.5, y: 0.5, kind: "click".into() }];
+        let ec = export::build_clusters(&early, &cfg);
+        assert_eq!(ec[0].enter_start, 0.0);
+        let e_click = export::camera_at(&ec, 0.2, &cfg);
+        assert!((e_click.scale - 1.65).abs() < 1e-3, "click sớm scale={}", e_click.scale);
+
+        // Hai click gần nhau: gộp 1 cụm, không zoom ra/vào (scale giữ đầy giữa hai click).
+        let near = vec![
+            CursorEvent { t: 3000, x: 0.30, y: 0.50, kind: "click".into() },
+            CursorEvent { t: 4600, x: 0.72, y: 0.50, kind: "click".into() },
+        ];
+        let nc = export::build_clusters(&near, &cfg);
+        assert_eq!(nc.len(), 1, "click gần nhau phải gộp, không bơm zoom");
+        for t in [3.0, 3.8, 4.6] {
+            let cam = export::camera_at(&nc, t, &cfg);
+            assert!((cam.scale - 1.65).abs() < 1e-3, "t={t} scale={}", cam.scale);
+        }
     }
 
     #[test]

@@ -29,6 +29,11 @@ pub struct CameraConfig {
     /// điều khiển độ rộng vùng an toàn (dead zone ~50-68% khung nhìn),
     /// ngưỡng hysteresis, cửa sổ gộp click luân phiên và tốc độ pan quintic chậm (0.9-1.4s).
     pub stability: f64,
+    /// Zoom đón đầu: bắt đầu zoom TRƯỚC cú click và đạt zoom đầy đúng lúc click
+    /// (đã biết trước sự kiện + vị trí click từ bản ghi nên camera chủ động tới nơi).
+    pub anticipate: bool,
+    /// Thời gian đón đầu (giây): zoom vào trong khoảng [click - lead, click].
+    pub lead: f64,
 }
 
 impl Default for CameraConfig {
@@ -39,6 +44,8 @@ impl Default for CameraConfig {
             zoom_out: 1.35,
             hold: 1.8,
             stability: 0.75,
+            anticipate: true,
+            lead: 0.7,
         }
     }
 }
@@ -51,6 +58,8 @@ impl CameraConfig {
             zoom_out: self.zoom_out.clamp(0.30, 3.0),
             hold: self.hold.clamp(0.4, 5.0),
             stability: self.stability.clamp(0.0, 1.0),
+            anticipate: self.anticipate,
+            lead: self.lead.clamp(0.3, 1.5),
         }
     }
 }
@@ -355,7 +364,8 @@ fn build_stabilized_pans(points: &[ClickPoint], cfg: &CameraConfig) -> (f64, f64
         let dist_norm = (dist / (view_w * 0.85).max(0.15)).clamp(0.0, 1.0);
         let pan_dur = min_dur + (max_dur - min_dur) * dist_norm;
 
-        let ideal_start = pt.t - pan_dur * 0.48;
+        // Đón đầu: pan gần như tới nơi trước click (85% hành trình), phần còn lại lắng nhẹ sau click.
+        let ideal_start = pt.t - pan_dur * if cfg.anticipate { 0.85 } else { 0.48 };
         let pan_start = (last_pan_end + 0.08).max(ideal_start);
         pans.push(PanStep {
             start: pan_start,
@@ -376,14 +386,20 @@ fn build_stabilized_pans(points: &[ClickPoint], cfg: &CameraConfig) -> (f64, f64
 /// Đồng nhất thuật toán với `App.tsx::buildClusters`.
 pub fn build_clusters(events: &[CursorEvent], cfg: &CameraConfig) -> Vec<ZoomCluster> {
     let cfg = cfg.sanitized();
-    let lead_in = (cfg.zoom_in * 0.45).min(0.55);
     let min_rest = 0.25;
     let mut clusters: Vec<ZoomCluster> = Vec::new();
 
     for c in events.iter().filter(|e| e.kind == "click") {
         let ct = c.t as f64 / 1000.0;
-        let next_enter_start = (ct - lead_in).max(0.0);
-        let next_enter_end = next_enter_start + cfg.zoom_in;
+        // Đón đầu: zoom vào [click - lead, click] — đầy zoom đúng lúc click, tâm trượt dần
+        // về điểm click trong lúc zoom (kẹp ở đầu video nếu click quá sớm).
+        // Tắt đón đầu: giữ hành vi cũ, bắt đầu trước click một đoạn ngắn rồi đầy sau click.
+        let (next_enter_start, next_enter_end) = if cfg.anticipate {
+            ((ct - cfg.lead).max(0.0), ct.max(0.05))
+        } else {
+            let start = (ct - (cfg.zoom_in * 0.45).min(0.55)).max(0.0);
+            (start, start + cfg.zoom_in)
+        };
         let next_exit_start = (ct + cfg.hold).max(next_enter_end + 0.15);
         let next_exit_end = next_exit_start + cfg.zoom_out;
 

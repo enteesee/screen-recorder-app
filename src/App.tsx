@@ -22,6 +22,8 @@ type CameraConfig = {
   zoomOut: number;
   hold: number;
   stability: number;
+  anticipate: boolean;
+  lead: number;
 };
 type ExportAspect = "original" | "16:9" | "9:16" | "1:1";
 type ExportFormat = "mp4" | "gif";
@@ -189,6 +191,8 @@ function sanitizeCam(cfg: CameraConfig): CameraConfig {
     zoomOut: Math.min(3.0, Math.max(0.3, cfg.zoomOut)),
     hold: Math.min(5.0, Math.max(0.4, cfg.hold)),
     stability: Math.min(1.0, Math.max(0.0, cfg.stability)),
+    anticipate: cfg.anticipate,
+    lead: Math.min(1.5, Math.max(0.3, cfg.lead)),
   };
 }
 
@@ -301,7 +305,8 @@ function buildStabilizedPans(points: ClickPoint[], cfg: CameraConfig) {
     const distNorm = Math.min(1, Math.max(0, dist / Math.max(0.15, viewW * 0.85)));
     const panDur = minDur + (maxDur - minDur) * distNorm;
 
-    const idealStart = pt.t - panDur * 0.48;
+    // Đón đầu: pan gần như tới nơi trước click (85% hành trình), phần còn lại lắng nhẹ sau click.
+    const idealStart = pt.t - panDur * (cfg.anticipate ? 0.85 : 0.48);
     const panStart = Math.max(lastPanEnd + 0.08, idealStart);
     pans.push({
       start: panStart,
@@ -323,15 +328,19 @@ function buildStabilizedPans(points: ClickPoint[], cfg: CameraConfig) {
  */
 function buildClusters(events: CursorEvent[], rawCfg: CameraConfig): ZoomCluster[] {
   const cfg = sanitizeCam(rawCfg);
-  const leadIn = Math.min(0.55, cfg.zoomIn * 0.45);
   const minRest = 0.25;
   const clusters: ZoomCluster[] = [];
 
   for (const c of events) {
     if (c.kind !== "click") continue;
     const ct = c.t / 1000;
-    const nextEnterStart = Math.max(0, ct - leadIn);
-    const nextEnterEnd = nextEnterStart + cfg.zoomIn;
+    // Đón đầu: zoom vào [click - lead, click] — đầy zoom đúng lúc click, tâm trượt dần
+    // về điểm click trong lúc zoom (kẹp ở đầu video nếu click quá sớm).
+    // Tắt đón đầu: giữ hành vi cũ, bắt đầu trước click một đoạn ngắn rồi đầy sau click.
+    const nextEnterStart = cfg.anticipate
+      ? Math.max(0, ct - cfg.lead)
+      : Math.max(0, ct - Math.min(0.55, cfg.zoomIn * 0.45));
+    const nextEnterEnd = cfg.anticipate ? Math.max(ct, 0.05) : nextEnterStart + cfg.zoomIn;
     const nextExitStart = Math.max(nextEnterEnd + 0.15, ct + cfg.hold);
     const nextExitEnd = nextExitStart + cfg.zoomOut;
 
@@ -554,6 +563,8 @@ export default function App() {
   const [zoomIn, setZoomIn] = useState(1.0);
   const [zoomOut, setZoomOut] = useState(1.35);
   const [hold, setHold] = useState(1.8);
+  const [anticipate, setAnticipate] = useState(true);
+  const [zoomLead, setZoomLead] = useState(0.7);
   const [highlight, setHighlight] = useState(64);
   const [smoothing, setSmoothing] = useState(0.55);
   const [paddingPct, setPaddingPct] = useState(5.0);
@@ -612,8 +623,8 @@ export default function App() {
       : sourceAspect;
 
   const camCfg = useMemo<CameraConfig>(
-    () => ({ zoom, zoomIn, zoomOut, hold, stability }),
-    [zoom, zoomIn, zoomOut, hold, stability]
+    () => ({ zoom, zoomIn, zoomOut, hold, stability, anticipate, lead: zoomLead }),
+    [zoom, zoomIn, zoomOut, hold, stability, anticipate, zoomLead]
   );
   const sortedEvents = useMemo(() => [...events].sort((a, b) => a.t - b.t), [events]);
   const activeEvents = useMemo(() => {
@@ -952,6 +963,8 @@ export default function App() {
         paddingPct,
         borderRadius,
         stability,
+        anticipate,
+        zoomLead,
         aspectRatio: exportAspect,
         format: exportFormat,
         trimStart: isTrimmed ? activeTrimStart : null,
@@ -1695,15 +1708,35 @@ export default function App() {
               value={stability}
               onChange={setStability}
             />
-            <SliderRow
-              label="Thời gian zoom vào"
-              valueText={`${zoomIn.toFixed(2)}s`}
-              min={0.4}
-              max={1.8}
-              step={0.05}
-              value={zoomIn}
-              onChange={setZoomIn}
-            />
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={anticipate}
+                onChange={(e) => setAnticipate(e.target.checked)}
+              />
+              <span>Zoom đón đầu trước click</span>
+            </label>
+            {anticipate ? (
+              <SliderRow
+                label="Đón đầu trước click"
+                valueText={`${zoomLead.toFixed(2)}s`}
+                min={0.3}
+                max={1.5}
+                step={0.05}
+                value={zoomLead}
+                onChange={setZoomLead}
+              />
+            ) : (
+              <SliderRow
+                label="Thời gian zoom vào"
+                valueText={`${zoomIn.toFixed(2)}s`}
+                min={0.4}
+                max={1.8}
+                step={0.05}
+                value={zoomIn}
+                onChange={setZoomIn}
+              />
+            )}
             <SliderRow
               label="Thời gian zoom ra"
               valueText={`${zoomOut.toFixed(2)}s`}
