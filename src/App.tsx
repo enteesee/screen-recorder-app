@@ -785,7 +785,46 @@ export default function App() {
   const [projectPath, setProjectPath] = useState<string | null>(null);
   const [lastSavedCanonical, setLastSavedCanonical] = useState("");
   const [recentProjects, setRecentProjects] = useState<string[]>([]);
-  const [showRecent, setShowRecent] = useState(false);
+  const [showMoreMenu, setShowMoreMenu] = useState(false);
+  const [leftTab, setLeftTab] = useState<"style" | "add" | "objects" | "record">(() => {
+    try {
+      const v = localStorage.getItem("ssr.leftTab");
+      if (v === "style" || v === "add" || v === "objects" || v === "record") return v;
+    } catch { /* bỏ qua */ }
+    return "style";
+  });
+  const [leftCollapsed, setLeftCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("ssr.leftCollapsed") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [leftW, setLeftW] = useState<number>(() => {
+    try {
+      const v = Number(localStorage.getItem("ssr.leftW"));
+      return Number.isFinite(v) && v > 0 ? v : 248;
+    } catch {
+      return 248;
+    }
+  });
+  const [rightTab, setRightTab] = useState<"overview" | "camera" | "cursor" | "export">("overview");
+  const [rightCollapsed, setRightCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("ssr.rightCollapsed") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [rightContextDismissed, setRightContextDismissed] = useState(false);
+  const [objGroups, setObjGroups] = useState({
+    text: true,
+    media: true,
+    blur: true,
+    cut: true,
+    speed: true,
+  });
+  const [historyMeta, setHistoryMeta] = useState({ past: 0, future: 0 });
   const [mediaOverlays, setMediaOverlays] = useState<MediaOverlay[]>([]);
   const [selectedMediaId, setSelectedMediaId] = useState<number | null>(null);
   const [cutRanges, setCutRanges] = useState<CutRange[]>([]);
@@ -817,19 +856,21 @@ export default function App() {
   const [timelineH, setTimelineH] = useState<number>(() => {
     try {
       const v = Number(localStorage.getItem("ssr.timelineH"));
-      return Number.isFinite(v) && v > 0 ? v : 218;
+      return Number.isFinite(v) && v > 0 ? v : 204;
     } catch {
-      return 218;
+      return 204;
     }
   });
   const [inspectorW, setInspectorW] = useState<number>(() => {
     try {
       const v = Number(localStorage.getItem("ssr.inspectorW"));
-      return Number.isFinite(v) && v > 0 ? v : 324;
+      return Number.isFinite(v) && v > 0 ? v : 300;
     } catch {
-      return 324;
+      return 300;
     }
   });
+  const moreMenuRef = useRef<HTMLDivElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const draftReadyRef = useRef(false);
   const preserveTrimRef = useRef(false);
   const saveProjectRef = useRef<(saveAs: boolean) => Promise<void>>(async () => {});
@@ -853,7 +894,7 @@ export default function App() {
     rect: DOMRect;
   } | null>(null);
   const dividerDragRef = useRef<{
-    kind: "timeline" | "inspector";
+    kind: "timeline" | "inspector" | "left";
     startPos: number;
     startSize: number;
   } | null>(null);
@@ -1013,6 +1054,11 @@ export default function App() {
     timer: ReturnType<typeof setTimeout> | null;
   }>({ past: [], future: [], last: null, baselineNext: true, timer: null });
 
+  function syncHistoryMeta() {
+    const h = historyRef.current;
+    const pending = !h.baselineNext && h.last !== null && editorJsonRef.current !== h.last ? 1 : 0;
+    setHistoryMeta({ past: h.past.length + pending, future: h.future.length });
+  }
   function resetHistoryBaseline() {
     const h = historyRef.current;
     if (h.timer) clearTimeout(h.timer);
@@ -1021,6 +1067,7 @@ export default function App() {
     h.future = [];
     h.last = null;
     h.baselineNext = true;
+    setHistoryMeta({ past: 0, future: 0 });
   }
   function flushHistory() {
     const h = historyRef.current;
@@ -1032,6 +1079,7 @@ export default function App() {
     if (h.baselineNext || h.last === null) {
       h.last = cur;
       h.baselineNext = false;
+      setHistoryMeta({ past: h.past.length, future: h.future.length });
       return;
     }
     if (cur !== h.last) {
@@ -1040,16 +1088,19 @@ export default function App() {
       h.last = cur;
       h.future = [];
     }
+    setHistoryMeta({ past: h.past.length, future: h.future.length });
   }
   useEffect(() => {
     const h = historyRef.current;
     if (h.baselineNext || h.last === null) {
       h.last = editorJson;
       h.baselineNext = false;
+      setHistoryMeta({ past: h.past.length, future: h.future.length });
       return;
     }
     if (editorJson === h.last) return;
     if (h.timer) clearTimeout(h.timer);
+    syncHistoryMeta();
     // Gộp các thay đổi liên tục (kéo slider/chữ) thành 1 bước undo sau 400ms yên.
     h.timer = setTimeout(() => flushHistory(), 400);
     return () => {
@@ -1095,7 +1146,7 @@ export default function App() {
     setExportResolution(
       (["720", "1080", "1440", "source"].includes(e.exportResolution)
         ? e.exportResolution
-        : "1080") as ExportResolution
+        : "source") as ExportResolution
     );
     setCrfValue(e.crfValue);
     setBgImagePath(e.bgImagePath);
@@ -1126,6 +1177,7 @@ export default function App() {
     if (prev === undefined || h.last === null) return;
     h.future.push(h.last);
     h.last = prev;
+    setHistoryMeta({ past: h.past.length, future: h.future.length });
     applyEditorSnapshot(JSON.parse(prev) as ProjectEditorState);
   }
   function redoEditor() {
@@ -1135,6 +1187,7 @@ export default function App() {
     if (next === undefined || h.last === null) return;
     h.past.push(h.last);
     h.last = next;
+    setHistoryMeta({ past: h.past.length, future: h.future.length });
     applyEditorSnapshot(JSON.parse(next) as ProjectEditorState);
   }
   const undoRef = useRef(undoEditor);
@@ -1142,11 +1195,99 @@ export default function App() {
   const redoRef = useRef(redoEditor);
   redoRef.current = redoEditor;
 
+  // ── Chọn đối tượng gọn gàng (loại trừ lẫn nhau để Inspector theo ngữ cảnh rõ ràng) ──
+  function clearObjectSelection() {
+    setSelectedTextId(null);
+    setSelectedMediaId(null);
+    setSelectedBlurId(null);
+    setSelectedSpeedId(null);
+    setSelectedClick(null);
+  }
+  function selectText(id: number | null) {
+    setSelectedTextId(id);
+    if (id !== null) {
+      setSelectedMediaId(null);
+      setSelectedBlurId(null);
+      setSelectedSpeedId(null);
+      setSelectedClick(null);
+      setRightContextDismissed(false);
+    }
+  }
+  function selectMedia(id: number | null) {
+    setSelectedMediaId(id);
+    if (id !== null) {
+      setSelectedTextId(null);
+      setSelectedBlurId(null);
+      setSelectedSpeedId(null);
+      setSelectedClick(null);
+      setRightContextDismissed(false);
+    }
+  }
+  function selectBlur(id: number | null) {
+    setSelectedBlurId(id);
+    if (id !== null) {
+      setSelectedTextId(null);
+      setSelectedMediaId(null);
+      setSelectedSpeedId(null);
+      setSelectedClick(null);
+      setRightContextDismissed(false);
+    }
+  }
+  function selectSpeed(id: number | null) {
+    setSelectedSpeedId(id);
+    if (id !== null) {
+      setSelectedTextId(null);
+      setSelectedMediaId(null);
+      setSelectedBlurId(null);
+      setSelectedClick(null);
+      setRightContextDismissed(false);
+    }
+  }
+  function selectClick(c: CursorEvent | null) {
+    setSelectedClick(c);
+    if (c !== null) {
+      setSelectedTextId(null);
+      setSelectedMediaId(null);
+      setSelectedBlurId(null);
+      setSelectedSpeedId(null);
+      setRightContextDismissed(false);
+    }
+  }
+  function selectRange(range: { start: number; end: number } | null) {
+    setSelRange(range);
+    if (range !== null) {
+      setSelectedClick(null);
+      setRightContextDismissed(false);
+    }
+  }
+
+  // Đóng menu "…" khi bấm ra ngoài.
+  useEffect(() => {
+    if (!showMoreMenu) return;
+    const onDown = (e: MouseEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
+        setShowMoreMenu(false);
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
+  }, [showMoreMenu]);
+
   // ── Panel kéo giãn: kẹp theo cửa sổ + nhớ localStorage ───────────────────
+  const RAIL_W = 56;
+  const MIN_CENTER_W = 400;
   const clampTimelineH = (v: number) =>
-    clampNum(v, 90, Math.max(90, Math.floor(window.innerHeight * 0.45)));
-  const clampInspectorW = (v: number) =>
-    clampNum(v, 240, Math.max(240, Math.min(560, window.innerWidth - 480)));
+    clampNum(v, 112, Math.max(112, Math.floor(window.innerHeight * 0.42)));
+  const clampLeftW = (v: number, rCollapsed = rightCollapsed, rW = inspectorW) => {
+    const rightNeed = rCollapsed ? 0 : rW + 6;
+    const maxW = Math.max(200, Math.min(340, window.innerWidth - RAIL_W - rightNeed - MIN_CENTER_W - 6));
+    return clampNum(v, 200, maxW);
+  };
+  const clampInspectorW = (v: number, lCollapsed = leftCollapsed, lW = leftW) => {
+    const leftNeed = lCollapsed ? 0 : lW + 6;
+    const maxW = Math.max(240, Math.min(460, window.innerWidth - RAIL_W - leftNeed - MIN_CENTER_W - 6));
+    return clampNum(v, 240, maxW);
+  };
   useEffect(() => {
     try {
       localStorage.setItem("ssr.timelineH", String(Math.round(timelineH)));
@@ -1158,23 +1299,61 @@ export default function App() {
     } catch { /* bỏ qua */ }
   }, [inspectorW]);
   useEffect(() => {
+    try {
+      localStorage.setItem("ssr.leftW", String(Math.round(leftW)));
+    } catch { /* bỏ qua */ }
+  }, [leftW]);
+  useEffect(() => {
+    try {
+      localStorage.setItem("ssr.leftCollapsed", leftCollapsed ? "1" : "0");
+    } catch { /* bỏ qua */ }
+  }, [leftCollapsed]);
+  useEffect(() => {
+    try {
+      localStorage.setItem("ssr.leftTab", leftTab);
+    } catch { /* bỏ qua */ }
+  }, [leftTab]);
+  useEffect(() => {
+    try {
+      localStorage.setItem("ssr.rightCollapsed", rightCollapsed ? "1" : "0");
+    } catch { /* bỏ qua */ }
+  }, [rightCollapsed]);
+  const leftWRef = useRef(leftW);
+  leftWRef.current = leftW;
+  const inspectorWRef = useRef(inspectorW);
+  inspectorWRef.current = inspectorW;
+  useEffect(() => {
     const onResize = () => {
       setTimelineH((v) => clampTimelineH(v));
-      setInspectorW((v) => clampInspectorW(v));
+      const budget = Math.max(0, window.innerWidth - RAIL_W - MIN_CENTER_W - (leftCollapsed ? 0 : 6) - (rightCollapsed ? 0 : 6));
+      let nextL = leftWRef.current;
+      let nextR = inspectorWRef.current;
+      if (!leftCollapsed && !rightCollapsed) {
+        const maxL = Math.max(200, Math.min(340, Math.floor(budget * 0.46)));
+        nextL = clampNum(nextL, 200, maxL);
+        const maxR = Math.max(240, Math.min(460, budget - nextL));
+        nextR = clampNum(nextR, 240, maxR);
+      } else if (!leftCollapsed) {
+        nextL = clampNum(nextL, 200, Math.max(200, Math.min(340, budget)));
+      } else if (!rightCollapsed) {
+        nextR = clampNum(nextR, 240, Math.max(240, Math.min(460, budget)));
+      }
+      if (nextL !== leftWRef.current) setLeftW(nextL);
+      if (nextR !== inspectorWRef.current) setInspectorW(nextR);
     };
     onResize();
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-  function dividerHandlers(kind: "timeline" | "inspector") {
+  }, [leftCollapsed, rightCollapsed]);
+  function dividerHandlers(kind: "timeline" | "inspector" | "left") {
     return {
       onPointerDown: (e: ReactPointerEvent<HTMLDivElement>) => {
         e.preventDefault();
         dividerDragRef.current = {
           kind,
           startPos: kind === "timeline" ? e.clientY : e.clientX,
-          startSize: kind === "timeline" ? timelineH : inspectorW,
+          startSize: kind === "timeline" ? timelineH : kind === "left" ? leftW : inspectorW,
         };
         e.currentTarget.setPointerCapture(e.pointerId);
       },
@@ -1184,8 +1363,11 @@ export default function App() {
         if (kind === "timeline") {
           // Kéo lên = timeline cao hơn.
           setTimelineH(clampTimelineH(d.startSize - (e.clientY - d.startPos)));
+        } else if (kind === "left") {
+          // Kéo sang phải = sidebar trái rộng hơn.
+          setLeftW(clampLeftW(d.startSize + (e.clientX - d.startPos)));
         } else {
-          // Kéo sang trái = inspector rộng hơn.
+          // Kéo sang trái = inspector phải rộng hơn.
           setInspectorW(clampInspectorW(d.startSize - (e.clientX - d.startPos)));
         }
       },
@@ -1196,8 +1378,9 @@ export default function App() {
         dividerDragRef.current = null;
       },
       onDoubleClick: () => {
-        if (kind === "timeline") setTimelineH(clampTimelineH(218));
-        else setInspectorW(clampInspectorW(324));
+        if (kind === "timeline") setTimelineH(clampTimelineH(204));
+        else if (kind === "left") setLeftW(clampLeftW(248));
+        else setInspectorW(clampInspectorW(300));
       },
     };
   }
@@ -1250,7 +1433,7 @@ export default function App() {
     setExportResolution(
       (["720", "1080", "1440", "source"].includes(e.exportResolution)
         ? e.exportResolution
-        : "1080") as ExportResolution
+        : "source") as ExportResolution
     );
     setCrfValue(e.crfValue);
     setBgImagePath(e.bgImagePath);
@@ -1536,6 +1719,7 @@ export default function App() {
         setShowShortcuts((v) => !v);
       } else if (e.key === "Escape") {
         setShowShortcuts(false);
+        setShowMoreMenu(false);
       } else if ((e.code === "Space" || key === "k") && videoUrl) {
         e.preventDefault();
         if (!e.repeat) togglePlay();
@@ -1562,6 +1746,7 @@ export default function App() {
           end: prev && prev.end > time ? prev.end : Math.min(duration, time + 1),
         }));
         setSelectedClick(null);
+        setRightContextDismissed(false);
       } else if (key === "o" && videoUrl && duration > 0) {
         e.preventDefault();
         setSelRange((prev) => ({
@@ -1569,6 +1754,7 @@ export default function App() {
           end: Math.max(time, prev && prev.start < time ? prev.start + 0.05 : 0),
         }));
         setSelectedClick(null);
+        setRightContextDismissed(false);
       } else if (key === "x" && selRange) {
         e.preventDefault();
         deleteSelectedSegmentRef.current();
@@ -1670,14 +1856,15 @@ export default function App() {
     }
   }
 
+  const LANE_LABEL_W = 68;
   function timeFromClientX(clientX: number) {
     const el = trackRef.current;
     if (!el || duration <= 0) return 0;
     const r = el.getBoundingClientRect();
-    const padLeft = 16 + 58; // padding-left (16px) + lane-label (58px)
-    const padRight = 16;
-    const usable = Math.max(1, r.width - padLeft - padRight);
-    const ratio = Math.min(1, Math.max(0, (clientX - r.left - padLeft) / usable));
+    // trackRef nằm trên .tl-inner (đã ở bên trong padding của .tl-body),
+    // nên chỉ trừ đúng cột nhãn lane bên trái (LANE_LABEL_W).
+    const usable = Math.max(1, r.width - LANE_LABEL_W);
+    const ratio = Math.min(1, Math.max(0, (clientX - r.left - LANE_LABEL_W) / usable));
     return ratio * duration;
   }
 
@@ -1837,7 +2024,7 @@ export default function App() {
     const next = normalizeSpeedSegments([...speedSegments, seg]);
     setSpeedSegments(next);
     const mid = (seg.start + seg.end) / 2;
-    setSelectedSpeedId(next.find((o) => mid >= o.start && mid < o.end)?.id ?? seg.id);
+    selectSpeed(next.find((o) => mid >= o.start && mid < o.end)?.id ?? seg.id);
     setStatus({
       text: `Đã đặt tốc độ ${seg.speed}× cho đoạn ${fmtTimecode(seg.start)}–${fmtTimecode(seg.end)}. Ctrl+Z để hoàn tác.`,
       tone: "ok",
@@ -1880,7 +2067,7 @@ export default function App() {
       mode: "blur",
     };
     setBlurRegions((prev) => [...prev, item].sort((a, b) => a.start - b.start));
-    setSelectedBlurId(item.id);
+    selectBlur(item.id);
     setStatus({ text: "Đã thêm vùng mờ — kéo trên khung hình để đặt đúng chỗ dữ liệu nhạy cảm.", tone: "ok" });
   }
 
@@ -1916,7 +2103,7 @@ export default function App() {
       italic: false,
     };
     setTextOverlays((prev) => [...prev, item].sort((a, b) => a.start - b.start));
-    setSelectedTextId(item.id);
+    selectText(item.id);
   }
   function patchText(id: number, patch: Partial<TextOverlay>) {
     setTextOverlays((prev) => prev.map((o) => (o.id === id ? { ...o, ...patch } : o)));
@@ -1944,7 +2131,7 @@ export default function App() {
     setMissingMediaIds(missing);
     if (missing.length) {
       setStatus({
-        text: `${missing.length} file ảnh/video chèn không còn ở đường dẫn cũ — mở mục "Ảnh/video chèn" và bấm "Chọn lại file".`,
+        text: `${missing.length} file ảnh/video chèn không còn ở đường dẫn cũ — mở tab "Đối tượng" → "Ảnh/video" và bấm "Chọn lại file".`,
         tone: "err",
       });
     }
@@ -1996,7 +2183,7 @@ export default function App() {
       sourceDuration: probe.sourceDuration,
     };
     setMediaOverlays((prev) => [...prev, item]);
-    setSelectedMediaId(item.id);
+    selectMedia(item.id);
     setStatus({ text: `Đã chèn ${kind === "video" ? "video" : "ảnh"} "${item.name}" tại ${fmtTimecode(start)}.`, tone: "ok" });
     return true;
   }
@@ -2059,7 +2246,7 @@ export default function App() {
       next.splice(idx + 1, 0, copy);
       return next;
     });
-    setSelectedMediaId(copy.id);
+    selectMedia(copy.id);
   }
 
   /** Lớp trên = đứng sau trong mảng (vẽ sau). dir=+1 đưa lên, -1 đưa xuống. */
@@ -2076,6 +2263,7 @@ export default function App() {
 
   function applyLookPreset(preset: LookPreset) {
     setBg(preset.bg);
+    setBgImagePath("");
     setPaddingPct(preset.paddingPct);
     setBorderRadius(preset.borderRadius);
     setZoom(preset.zoom);
@@ -2286,6 +2474,8 @@ export default function App() {
         setBlurRegions([]);
         setSelRange(null);
         setSelectedBlurId(null);
+        setSelectedTextId(null);
+        setSelectedMediaId(null);
         setSelectedClick(null);
         const nextDur = Math.max(1, r.duration_ms / 1000);
         setDuration(nextDur);
@@ -2327,6 +2517,7 @@ export default function App() {
     setSelRange(null);
     setSelectedBlurId(null);
     setMissingMediaIds([]);
+    setSelectedTextId(null);
     setSelectedMediaId(null);
     setSelectedClick(null);
     setTrimStart(0);
@@ -2364,6 +2555,8 @@ export default function App() {
       setBlurRegions([]);
       setSelRange(null);
       setSelectedBlurId(null);
+      setSelectedTextId(null);
+      setSelectedMediaId(null);
       setSelectedClick(null);
       setDuration(SAMPLE_DURATION);
       resetTrimForDuration(SAMPLE_DURATION);
@@ -2461,7 +2654,7 @@ export default function App() {
       kind: "click",
     };
     setEvents((prev) => [...prev, pt].sort((a, b) => a.t - b.t));
-    setSelectedClick(pt);
+    selectClick(pt);
   }
 
   function deleteSelectedClick() {
@@ -2490,13 +2683,530 @@ export default function App() {
       }`
     : "Studio";
 
+  const selectedText = textOverlays.find((o) => o.id === selectedTextId) ?? null;
+  const selectedMediaEntry = (() => {
+    if (selectedMediaId === null) return null;
+    const idx = mediaOverlays.findIndex((o) => o.id === selectedMediaId);
+    return idx >= 0 ? { o: mediaOverlays[idx], layerIdx: idx } : null;
+  })();
+  const selectedBlur = blurRegions.find((o) => o.id === selectedBlurId) ?? null;
+  const selectedSpeed = speedSegments.find((o) => o.id === selectedSpeedId) ?? null;
+  const totalObjects =
+    textOverlays.length +
+    mediaOverlays.length +
+    blurRegions.length +
+    cutRanges.length +
+    speedSegments.length;
+
+  const objectsPanelOpen = !leftCollapsed && leftTab === "objects";
+  const activeContextKind: "text" | "media" | "blur" | "speed" | "click" | "range" | null =
+    selectedText
+      ? "text"
+      : selectedMediaEntry
+      ? "media"
+      : selectedBlur
+      ? "blur"
+      : selectedSpeed
+      ? "speed"
+      : selectedClick
+      ? "click"
+      : selRange
+      ? "range"
+      : null;
+  const showRightContext =
+    activeContextKind !== null &&
+    !rightContextDismissed &&
+    !(
+      objectsPanelOpen &&
+      (activeContextKind === "text" ||
+        activeContextKind === "media" ||
+        activeContextKind === "blur" ||
+        activeContextKind === "speed")
+    );
+
+  const activeContextLabel =
+    activeContextKind === "text"
+      ? `Chữ: ${selectedText?.text.trim() || "(trống)"}`
+      : activeContextKind === "media"
+      ? `${selectedMediaEntry?.o.kind === "video" ? "Video" : "Ảnh"}: ${selectedMediaEntry?.o.name ?? ""}`
+      : activeContextKind === "blur"
+      ? `Vùng mờ (${selectedBlur?.mode === "pixelate" ? "Pixelate" : "Blur"})`
+      : activeContextKind === "speed"
+      ? `Đoạn tốc độ ${selectedSpeed?.speed ?? 1}×`
+      : activeContextKind === "click"
+      ? `Mốc click ${fmtTimecode((selectedClick?.t ?? 0) / 1000)}`
+      : activeContextKind === "range" && selRange
+      ? `Đoạn chọn ${fmtTimecode(selRange.start)}–${fmtTimecode(selRange.end)}`
+      : "";
+
+  const activeBgLabel = bgImagePath
+    ? `Ảnh: ${baseName(bgImagePath)}`
+    : BG_PRESETS.find((p) => p.css === bg)?.name ?? bg;
+
+  const workspaceCols = [
+    `${RAIL_W}px`,
+    ...(leftCollapsed ? [] : [`${leftW}px`, "6px"]),
+    "minmax(0, 1fr)",
+    ...(rightCollapsed ? [] : ["6px", `${inspectorW}px`]),
+  ].join(" ");
+
+  function openLeftTab(tab: "style" | "add" | "objects" | "record") {
+    if (leftTab === tab && !leftCollapsed) {
+      setLeftCollapsed(true);
+    } else {
+      setLeftTab(tab);
+      setLeftCollapsed(false);
+    }
+  }
+
+  function openRightTab(tab: "overview" | "camera" | "cursor" | "export") {
+    setRightTab(tab);
+    setRightContextDismissed(true);
+    setRightCollapsed(false);
+  }
+
+  function renderTextDetail(o: TextOverlay) {
+    return (
+      <div className="text-detail">
+        <div className="text-card-head">
+          <input
+            className="pro-input"
+            value={o.text}
+            placeholder="Nội dung chữ"
+            onChange={(e) => patchText(o.id, { text: e.target.value })}
+          />
+          <button
+            className="mini-btn danger"
+            title="Xóa đoạn chữ này"
+            onClick={() => {
+              setTextOverlays((prev) => prev.filter((x) => x.id !== o.id));
+              selectText(null);
+            }}
+          >
+            Xóa
+          </button>
+        </div>
+        <div className="text-times">
+          <label>
+            Từ (s)
+            <input
+              type="number"
+              className="pro-input small"
+              min={0}
+              step={0.1}
+              value={Number(o.start.toFixed(1))}
+              onChange={(e) => patchText(o.id, { start: Math.max(0, Number(e.target.value) || 0) })}
+            />
+          </label>
+          <label>
+            Đến (s)
+            <input
+              type="number"
+              className="pro-input small"
+              min={0}
+              step={0.1}
+              value={Number(o.end.toFixed(1))}
+              onChange={(e) =>
+                patchText(o.id, { end: Math.max(o.start + 0.1, Number(e.target.value) || 0) })
+              }
+            />
+          </label>
+          <label>
+            Màu chữ
+            <input
+              type="color"
+              className="color-input"
+              value={o.color}
+              onChange={(e) => patchText(o.id, { color: e.target.value })}
+            />
+          </label>
+        </div>
+        <div className="text-style-row">
+          <button
+            className={"style-toggle" + (o.bold ? " on" : "")}
+            title="Chữ đậm"
+            onClick={() => patchText(o.id, { bold: !o.bold })}
+          >
+            <b>B</b>
+          </button>
+          <button
+            className={"style-toggle" + (o.italic ? " on" : "")}
+            title="Chữ nghiêng"
+            onClick={() => patchText(o.id, { italic: !o.italic })}
+          >
+            <i>I</i>
+          </button>
+          <label className="check-row compact">
+            <input
+              type="checkbox"
+              checked={o.bgEnabled}
+              onChange={(e) => patchText(o.id, { bgEnabled: e.target.checked })}
+            />
+            <span>Nền chữ</span>
+          </label>
+          {o.bgEnabled && (
+            <input
+              type="color"
+              className="color-input"
+              title="Màu nền chữ"
+              value={o.bgColor}
+              onChange={(e) => patchText(o.id, { bgColor: e.target.value })}
+            />
+          )}
+        </div>
+        {o.bgEnabled && (
+          <SliderRow
+            label="Bo góc nền"
+            valueText={`${o.bgRadius.toFixed(2)}em`}
+            min={0}
+            max={0.8}
+            step={0.05}
+            value={o.bgRadius}
+            onChange={(v) => patchText(o.id, { bgRadius: v })}
+          />
+        )}
+        <SliderRow
+          label="Cỡ chữ"
+          valueText={`${Math.round(o.size)}px`}
+          min={16}
+          max={72}
+          step={2}
+          value={o.size}
+          onChange={(v) => patchText(o.id, { size: v })}
+        />
+        <SliderRow
+          label="Vị trí ngang"
+          valueText={`${Math.round(o.x * 100)}%`}
+          min={0}
+          max={1}
+          step={0.01}
+          value={o.x}
+          onChange={(v) => patchText(o.id, { x: v })}
+        />
+        <SliderRow
+          label="Vị trí dọc"
+          valueText={`${Math.round(o.y * 100)}%`}
+          min={0}
+          max={1}
+          step={0.01}
+          value={o.y}
+          onChange={(v) => patchText(o.id, { y: v })}
+        />
+      </div>
+    );
+  }
+
+  function renderMediaDetail(o: MediaOverlay, layerIdx: number) {
+    const missing = missingMediaIds.includes(o.id);
+    return (
+      <div className="text-detail">
+        {missing && (
+          <p className="hint-text media-missing-note" style={{ marginTop: 0 }}>
+            File không còn ở đường dẫn cũ. Bấm "Chọn lại file" để gắn lại.
+          </p>
+        )}
+        <div className="text-times">
+          <label>
+            Từ (s)
+            <input
+              type="number"
+              className="pro-input small"
+              min={0}
+              step={0.1}
+              value={Number(o.start.toFixed(1))}
+              onChange={(e) => patchMedia(o.id, { start: Math.max(0, Number(e.target.value) || 0) })}
+            />
+          </label>
+          <label>
+            Đến (s)
+            <input
+              type="number"
+              className="pro-input small"
+              min={0}
+              step={0.1}
+              value={Number(o.end.toFixed(1))}
+              onChange={(e) =>
+                patchMedia(o.id, { end: Math.max(o.start + 0.1, Number(e.target.value) || 0) })
+              }
+            />
+          </label>
+        </div>
+        <SliderRow
+          label="Độ mờ"
+          valueText={`${Math.round(o.opacity * 100)}%`}
+          min={0.05}
+          max={1}
+          step={0.01}
+          value={o.opacity}
+          onChange={(v) => patchMedia(o.id, { opacity: v })}
+        />
+        <SliderRow
+          label="Bo góc"
+          valueText={`${Math.round(o.radius)}px`}
+          min={0}
+          max={64}
+          step={1}
+          value={o.radius}
+          onChange={(v) => patchMedia(o.id, { radius: v })}
+        />
+        <div className="media-toggle-row">
+          <label className="check-row compact">
+            <input
+              type="checkbox"
+              checked={o.shadow}
+              onChange={(e) => patchMedia(o.id, { shadow: e.target.checked })}
+            />
+            <span>Đổ bóng</span>
+          </label>
+          {o.kind === "video" && (
+            <>
+              <label className="check-row compact">
+                <input
+                  type="checkbox"
+                  checked={o.muted}
+                  onChange={(e) => patchMedia(o.id, { muted: e.target.checked })}
+                />
+                <span>Tắt tiếng</span>
+              </label>
+              <label className="check-row compact">
+                <input
+                  type="checkbox"
+                  checked={o.loop}
+                  onChange={(e) => patchMedia(o.id, { loop: e.target.checked })}
+                />
+                <span>Lặp</span>
+              </label>
+            </>
+          )}
+        </div>
+        {o.kind === "video" && (
+          <>
+            <SliderRow
+              label="Âm lượng"
+              valueText={`${Math.round(o.volume * 100)}%`}
+              min={0}
+              max={1}
+              step={0.01}
+              value={o.volume}
+              onChange={(v) => patchMedia(o.id, { volume: v })}
+            />
+            <div className="text-times">
+              <label>
+                Cắt đầu video phụ (s)
+                <input
+                  type="number"
+                  className="pro-input small"
+                  min={0}
+                  step={0.1}
+                  value={Number(o.trimStart.toFixed(1))}
+                  onChange={(e) =>
+                    patchMedia(o.id, {
+                      trimStart: Math.max(0, Number(e.target.value) || 0),
+                    })
+                  }
+                />
+              </label>
+            </div>
+          </>
+        )}
+        <div className="media-actions">
+          <button
+            className="mini-btn"
+            title="Đưa lên lớp trên"
+            disabled={layerIdx >= mediaOverlays.length - 1}
+            onClick={() => moveMediaLayer(o.id, 1)}
+          >
+            Lớp ↑
+          </button>
+          <button
+            className="mini-btn"
+            title="Đưa xuống lớp dưới"
+            disabled={layerIdx <= 0}
+            onClick={() => moveMediaLayer(o.id, -1)}
+          >
+            Lớp ↓
+          </button>
+          <button className="mini-btn" onClick={() => duplicateMedia(o)}>
+            Nhân đôi
+          </button>
+          <button
+            className="mini-btn"
+            title={o.path}
+            onClick={() => void relocateMedia(o)}
+          >
+            Chọn lại file
+          </button>
+          <button
+            className="mini-btn danger"
+            onClick={() => {
+              setMediaOverlays((prev) => prev.filter((x) => x.id !== o.id));
+              setMissingMediaIds((prev) => prev.filter((id) => id !== o.id));
+              selectMedia(null);
+            }}
+          >
+            Xóa
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  function renderBlurDetail(o: BlurRegion) {
+    return (
+      <div className="text-detail">
+        <div className="text-times">
+          <label>
+            Từ (s)
+            <input
+              type="number"
+              className="pro-input small"
+              min={0}
+              step={0.1}
+              value={Number(o.start.toFixed(1))}
+              onChange={(e) => patchBlur(o.id, { start: Math.max(0, Number(e.target.value) || 0) })}
+            />
+          </label>
+          <label>
+            Đến (s)
+            <input
+              type="number"
+              className="pro-input small"
+              min={0}
+              step={0.1}
+              value={Number(o.end.toFixed(1))}
+              onChange={(e) =>
+                patchBlur(o.id, { end: Math.max(o.start + 0.1, Number(e.target.value) || 0) })
+              }
+            />
+          </label>
+        </div>
+        <div className="seg-grid cols-2">
+          <button
+            className={"seg-btn" + (o.mode === "blur" ? " on" : "")}
+            onClick={() => patchBlur(o.id, { mode: "blur" })}
+          >
+            Blur
+          </button>
+          <button
+            className={"seg-btn" + (o.mode === "pixelate" ? " on" : "")}
+            onClick={() => patchBlur(o.id, { mode: "pixelate" })}
+          >
+            Pixelate
+          </button>
+        </div>
+        <SliderRow
+          label="Cường độ mờ"
+          valueText={String(Math.round(o.strength))}
+          min={2}
+          max={40}
+          step={1}
+          value={o.strength}
+          onChange={(v) => patchBlur(o.id, { strength: v })}
+        />
+        <button
+          className="mini-btn danger"
+          onClick={() => {
+            setBlurRegions((prev) => prev.filter((x) => x.id !== o.id));
+            selectBlur(null);
+          }}
+        >
+          Xóa vùng mờ
+        </button>
+      </div>
+    );
+  }
+
+  function renderSpeedDetail(o: SpeedSegment) {
+    return (
+      <div className="text-detail">
+        <div className="text-times">
+          <label>
+            Từ (s)
+            <input
+              type="number"
+              className="pro-input small"
+              min={0}
+              step={0.1}
+              value={Number(o.start.toFixed(1))}
+              onChange={(e) =>
+                patchSpeedSegment(o.id, { start: Math.max(0, Number(e.target.value) || 0) })
+              }
+            />
+          </label>
+          <label>
+            Đến (s)
+            <input
+              type="number"
+              className="pro-input small"
+              min={0}
+              step={0.1}
+              value={Number(o.end.toFixed(1))}
+              onChange={(e) =>
+                patchSpeedSegment(o.id, {
+                  end: Math.max(o.start + 0.1, Number(e.target.value) || 0),
+                })
+              }
+            />
+          </label>
+          <label>
+            Tốc độ (×)
+            <input
+              type="number"
+              className="pro-input small"
+              min={0.5}
+              max={4}
+              step={0.05}
+              value={o.speed}
+              onChange={(e) =>
+                patchSpeedSegment(o.id, { speed: clampSpeed(Number(e.target.value) || 1) })
+              }
+            />
+          </label>
+        </div>
+        <div className="seg-grid cols-4">
+          {[0.5, 1.5, 2, 4].map((v) => (
+            <button
+              key={v}
+              className={"seg-btn" + (Math.abs(o.speed - v) < 0.001 ? " on" : "")}
+              onClick={() => patchSpeedSegment(o.id, { speed: v })}
+            >
+              {v}×
+            </button>
+          ))}
+        </div>
+        <button
+          className="mini-btn danger"
+          onClick={() => {
+            setSpeedSegments((prev) => prev.filter((x) => x.id !== o.id));
+            selectSpeed(null);
+          }}
+        >
+          Xóa đoạn tốc độ
+        </button>
+      </div>
+    );
+  }
+
   return (
     <div className="studio">
-      {/* TOP BAR */}
+      {/* Hidden input dùng chung cho "Nạp video" từ menu "…" và empty state */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="video/*"
+        hidden
+        onChange={(e) => {
+          const f = e.currentTarget.files?.[0];
+          e.currentTarget.value = "";
+          if (f) void importVideo(f);
+        }}
+      />
+
+      {/* TOP BAR (gọn, thoáng kiểu OpenScreen) */}
       <header className="topbar">
         <div className="tb-left">
           <div className="brand-mark" aria-hidden="true">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none">
               <rect x="3" y="4" width="18" height="14" rx="3.5" stroke="currentColor" strokeWidth="2" />
               <circle cx="12" cy="11" r="2.75" fill="currentColor" />
               <path d="M8.5 20.5h7" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
@@ -2509,18 +3219,7 @@ export default function App() {
           >
             {projectDirty && <span className="dirty-dot" title="Có thay đổi chưa lưu" />}
             <span className="project-name">{projectName}</span>
-            {projectDirty && <span className="dirty-label">chưa lưu</span>}
           </span>
-          <span className="sys-pill">
-            <span className="dot ok" />
-            {backendLabel}
-          </span>
-          {platform && (
-            <span className="sys-pill">
-              <span className={"dot " + (platform.ffmpeg ? "ok" : "warn")} />
-              {platform.ffmpeg ? "FFmpeg" : "Thiếu FFmpeg"}
-            </span>
-          )}
         </div>
 
         <div className="tb-center">
@@ -2535,11 +3234,65 @@ export default function App() {
         </div>
 
         <div className="tb-right">
+          <div className="tb-group" role="group" aria-label="Lịch sử chỉnh sửa">
+            <button
+              className="tb-icon-btn"
+              title="Hoàn tác (Ctrl+Z)"
+              aria-label="Hoàn tác"
+              disabled={historyMeta.past === 0}
+              onClick={undoEditor}
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M3 7v6h6" />
+                <path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13" />
+              </svg>
+            </button>
+            <button
+              className="tb-icon-btn"
+              title="Làm lại (Ctrl+Shift+Z / Ctrl+Y)"
+              aria-label="Làm lại"
+              disabled={historyMeta.future === 0}
+              onClick={redoEditor}
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M21 7v6h-6" />
+                <path d="M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3L21 13" />
+              </svg>
+            </button>
+          </div>
+
+          <div className="tb-sep" />
+
           <button
             className="tb-btn"
+            title="Mở project đã lưu (Ctrl+O)"
+            onClick={() => void openProject()}
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+            </svg>
+            <span className="tb-btn-label">Mở</span>
+          </button>
+          <button
+            className="tb-btn"
+            title="Lưu project (Ctrl+S) · Lưu thành file khác (Ctrl+Shift+S)"
+            onClick={() => void saveProject(false)}
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" />
+              <polyline points="17 21 17 13 7 13 7 21" />
+              <polyline points="7 3 7 8 15 8" />
+            </svg>
+            <span className="tb-btn-label">Lưu</span>
+            {projectDirty && <span className="dirty-dot" />}
+          </button>
+
+          <button
+            className="tb-icon-btn"
             title={`Giao diện: ${
               themePref === "system" ? "theo hệ thống" : themePref === "light" ? "sáng" : "tối"
             } — bấm để chuyển Hệ thống → Sáng → Tối`}
+            aria-label="Chuyển giao diện sáng tối"
             onClick={() =>
               setThemePref((v) => (v === "system" ? "light" : v === "light" ? "dark" : "system"))
             }
@@ -2554,95 +3307,128 @@ export default function App() {
                 <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
               </svg>
             )}
-            <span>{themePref === "system" ? "Hệ thống" : themePref === "light" ? "Sáng" : "Tối"}</span>
           </button>
-          <button
-            className="tb-btn"
-            title="Mở project đã lưu (Ctrl+O)"
-            onClick={() => void openProject()}
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-            </svg>
-            <span>Mở project</span>
-          </button>
-          <button
-            className="tb-btn"
-            title="Lưu project (Ctrl+S) · Lưu thành file khác (Ctrl+Shift+S)"
-            onClick={() => void saveProject(false)}
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" />
-              <polyline points="17 21 17 13 7 13 7 21" />
-              <polyline points="7 3 7 8 15 8" />
-            </svg>
-            <span>Lưu project{projectDirty ? " ●" : ""}</span>
-          </button>
-          {recentProjects.length > 0 && (
-            <div className="recent-wrap">
-              <button
-                className="tb-btn"
-                title="Project mở gần đây"
-                onClick={() => setShowRecent((v) => !v)}
-              >
-                <span>Gần đây</span>
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                  <polyline points="6 9 12 15 18 9" />
-                </svg>
-              </button>
-              {showRecent && (
-                <div className="recent-menu">
-                  {recentProjects.map((path) => (
-                    <button
-                      key={path}
-                      className="recent-item"
-                      title={path}
-                      onClick={async () => {
-                        setShowRecent(false);
-                        try {
-                          if (!(await confirmDiscardUnsaved())) return;
-                          await openProjectFromPath(path);
-                        } catch (e) {
-                          setStatus({ text: "Mở project thất bại: " + String(e), tone: "err" });
-                        }
-                      }}
-                    >
-                      <b>{projectNameFromPath(path)}</b>
-                      <span>{path}</span>
-                    </button>
-                  ))}
+
+          <div className="more-wrap" ref={moreMenuRef}>
+            <button
+              className={"tb-icon-btn" + (showMoreMenu ? " on" : "")}
+              title="Thêm tùy chọn (Gần đây, Nạp video, Thư mục, Hệ thống)"
+              aria-label="Menu tùy chọn khác"
+              onClick={() => setShowMoreMenu((v) => !v)}
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round">
+                <circle cx="5" cy="12" r="1.3" fill="currentColor" />
+                <circle cx="12" cy="12" r="1.3" fill="currentColor" />
+                <circle cx="19" cy="12" r="1.3" fill="currentColor" />
+              </svg>
+              {platform && !platform.ffmpeg && <span className="warn-badge" title="Thiếu FFmpeg" />}
+            </button>
+            {showMoreMenu && (
+              <div className="more-menu" role="menu">
+                <button
+                  className="menu-item"
+                  onClick={() => {
+                    setShowMoreMenu(false);
+                    void saveProject(true);
+                  }}
+                >
+                  <span>Lưu thành file khác…</span>
+                  <kbd>Ctrl+Shift+S</kbd>
+                </button>
+                <button
+                  className="menu-item"
+                  onClick={() => {
+                    setShowMoreMenu(false);
+                    fileInputRef.current?.click();
+                  }}
+                >
+                  <span>Nạp video từ máy…</span>
+                </button>
+                <button
+                  className="menu-item"
+                  onClick={() => {
+                    setShowMoreMenu(false);
+                    invoke<string>("open_recordings_folder")
+                      .then((d) => setStatus({ text: "Thư mục lưu trữ: " + d, tone: "idle" }))
+                      .catch((e) => setStatus({ text: String(e), tone: "err" }));
+                  }}
+                >
+                  <span>Mở thư mục bản ghi</span>
+                </button>
+                <button
+                  className="menu-item"
+                  disabled={!!busy}
+                  onClick={() => {
+                    setShowMoreMenu(false);
+                    void makeSample();
+                  }}
+                >
+                  <span>Tạo clip kiểm thử 14s</span>
+                </button>
+                <button
+                  className="menu-item"
+                  onClick={() => {
+                    setShowMoreMenu(false);
+                    setShowShortcuts(true);
+                  }}
+                >
+                  <span>Phím tắt</span>
+                  <kbd>?</kbd>
+                </button>
+
+                {recentProjects.length > 0 && (
+                  <>
+                    <div className="menu-sep" />
+                    <div className="menu-heading">Project gần đây</div>
+                    {recentProjects.slice(0, 6).map((path) => (
+                      <button
+                        key={path}
+                        className="recent-item"
+                        title={path}
+                        onClick={async () => {
+                          setShowMoreMenu(false);
+                          try {
+                            if (!(await confirmDiscardUnsaved())) return;
+                            await openProjectFromPath(path);
+                          } catch (e) {
+                            setStatus({ text: "Mở project thất bại: " + String(e), tone: "err" });
+                          }
+                        }}
+                      >
+                        <b>{projectNameFromPath(path)}</b>
+                        <span>{path}</span>
+                      </button>
+                    ))}
+                  </>
+                )}
+
+                <div className="menu-sep" />
+                <div className="menu-sys">
+                  <span className="sys-pill">
+                    <span className="dot ok" />
+                    {backendLabel}
+                  </span>
+                  {platform && (
+                    <span className="sys-pill">
+                      <span className={"dot " + (platform.ffmpeg ? "ok" : "warn")} />
+                      {platform.ffmpeg ? "FFmpeg sẵn sàng" : "Thiếu FFmpeg"}
+                    </span>
+                  )}
                 </div>
-              )}
-            </div>
-          )}
-          <label className="tb-btn">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-              <polyline points="17 8 12 3 7 8" />
-              <line x1="12" y1="3" x2="12" y2="15" />
-            </svg>
-            <span>Nạp video</span>
-            <input
-              type="file"
-              accept="video/*"
-              hidden
-              onChange={(e) => e.target.files?.[0] && importVideo(e.target.files[0])}
-            />
-          </label>
+              </div>
+            )}
+          </div>
 
           <button
-            className="tb-btn"
-            title="Mở thư mục chứa video đã quay và xuất"
-            onClick={() =>
-              invoke<string>("open_recordings_folder")
-                .then((d) => setStatus({ text: "Thư mục lưu trữ: " + d, tone: "idle" }))
-                .catch((e) => setStatus({ text: String(e), tone: "err" }))
-            }
+            className={"tb-icon-btn" + (!rightCollapsed ? " on" : "")}
+            title={rightCollapsed ? "Hiện bảng thuộc tính bên phải" : "Ẩn bảng thuộc tính bên phải"}
+            aria-label="Ẩn hiện bảng thuộc tính"
+            onClick={() => setRightCollapsed((v) => !v)}
           >
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+              <rect x="3" y="3" width="18" height="18" rx="2.5" />
+              <line x1="15" y1="3" x2="15" y2="21" />
             </svg>
-            <span>Thư mục</span>
           </button>
 
           <button
@@ -2664,14 +3450,870 @@ export default function App() {
         </div>
       </header>
 
-      {/* WORKSPACE */}
-      <div
-        className="workspace"
-        style={{ gridTemplateColumns: `minmax(0, 1fr) 6px ${inspectorW}px` }}
-      >
-        {/* LEFT COLUMN: STAGE + TIMELINE */}
+      {/* WORKSPACE: [LEFT RAIL] [LEFT DRAWER?] [CENTER] [RIGHT INSPECTOR?] */}
+      <div className="workspace" style={{ gridTemplateColumns: workspaceCols }}>
+        {/* LEFT ICON RAIL */}
+        <nav className="left-rail" aria-label="Công cụ chính">
+          <div className="rail-top">
+            <button
+              className={"rail-btn" + (!leftCollapsed && leftTab === "style" ? " on" : "")}
+              title="Phong cách, nền, lề, bo góc và bóng đổ"
+              onClick={() => openLeftTab("style")}
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z" />
+                <path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15z" />
+              </svg>
+              <span>Style</span>
+            </button>
+            <button
+              className={"rail-btn" + (!leftCollapsed && leftTab === "add" ? " on" : "")}
+              title="Thêm chữ, ảnh/video chèn, vùng mờ, mốc zoom"
+              onClick={() => openLeftTab("add")}
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                <rect x="3" y="3" width="18" height="18" rx="4" />
+                <line x1="12" y1="8" x2="12" y2="16" />
+                <line x1="8" y1="12" x2="16" y2="12" />
+              </svg>
+              <span>Thêm</span>
+            </button>
+            <button
+              className={"rail-btn" + (!leftCollapsed && leftTab === "objects" ? " on" : "")}
+              title="Danh sách đối tượng: Chữ, Ảnh/video, Vùng mờ, Cắt đoạn, Tốc độ"
+              onClick={() => openLeftTab("objects")}
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                <polygon points="12 2 2 7 12 12 22 7 12 2" />
+                <polyline points="2 17 12 22 22 17" />
+                <polyline points="2 12 12 17 22 12" />
+              </svg>
+              <span>Lớp</span>
+              {totalObjects > 0 && <span className="rail-badge">{totalObjects}</span>}
+            </button>
+            <button
+              className={"rail-btn" + (!leftCollapsed && leftTab === "record" ? " on" : "")}
+              title="Chọn màn hình, vùng quay (ROI) và phím tắt trên video"
+              onClick={() => openLeftTab("record")}
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                <rect x="2" y="3" width="20" height="14" rx="2.5" />
+                <line x1="8" y1="21" x2="16" y2="21" />
+                <line x1="12" y1="17" x2="12" y2="21" />
+              </svg>
+              <span>Quay</span>
+            </button>
+          </div>
+
+          <div className="rail-bottom">
+            <button
+              className="rail-util-btn"
+              title="Bảng phím tắt (?)"
+              aria-label="Phím tắt"
+              onClick={() => setShowShortcuts(true)}
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <circle cx="12" cy="12" r="10" />
+                <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" />
+                <line x1="12" y1="17" x2="12.01" y2="17" />
+              </svg>
+            </button>
+            <button
+              className="rail-util-btn"
+              title={leftCollapsed ? "Mở bảng bên trái" : "Thu gọn bảng bên trái"}
+              aria-label="Thu gọn mở rộng sidebar trái"
+              onClick={() => setLeftCollapsed((v) => !v)}
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                {leftCollapsed ? (
+                  <polyline points="9 18 15 12 9 6" />
+                ) : (
+                  <polyline points="15 18 9 12 15 6" />
+                )}
+              </svg>
+            </button>
+          </div>
+        </nav>
+
+        {/* LEFT DRAWER */}
+        {!leftCollapsed && (
+          <>
+            <aside className="left-drawer">
+              <div className="panel-head">
+                <span className="panel-head-title">
+                  {leftTab === "style"
+                    ? "Phong cách & Nền"
+                    : leftTab === "add"
+                    ? "Thêm vào video"
+                    : leftTab === "objects"
+                    ? "Đối tượng & Biên tập"
+                    : "Màn hình & Quay"}
+                </span>
+                <button
+                  className="panel-close-btn"
+                  title="Thu gọn bảng trái"
+                  aria-label="Thu gọn"
+                  onClick={() => setLeftCollapsed(true)}
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                    <polyline points="15 18 9 12 15 6" />
+                  </svg>
+                </button>
+              </div>
+
+              <div className="panel-scroll">
+                {leftTab === "style" && (
+                  <>
+                    <div className="panel-section">
+                      <div className="insp-title">Phong cách một chạm</div>
+                      <div className="look-grid">
+                        {LOOK_PRESETS.map((preset) => {
+                          const active =
+                            !bgImagePath &&
+                            bg === preset.bg &&
+                            paddingPct === preset.paddingPct &&
+                            borderRadius === preset.borderRadius &&
+                            zoom === preset.zoom &&
+                            cursorStyle === preset.cursorStyle &&
+                            cursorSize === preset.cursorSize &&
+                            highlightColor === preset.highlightColor;
+                          return (
+                            <button
+                              key={preset.name}
+                              className={"look-swatch" + (active ? " on" : "")}
+                              style={{ background: preset.bg }}
+                              title={`${preset.name} — áp ngay nền, lề, bo góc, zoom và con trỏ`}
+                              onClick={() => applyLookPreset(preset)}
+                            >
+                              <span>{preset.name}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <p className="hint-text">Một chạm áp nền, lề, bo góc, zoom và con trỏ. Ctrl+Z hoàn tác.</p>
+                    </div>
+
+                    <div className="panel-section">
+                      <div className="ctrl-head">
+                        <span className="insp-title inline">Nền khung</span>
+                        <span className="ctrl-val truncate">{activeBgLabel}</span>
+                      </div>
+                      <div className="swatch-grid">
+                        {BG_PRESETS.map((preset) => (
+                          <button
+                            key={preset.name}
+                            title={preset.name}
+                            className={"swatch" + (!bgImagePath && bg === preset.css ? " on" : "")}
+                            style={{ background: preset.css }}
+                            onClick={() => {
+                              setBg(preset.css);
+                              setBgImagePath("");
+                            }}
+                          />
+                        ))}
+                      </div>
+                      <div className="media-actions">
+                        <label className="color-chip-btn" title="Chọn màu nền đơn sắc tự chọn">
+                          <input
+                            type="color"
+                            className="color-input"
+                            value={/^#[0-9a-f]{6}$/i.test(bg) ? bg : "#1e1b4b"}
+                            onChange={(e) => {
+                              setBg(e.target.value);
+                              setBgImagePath("");
+                            }}
+                          />
+                          <span>Màu riêng</span>
+                        </label>
+                        <button
+                          className="mini-btn"
+                          title="Chọn ảnh nền từ máy (phủ kín khung, khớp bản xuất)"
+                          onClick={async () => {
+                            try {
+                              const picked = await openDialog({
+                                title: "Chọn ảnh nền",
+                                multiple: false,
+                                filters: [{ name: "Ảnh", extensions: MEDIA_IMAGE_EXTS }],
+                              });
+                              if (picked && !Array.isArray(picked)) setBgImagePath(picked);
+                            } catch (e) {
+                              setStatus({ text: "Không chọn được ảnh nền: " + String(e), tone: "err" });
+                            }
+                          }}
+                        >
+                          Ảnh nền…
+                        </button>
+                        {bgImagePath && (
+                          <button className="mini-btn" onClick={() => setBgImagePath("")}>
+                            Bỏ ảnh
+                          </button>
+                        )}
+                      </div>
+                      {bgImagePath && <p className="hint-text">Đang dùng: {baseName(bgImagePath)}</p>}
+                    </div>
+
+                    <div className="panel-section">
+                      <div className="insp-title">Khung & Bóng đổ</div>
+                      <SliderRow
+                        label="Lề khung"
+                        valueText={`${paddingPct.toFixed(1)}%`}
+                        min={0}
+                        max={10}
+                        step={0.5}
+                        value={paddingPct}
+                        onChange={setPaddingPct}
+                      />
+                      <SliderRow
+                        label="Bo góc màn hình"
+                        valueText={`${borderRadius}px`}
+                        min={0}
+                        max={28}
+                        step={1}
+                        value={borderRadius}
+                        onChange={setBorderRadius}
+                      />
+                      <label className="check-row">
+                        <input
+                          type="checkbox"
+                          checked={shadowEnabled}
+                          onChange={(e) => setShadowEnabled(e.target.checked)}
+                        />
+                        <span>Bóng đổ khung màn hình</span>
+                      </label>
+                      {shadowEnabled && (
+                        <SliderRow
+                          label="Cường độ bóng"
+                          valueText={`${Math.round(shadowStrength * 100)}%`}
+                          min={0}
+                          max={1}
+                          step={0.02}
+                          value={shadowStrength}
+                          onChange={setShadowStrength}
+                        />
+                      )}
+                    </div>
+                  </>
+                )}
+
+                {leftTab === "add" && (
+                  <div className="panel-section">
+                    <div className="insp-title">Chèn tại {fmtTimecode(time)}</div>
+                    <div className="add-stack">
+                      <button
+                        className="add-card"
+                        disabled={!videoUrl}
+                        onClick={addTextOverlay}
+                      >
+                        <div className="add-card-icon text-ic">
+                          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                            <polyline points="4 7 4 4 20 4 20 7" />
+                            <line x1="9" y1="20" x2="15" y2="20" />
+                            <line x1="12" y1="4" x2="12" y2="20" />
+                          </svg>
+                        </div>
+                        <div className="add-card-body">
+                          <b>Thêm chữ</b>
+                          <span>Tiêu đề, chú thích theo thời điểm</span>
+                        </div>
+                        <kbd>T</kbd>
+                      </button>
+
+                      <button
+                        className="add-card"
+                        disabled={!videoUrl}
+                        onClick={() => void addMediaOverlay()}
+                      >
+                        <div className="add-card-icon media-ic">
+                          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                            <rect x="3" y="3" width="18" height="18" rx="2.5" />
+                            <circle cx="8.5" cy="8.5" r="1.5" />
+                            <polyline points="21 15 16 10 5 21" />
+                          </svg>
+                        </div>
+                        <div className="add-card-body">
+                          <b>Chèn ảnh / video</b>
+                          <span>Logo, minh họa, clip phụ (MP4/MOV)</span>
+                        </div>
+                      </button>
+
+                      <button
+                        className="add-card"
+                        disabled={!videoUrl}
+                        onClick={addBlurRegion}
+                      >
+                        <div className="add-card-icon blur-ic">
+                          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                            <rect x="3" y="3" width="18" height="18" rx="3" strokeDasharray="3 3" />
+                            <circle cx="12" cy="12" r="3" />
+                          </svg>
+                        </div>
+                        <div className="add-card-body">
+                          <b>Thêm vùng mờ</b>
+                          <span>Che mật khẩu & dữ liệu nhạy cảm</span>
+                        </div>
+                      </button>
+
+                      <button
+                        className="add-card"
+                        disabled={!videoUrl || duration <= 0}
+                        onClick={addZoomPoint}
+                      >
+                        <div className="add-card-icon zoom-ic">
+                          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                            <circle cx="11" cy="11" r="7" />
+                            <line x1="21" y1="21" x2="16.65" y2="16.65" />
+                            <line x1="11" y1="8" x2="11" y2="14" />
+                            <line x1="8" y1="11" x2="14" y2="11" />
+                          </svg>
+                        </div>
+                        <div className="add-card-body">
+                          <b>Thêm mốc zoom</b>
+                          <span>Tạo điểm nhấn camera tại playhead</span>
+                        </div>
+                      </button>
+                    </div>
+                    {!videoUrl ? (
+                      <p className="hint-text">Quay màn hình hoặc nạp video trước để thêm đối tượng.</p>
+                    ) : (
+                      <p className="hint-text">
+                        Mẹo: kéo-thả ảnh, video hoặc file .ssrproj trực tiếp vào cửa sổ để chèn nhanh.
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {leftTab === "objects" && (
+                  <>
+                    {/* Nhóm Chữ */}
+                    <div className="obj-group">
+                      <div className="obj-group-head">
+                        <button
+                          className="obj-group-toggle"
+                          onClick={() => setObjGroups((g) => ({ ...g, text: !g.text }))}
+                        >
+                          <svg className={"text-row-chev" + (objGroups.text ? " open" : "")} width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                            <polyline points="6 9 12 15 18 9" />
+                          </svg>
+                          <span>Chữ</span>
+                          <span className="obj-count">{textOverlays.length}</span>
+                        </button>
+                        <button
+                          className="mini-btn"
+                          disabled={!videoUrl}
+                          title="Thêm chữ tại vị trí phát (T)"
+                          onClick={addTextOverlay}
+                        >
+                          + Chữ
+                        </button>
+                      </div>
+                      {objGroups.text && (
+                        <div className="obj-group-body">
+                          {textOverlays.length === 0 ? (
+                            <p className="hint-text">Chưa có chữ. Bấm "+ Chữ" hoặc phím T.</p>
+                          ) : (
+                            [...textOverlays]
+                              .sort((a, b) => a.start - b.start)
+                              .map((o) => {
+                                const expanded = selectedTextId === o.id;
+                                return (
+                                  <div key={o.id} className={"text-card" + (expanded ? " on" : "")}>
+                                    <button
+                                      className="text-row"
+                                      title={expanded ? "Bấm để thu gọn" : "Bấm để sửa đoạn chữ này"}
+                                      onClick={() => {
+                                        if (expanded) selectText(null);
+                                        else {
+                                          selectText(o.id);
+                                          seekTo(o.start);
+                                        }
+                                      }}
+                                    >
+                                      <span
+                                        className="text-row-pill"
+                                        style={{
+                                          color: o.color,
+                                          fontWeight: o.bold ? 700 : 400,
+                                          fontStyle: o.italic ? "italic" : "normal",
+                                          background: o.bgEnabled ? hexToRgba(o.bgColor, 0.45) : "transparent",
+                                          borderRadius: `${o.bgRadius}em`,
+                                        }}
+                                      >
+                                        {o.text.trim() || "(chữ trống)"}
+                                      </span>
+                                      <span className="text-row-time">
+                                        {fmtTimecode(o.start)}–{fmtTimecode(o.end)}
+                                      </span>
+                                      <svg className={"text-row-chev" + (expanded ? " open" : "")} width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                        <polyline points="6 9 12 15 18 9" />
+                                      </svg>
+                                    </button>
+                                    {expanded && renderTextDetail(o)}
+                                  </div>
+                                );
+                              })
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Nhóm Ảnh/video */}
+                    <div className="obj-group">
+                      <div className="obj-group-head">
+                        <button
+                          className="obj-group-toggle"
+                          onClick={() => setObjGroups((g) => ({ ...g, media: !g.media }))}
+                        >
+                          <svg className={"text-row-chev" + (objGroups.media ? " open" : "")} width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                            <polyline points="6 9 12 15 18 9" />
+                          </svg>
+                          <span>Ảnh / video</span>
+                          <span className="obj-count">{mediaOverlays.length}</span>
+                        </button>
+                        <button
+                          className="mini-btn"
+                          disabled={!videoUrl}
+                          title="Chèn ảnh hoặc video phụ"
+                          onClick={() => void addMediaOverlay()}
+                        >
+                          + Chèn
+                        </button>
+                      </div>
+                      {objGroups.media && (
+                        <div className="obj-group-body">
+                          {missingMediaIds.length > 0 && (
+                            <p className="hint-text media-missing-note">
+                              {missingMediaIds.length} file thiếu — mở mục và bấm "Chọn lại file".
+                            </p>
+                          )}
+                          {mediaOverlays.length === 0 ? (
+                            <p className="hint-text">Chưa có ảnh/video chèn.</p>
+                          ) : (
+                            mediaOverlays
+                              .map((o, layerIdx) => ({ o, layerIdx }))
+                              .sort((a, b) => a.o.start - b.o.start || a.layerIdx - b.layerIdx)
+                              .map(({ o, layerIdx }) => {
+                                const expanded = selectedMediaId === o.id;
+                                const missing = missingMediaIds.includes(o.id);
+                                return (
+                                  <div key={o.id} className={"text-card" + (expanded ? " on" : "")}>
+                                    <button
+                                      className="text-row"
+                                      title={expanded ? "Bấm để thu gọn" : "Bấm để sửa mục chèn này"}
+                                      onClick={() => {
+                                        if (expanded) selectMedia(null);
+                                        else {
+                                          selectMedia(o.id);
+                                          seekTo(o.start);
+                                        }
+                                      }}
+                                    >
+                                      <span className="media-row-kind">
+                                        {o.kind === "video" ? "VIDEO" : "ẢNH"}
+                                      </span>
+                                      <span className="text-row-pill media-row-name">
+                                        {o.name}
+                                        {missing ? " · thiếu file" : ""}
+                                      </span>
+                                      <span className="text-row-time">
+                                        {fmtTimecode(o.start)}–{fmtTimecode(o.end)}
+                                      </span>
+                                      <svg className={"text-row-chev" + (expanded ? " open" : "")} width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                        <polyline points="6 9 12 15 18 9" />
+                                      </svg>
+                                    </button>
+                                    {expanded && renderMediaDetail(o, layerIdx)}
+                                  </div>
+                                );
+                              })
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Nhóm Vùng mờ */}
+                    <div className="obj-group">
+                      <div className="obj-group-head">
+                        <button
+                          className="obj-group-toggle"
+                          onClick={() => setObjGroups((g) => ({ ...g, blur: !g.blur }))}
+                        >
+                          <svg className={"text-row-chev" + (objGroups.blur ? " open" : "")} width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                            <polyline points="6 9 12 15 18 9" />
+                          </svg>
+                          <span>Vùng mờ</span>
+                          <span className="obj-count">{blurRegions.length}</span>
+                        </button>
+                        <button
+                          className="mini-btn"
+                          disabled={!videoUrl}
+                          title="Thêm vùng mờ dữ liệu nhạy cảm"
+                          onClick={addBlurRegion}
+                        >
+                          + Mờ
+                        </button>
+                      </div>
+                      {objGroups.blur && (
+                        <div className="obj-group-body">
+                          {blurRegions.length === 0 ? (
+                            <p className="hint-text">Chưa có vùng mờ.</p>
+                          ) : (
+                            [...blurRegions]
+                              .sort((a, b) => a.start - b.start)
+                              .map((o) => {
+                                const expanded = selectedBlurId === o.id;
+                                return (
+                                  <div key={o.id} className={"text-card" + (expanded ? " on" : "")}>
+                                    <button
+                                      className="text-row"
+                                      onClick={() => {
+                                        if (expanded) selectBlur(null);
+                                        else {
+                                          selectBlur(o.id);
+                                          seekTo(o.start);
+                                        }
+                                      }}
+                                    >
+                                      <span className="text-row-pill">
+                                        {o.mode === "pixelate" ? "Pixelate" : "Blur"} · {Math.round(o.strength)}
+                                      </span>
+                                      <span className="text-row-time">
+                                        {fmtTimecode(o.start)}–{fmtTimecode(o.end)}
+                                      </span>
+                                      <svg className={"text-row-chev" + (expanded ? " open" : "")} width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                        <polyline points="6 9 12 15 18 9" />
+                                      </svg>
+                                    </button>
+                                    {expanded && renderBlurDetail(o)}
+                                  </div>
+                                );
+                              })
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Nhóm Đoạn cắt (ripple) */}
+                    <div className="obj-group">
+                      <div className="obj-group-head">
+                        <button
+                          className="obj-group-toggle"
+                          onClick={() => setObjGroups((g) => ({ ...g, cut: !g.cut }))}
+                        >
+                          <svg className={"text-row-chev" + (objGroups.cut ? " open" : "")} width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                            <polyline points="6 9 12 15 18 9" />
+                          </svg>
+                          <span>Đoạn cắt (ripple)</span>
+                          <span className="obj-count">{cutRanges.length}</span>
+                        </button>
+                      </div>
+                      {objGroups.cut && (
+                        <div className="obj-group-body">
+                          <div className="media-actions">
+                            <button
+                              className="mini-btn"
+                              disabled={!videoUrl || duration <= 0}
+                              onClick={splitAtPlayhead}
+                            >
+                              Tách ({fmtTimecode(time)})
+                            </button>
+                            <button
+                              className="mini-btn danger"
+                              disabled={!selRange}
+                              onClick={deleteSelectedSegment}
+                            >
+                              Xóa đoạn chọn
+                            </button>
+                          </div>
+                          {selRange && (
+                            <p className="hint-text">
+                              Đang chọn {fmtTimecode(selRange.start)}–{fmtTimecode(selRange.end)} (
+                              {(selRange.end - selRange.start).toFixed(1)}s)
+                            </p>
+                          )}
+                          {cutRanges.length === 0 ? (
+                            <p className="hint-text">
+                              Dùng I/O, Shift+kéo hoặc bấm đoạn ở lane Cắt rồi xóa ripple.
+                            </p>
+                          ) : (
+                            [...cutRanges]
+                              .sort((a, b) => a.start - b.start)
+                              .map((c) => (
+                                <div key={c.id} className="text-card">
+                                  <div className="text-row static">
+                                    <span className="text-row-pill">
+                                      Đã xóa {fmtTimecode(c.start)}–{fmtTimecode(c.end)}
+                                    </span>
+                                    <span className="text-row-time">
+                                      {(c.end - c.start).toFixed(1)}s
+                                    </span>
+                                    <button
+                                      className="mini-btn"
+                                      title="Khôi phục đoạn này"
+                                      onClick={() =>
+                                        setCutRanges((prev) => prev.filter((x) => x.id !== c.id))
+                                      }
+                                    >
+                                      Khôi phục
+                                    </button>
+                                  </div>
+                                </div>
+                              ))
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Nhóm Tốc độ */}
+                    <div className="obj-group">
+                      <div className="obj-group-head">
+                        <button
+                          className="obj-group-toggle"
+                          onClick={() => setObjGroups((g) => ({ ...g, speed: !g.speed }))}
+                        >
+                          <svg className={"text-row-chev" + (objGroups.speed ? " open" : "")} width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                            <polyline points="6 9 12 15 18 9" />
+                          </svg>
+                          <span>Tốc độ</span>
+                          <span className="obj-count">
+                            {speedSegments.length > 0 ? speedSegments.length : `${globalSpeed}×`}
+                          </span>
+                        </button>
+                      </div>
+                      {objGroups.speed && (
+                        <div className="obj-group-body">
+                          <SliderRow
+                            label="Tốc độ toàn cục"
+                            valueText={`${globalSpeed}×`}
+                            min={0.5}
+                            max={4}
+                            step={0.05}
+                            value={globalSpeed}
+                            onChange={(v) => setGlobalSpeed(clampSpeed(Math.round(v * 100) / 100))}
+                          />
+                          <div className="seg-grid cols-3" style={{ marginTop: 6 }}>
+                            {SPEED_PRESETS.map((v) => (
+                              <button
+                                key={v}
+                                className={"seg-btn" + (Math.abs(globalSpeed - v) < 0.001 ? " on" : "")}
+                                onClick={() => setGlobalSpeed(v)}
+                              >
+                                {v}×
+                              </button>
+                            ))}
+                            <label className="speed-custom">
+                              <input
+                                type="number"
+                                className="pro-input small"
+                                min={0.5}
+                                max={4}
+                                step={0.05}
+                                value={globalSpeed}
+                                title="Tốc độ toàn cục tùy chỉnh (0.5–4×)"
+                                onChange={(e) => setGlobalSpeed(clampSpeed(Number(e.target.value) || 1))}
+                              />
+                              ×
+                            </label>
+                          </div>
+                          {selRange ? (
+                            <div className="ctrl-row" style={{ marginTop: 10 }}>
+                              <div className="ctrl-head">
+                                <span>Đặt tốc độ đoạn chọn</span>
+                                <span className="ctrl-val">
+                                  {fmtTimecode(selRange.start)}–{fmtTimecode(selRange.end)}
+                                </span>
+                              </div>
+                              <div className="seg-grid cols-4">
+                                {[0.5, 1.5, 2, 4].map((v) => (
+                                  <button
+                                    key={v}
+                                    className="seg-btn"
+                                    onClick={() => applySpeedToSelection(v)}
+                                  >
+                                    {v}×
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          ) : (
+                            <p className="hint-text">
+                              Chọn đoạn (I/O, Shift+kéo hoặc lane Cắt) để đặt tốc độ riêng.
+                            </p>
+                          )}
+                          {[...speedSegments]
+                            .sort((a, b) => a.start - b.start)
+                            .map((o) => {
+                              const expanded = selectedSpeedId === o.id;
+                              return (
+                                <div key={o.id} className={"text-card" + (expanded ? " on" : "")}>
+                                  <button
+                                    className="text-row"
+                                    title={expanded ? "Bấm để thu gọn" : "Bấm để sửa đoạn tốc độ này"}
+                                    onClick={() => {
+                                      if (expanded) selectSpeed(null);
+                                      else {
+                                        selectSpeed(o.id);
+                                        setSelRange({ start: o.start, end: o.end });
+                                        seekTo(o.start);
+                                      }
+                                    }}
+                                  >
+                                    <span className="text-row-pill">{o.speed}×</span>
+                                    <span className="text-row-time">
+                                      {fmtTimecode(o.start)}–{fmtTimecode(o.end)}
+                                    </span>
+                                    <svg className={"text-row-chev" + (expanded ? " open" : "")} width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                      <polyline points="6 9 12 15 18 9" />
+                                    </svg>
+                                  </button>
+                                  {expanded && renderSpeedDetail(o)}
+                                </div>
+                              );
+                            })}
+                        </div>
+                      )}
+                    </div>
+                  </>
+                )}
+
+                {leftTab === "record" && (
+                  <>
+                    <div className="panel-section">
+                      <div className="insp-title">Màn hình & Vùng quay</div>
+                      <div className="ctrl-row">
+                        <div className="ctrl-head">
+                          <span>Màn hình quay</span>
+                          <span className="ctrl-val">
+                            {selectedMonitor
+                              ? `${Math.round(selectedMonitor.width)}×${Math.round(selectedMonitor.height)}`
+                              : "—"}
+                          </span>
+                        </div>
+                        <select
+                          className="pro-select"
+                          value={monitorIndex}
+                          disabled={recording || monitors.length === 0}
+                          onChange={(e) => setMonitorIndex(Number(e.target.value))}
+                        >
+                          {monitors.length === 0 && <option value={0}>Màn hình chính</option>}
+                          {monitors.map((m) => (
+                            <option key={m.index} value={m.index}>
+                              {m.name} · {Math.round(m.width)}×{Math.round(m.height)}
+                              {m.primary ? " (chính)" : ""}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <label className="check-row">
+                        <input
+                          type="checkbox"
+                          checked={roiEnabled}
+                          disabled={recording}
+                          onChange={(e) => setRoiEnabled(e.target.checked)}
+                        />
+                        <span>Chỉ quay vùng khoanh (ROI)</span>
+                      </label>
+                      {roiEnabled && (
+                        <>
+                          <button
+                            className="roi-overlay-btn"
+                            disabled={recording}
+                            onClick={async () => {
+                              try {
+                                await invoke("open_roi_overlay", {
+                                  monitorIndex: monitors.length ? monitorIndex : 0,
+                                  roi,
+                                });
+                              } catch (e) {
+                                setStatus({
+                                  text: "Không mở được cửa sổ khoanh vùng: " + String(e),
+                                  tone: "err",
+                                });
+                              }
+                            }}
+                          >
+                            Khoanh vùng trên màn hình
+                          </button>
+                          <p className="hint-text">
+                            Kéo chuột trực tiếp trên màn hình thật, Enter xác nhận, Esc hủy.
+                          </p>
+                          <div className="roi-presets">
+                            <button
+                              className="mini-btn"
+                              onClick={() => setRoi({ x: 0, y: 0, width: 1, height: 1 })}
+                            >
+                              Toàn màn
+                            </button>
+                            <button
+                              className="mini-btn"
+                              onClick={() => setRoi({ x: 0.1, y: 0.1, width: 0.8, height: 0.8 })}
+                            >
+                              Giữa 80%
+                            </button>
+                            <span className="ctrl-val">
+                              {selectedMonitor
+                                ? `${Math.round(roi.width * selectedMonitor.width * selectedMonitor.scale)}×${Math.round(roi.height * selectedMonitor.height * selectedMonitor.scale)} px`
+                                : `${Math.round(roi.width * 100)}%×${Math.round(roi.height * 100)}%`}
+                            </span>
+                          </div>
+                        </>
+                      )}
+                    </div>
+
+                    <div className="panel-section">
+                      <div className="insp-title">Phím tắt trên video</div>
+                      <label className="check-row">
+                        <input
+                          type="checkbox"
+                          checked={keystrokesEnabled}
+                          onChange={(e) => setKeystrokesEnabled(e.target.checked)}
+                        />
+                        <span>Ghi + hiện tổ hợp phím tắt (Ctrl/Alt)</span>
+                      </label>
+                      <p className="hint-text">
+                        Chỉ ghi tổ hợp có Ctrl/Alt khi quay (Windows), không ghi phím gõ thường.
+                        {keyEventCount > 0 ? ` Bản ghi này có ${keyEventCount} tổ hợp.` : ""}
+                      </p>
+                      {keystrokesEnabled && (
+                        <div style={{ marginTop: 10 }}>
+                          <SliderRow
+                            label="Cỡ keycap"
+                            valueText={`${Math.round(keystrokeSize)}px`}
+                            min={18}
+                            max={56}
+                            step={2}
+                            value={keystrokeSize}
+                            onChange={setKeystrokeSize}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
+            </aside>
+            <div
+              className="split-divider vertical"
+              title="Kéo để chỉnh bề ngang bảng trái · Nhấn đúp để về mặc định"
+              {...dividerHandlers("left")}
+            />
+          </>
+        )}
+
+        {/* CENTER COLUMN: STAGE + COMPACT TRANSPORT + TIMELINE */}
         <section className="editor-col">
-          <div className="canvas-area">
+          <div
+            className="canvas-area"
+            onPointerDown={(e) => {
+              const target = e.target as HTMLElement;
+              if (
+                !target.closest(".text-overlay") &&
+                !target.closest(".media-overlay") &&
+                !target.closest(".blur-region")
+              ) {
+                clearObjectSelection();
+              }
+            }}
+          >
             <div className="canvas-inner">
               <div
                 className="stage"
@@ -2710,8 +4352,6 @@ export default function App() {
                             const v = e.currentTarget;
                             if (v.duration && isFinite(v.duration)) {
                               setDuration(v.duration);
-                              // Mở project/khôi phục draft: giữ nguyên trim đã lưu,
-                              // metadata nạp lại không được ghi đè điểm cắt.
                               if (preserveTrimRef.current) {
                                 preserveTrimRef.current = false;
                               } else {
@@ -2724,205 +4364,226 @@ export default function App() {
                             }
                           }}
                         />
-                    {activeRipples.map((rp) => (
-                      <div
-                        key={rp.key}
-                        className="ripple"
-                        style={{
-                          left: `${rp.x * 100}%`,
-                          top: `${rp.y * 100}%`,
-                          width: rp.size,
-                          height: rp.size,
-                          opacity: rp.opacity,
-                          borderColor: highlightColor,
-                          boxShadow: `0 0 0 3px ${highlightColor}33`,
-                        }}
-                      />
-                    ))}
-                    {blurRegions
-                      .filter((o) => (time >= o.start && time <= o.end) || selectedBlurId === o.id)
-                      .map((o) => (
-                        <div
-                          key={o.id}
-                          className={"blur-region" + (selectedBlurId === o.id ? " selected" : "")}
-                          title="Vùng mờ dữ liệu nhạy cảm — kéo để di chuyển, kéo góc để đổi cỡ"
-                          style={{
-                            left: `${o.x * 100}%`,
-                            top: `${o.y * 100}%`,
-                            width: `${o.w * 100}%`,
-                            height: `${o.h * 100}%`,
-                            backdropFilter: `blur(${Math.max(2, o.strength / 1.6)}px)`,
-                            WebkitBackdropFilter: `blur(${Math.max(2, o.strength / 1.6)}px)`,
-                          }}
-                          onPointerDown={(e) => {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            setSelectedBlurId(o.id);
-                            const screenEl = e.currentTarget.closest(".screen") as HTMLElement;
-                            blurDragRef.current = {
-                              id: o.id,
-                              mode: "move",
-                              startX: e.clientX,
-                              startY: e.clientY,
-                              orig: o,
-                              rect: screenEl.getBoundingClientRect(),
-                            };
-                            e.currentTarget.setPointerCapture(e.pointerId);
-                          }}
-                          onPointerMove={(e) => {
-                            const d = blurDragRef.current;
-                            if (!d || d.id !== o.id) return;
-                            // Delta màn hình -> tọa độ nguồn: chia cho zoom camera.
-                            const dx = (e.clientX - d.startX) / Math.max(1, d.rect.width) / scale;
-                            const dy = (e.clientY - d.startY) / Math.max(1, d.rect.height) / scale;
-                            if (d.mode === "resize") {
-                              patchBlur(o.id, {
-                                w: clampNum(d.orig.w + dx, 0.02, 1 - d.orig.x),
-                                h: clampNum(d.orig.h + dy, 0.02, 1 - d.orig.y),
-                              });
-                            } else {
-                              patchBlur(o.id, {
-                                x: clampNum(d.orig.x + dx, 0, 1 - d.orig.w),
-                                y: clampNum(d.orig.y + dy, 0, 1 - d.orig.h),
-                              });
-                            }
-                          }}
-                          onPointerUp={() => { blurDragRef.current = null; }}
-                          onPointerCancel={() => { blurDragRef.current = null; }}
-                        >
-                          {selectedBlurId === o.id && (
+                        {activeRipples.map((rp) => (
+                          <div
+                            key={rp.key}
+                            className="ripple"
+                            style={{
+                              left: `${rp.x * 100}%`,
+                              top: `${rp.y * 100}%`,
+                              width: rp.size,
+                              height: rp.size,
+                              opacity: rp.opacity,
+                              borderColor: highlightColor,
+                              boxShadow: `0 0 0 3px ${highlightColor}33`,
+                            }}
+                          />
+                        ))}
+                        {blurRegions
+                          .filter((o) => (time >= o.start && time <= o.end) || selectedBlurId === o.id)
+                          .map((o) => (
                             <div
-                              className="media-resize-handle"
-                              title="Kéo để đổi cỡ vùng mờ"
+                              key={o.id}
+                              className={"blur-region" + (selectedBlurId === o.id ? " selected" : "")}
+                              title="Vùng mờ dữ liệu nhạy cảm — kéo để di chuyển, kéo góc để đổi cỡ"
+                              style={{
+                                left: `${o.x * 100}%`,
+                                top: `${o.y * 100}%`,
+                                width: `${o.w * 100}%`,
+                                height: `${o.h * 100}%`,
+                                backdropFilter: `blur(${Math.max(2, o.strength / 1.6)}px)`,
+                                WebkitBackdropFilter: `blur(${Math.max(2, o.strength / 1.6)}px)`,
+                              }}
                               onPointerDown={(e) => {
                                 e.preventDefault();
                                 e.stopPropagation();
+                                selectBlur(o.id);
                                 const screenEl = e.currentTarget.closest(".screen") as HTMLElement;
                                 blurDragRef.current = {
                                   id: o.id,
-                                  mode: "resize",
+                                  mode: "move",
                                   startX: e.clientX,
                                   startY: e.clientY,
                                   orig: o,
                                   rect: screenEl.getBoundingClientRect(),
                                 };
-                                e.currentTarget.parentElement!.setPointerCapture(e.pointerId);
+                                e.currentTarget.setPointerCapture(e.pointerId);
                               }}
-                            />
-                          )}
-                        </div>
-                      ))}
-                    {sortedEvents.length > 0 && cursorVisible && (
-                      <div
-                        className="cursor"
-                        style={{
-                          left: `${cur.x * 100}%`,
-                          top: `${cur.y * 100}%`,
-                          transform: `translate(-12.5%, -7.8125%) scale(${(pressScale * cursorSize) / scale})`,
-                          transformOrigin: "12.5% 7.8125%",
-                          opacity: cursorIdle ? 0 : 1,
-                        }}
-                      >
-                        <svg width="24" height="24" viewBox="0 0 32 32" aria-hidden="true">
-                          {cursorStyle === "dot" ? (
-                            <circle cx="10" cy="10" r="6.5" fill={cursorStyleDef.fill} stroke={cursorStyleDef.stroke} strokeWidth="2.35" />
-                          ) : (
-                            <path
-                              d="M4 2.5 L4 25 L9.3 19.9 L12.9 27.6 L15.9 26.2 L12.3 18.6 L19.8 18.6 Z"
-                              fill={cursorStyleDef.fill}
-                              stroke={cursorStyleDef.stroke}
-                              strokeWidth="2.35"
-                              strokeLinejoin="round"
-                              strokeLinecap="round"
-                              paintOrder="stroke fill"
-                            />
-                          )}
-                        </svg>
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <div className="empty-stage">
-                    {recording ? (
-                      <div className="empty-card recording-card">
-                        <div className="live-ring">
-                          <span className="rec-led live" />
-                        </div>
-                        <h2>Đang ghi màn hình · {fmtClock(recSecs)}</h2>
-                        <p>Mọi cú click và quỹ đạo chuột đang được ghi lại đồng bộ. Bấm dừng khi hoàn tất.</p>
-                        <button className="hero-btn danger" onClick={toggleRecord} disabled={!!busy}>
-                          Dừng quay và mở trình chỉnh sửa
-                        </button>
-                      </div>
-                    ) : (
-                      <div className="empty-card">
-                        <div className="empty-icon">
-                          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
-                            <rect x="2" y="3" width="20" height="14" rx="3" />
-                            <line x1="8" y1="21" x2="16" y2="21" />
-                            <line x1="12" y1="17" x2="12" y2="21" />
-                          </svg>
-                        </div>
-                        <h2>Bắt đầu dự án quay màn hình mới</h2>
-                        <p>
-                          Ghi màn hình nguyên gốc độ nét cao, tự động phóng to và lia máy mượt mà theo từng cú click.
-                        </p>
-                        <div className="empty-actions">
-                          <button className="hero-btn rec big" onClick={toggleRecord} disabled={!!busy}>
-                            <span className="rec-led" />
-                            Quay màn hình
-                          </button>
-                          <button
-                            className="hero-btn ghost big"
-                            onClick={() => void openProject()}
-                            disabled={!!busy}
+                              onPointerMove={(e) => {
+                                const d = blurDragRef.current;
+                                if (!d || d.id !== o.id) return;
+                                const dx = (e.clientX - d.startX) / Math.max(1, d.rect.width) / scale;
+                                const dy = (e.clientY - d.startY) / Math.max(1, d.rect.height) / scale;
+                                if (d.mode === "resize") {
+                                  patchBlur(o.id, {
+                                    w: clampNum(d.orig.w + dx, 0.02, 1 - d.orig.x),
+                                    h: clampNum(d.orig.h + dy, 0.02, 1 - d.orig.y),
+                                  });
+                                } else {
+                                  patchBlur(o.id, {
+                                    x: clampNum(d.orig.x + dx, 0, 1 - d.orig.w),
+                                    y: clampNum(d.orig.y + dy, 0, 1 - d.orig.h),
+                                  });
+                                }
+                              }}
+                              onPointerUp={() => {
+                                blurDragRef.current = null;
+                              }}
+                              onPointerCancel={() => {
+                                blurDragRef.current = null;
+                              }}
+                            >
+                              {selectedBlurId === o.id && (
+                                <div
+                                  className="media-resize-handle"
+                                  title="Kéo để đổi cỡ vùng mờ"
+                                  onPointerDown={(e) => {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    const screenEl = e.currentTarget.closest(".screen") as HTMLElement;
+                                    blurDragRef.current = {
+                                      id: o.id,
+                                      mode: "resize",
+                                      startX: e.clientX,
+                                      startY: e.clientY,
+                                      orig: o,
+                                      rect: screenEl.getBoundingClientRect(),
+                                    };
+                                    e.currentTarget.parentElement!.setPointerCapture(e.pointerId);
+                                  }}
+                                />
+                              )}
+                            </div>
+                          ))}
+                        {sortedEvents.length > 0 && cursorVisible && (
+                          <div
+                            className="cursor"
+                            style={{
+                              left: `${cur.x * 100}%`,
+                              top: `${cur.y * 100}%`,
+                              transform: `translate(-12.5%, -7.8125%) scale(${(pressScale * cursorSize) / scale})`,
+                              transformOrigin: "12.5% 7.8125%",
+                              opacity: cursorIdle ? 0 : 1,
+                            }}
                           >
-                            Mở project
-                          </button>
-                        </div>
-                        <label className="subtle-link">
-                          hoặc mở video có sẵn
-                          <input
-                            type="file"
-                            accept="video/*"
-                            hidden
-                            onChange={(e) => e.target.files?.[0] && importVideo(e.target.files[0])}
-                          />
-                        </label>
-                        {recentProjects.length > 0 && (
-                          <div className="empty-recent">
-                            <span>Project gần đây</span>
-                            {recentProjects.slice(0, 3).map((path) => (
-                              <button
-                                key={path}
-                                className="empty-recent-item"
-                                title={path}
-                                onClick={async () => {
-                                  try {
-                                    if (!(await confirmDiscardUnsaved())) return;
-                                    await openProjectFromPath(path);
-                                  } catch (e) {
-                                    setStatus({
-                                      text: "Mở project thất bại: " + String(e),
-                                      tone: "err",
-                                    });
-                                  }
-                                }}
-                              >
-                                {projectNameFromPath(path)}
-                              </button>
-                            ))}
+                            <svg width="24" height="24" viewBox="0 0 32 32" aria-hidden="true">
+                              {cursorStyle === "dot" ? (
+                                <circle
+                                  cx="10"
+                                  cy="10"
+                                  r="6.5"
+                                  fill={cursorStyleDef.fill}
+                                  stroke={cursorStyleDef.stroke}
+                                  strokeWidth="2.35"
+                                />
+                              ) : (
+                                <path
+                                  d="M4 2.5 L4 25 L9.3 19.9 L12.9 27.6 L15.9 26.2 L12.3 18.6 L19.8 18.6 Z"
+                                  fill={cursorStyleDef.fill}
+                                  stroke={cursorStyleDef.stroke}
+                                  strokeWidth="2.35"
+                                  strokeLinejoin="round"
+                                  strokeLinecap="round"
+                                  paintOrder="stroke fill"
+                                />
+                              )}
+                            </svg>
                           </div>
                         )}
-                        <button className="subtle-link" onClick={makeSample} disabled={!!busy}>
-                          Hoặc tạo nhanh clip kiểm thử 14 giây bằng FFmpeg
-                        </button>
+                      </div>
+                    ) : (
+                      <div className="empty-stage">
+                        {recording ? (
+                          <div className="empty-card recording-card">
+                            <div className="live-ring">
+                              <span className="rec-led live" />
+                            </div>
+                            <h2>Đang ghi màn hình · {fmtClock(recSecs)}</h2>
+                            <p>
+                              Mọi cú click và quỹ đạo chuột đang được ghi lại đồng bộ. Bấm dừng khi
+                              hoàn tất.
+                            </p>
+                            <button
+                              className="hero-btn danger"
+                              onClick={toggleRecord}
+                              disabled={!!busy}
+                            >
+                              Dừng quay và mở trình chỉnh sửa
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="empty-card">
+                            <div className="empty-icon">
+                              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+                                <rect x="2" y="3" width="20" height="14" rx="3" />
+                                <line x1="8" y1="21" x2="16" y2="21" />
+                                <line x1="12" y1="17" x2="12" y2="21" />
+                              </svg>
+                            </div>
+                            <h2>Bắt đầu dự án quay màn hình mới</h2>
+                            <p>
+                              Ghi màn hình nguyên gốc độ nét cao, tự động phóng to và lia máy mượt
+                              mà theo từng cú click.
+                            </p>
+                            <div className="empty-actions">
+                              <button
+                                className="hero-btn rec big"
+                                onClick={toggleRecord}
+                                disabled={!!busy}
+                              >
+                                <span className="rec-led" />
+                                Quay màn hình
+                              </button>
+                              <button
+                                className="hero-btn ghost big"
+                                onClick={() => void openProject()}
+                                disabled={!!busy}
+                              >
+                                Mở project
+                              </button>
+                            </div>
+                            <button
+                              className="subtle-link"
+                              onClick={() => fileInputRef.current?.click()}
+                              disabled={!!busy}
+                            >
+                              hoặc mở video có sẵn
+                            </button>
+                            {recentProjects.length > 0 && (
+                              <div className="empty-recent">
+                                <span>Project gần đây</span>
+                                {recentProjects.slice(0, 3).map((path) => (
+                                  <button
+                                    key={path}
+                                    className="empty-recent-item"
+                                    title={path}
+                                    onClick={async () => {
+                                      try {
+                                        if (!(await confirmDiscardUnsaved())) return;
+                                        await openProjectFromPath(path);
+                                      } catch (e) {
+                                        setStatus({
+                                          text: "Mở project thất bại: " + String(e),
+                                          tone: "err",
+                                        });
+                                      }
+                                    }}
+                                  >
+                                    {projectNameFromPath(path)}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                            <button className="subtle-link" onClick={makeSample} disabled={!!busy}>
+                              Hoặc tạo nhanh clip kiểm thử 14 giây bằng FFmpeg
+                            </button>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
-                )}
-                  </div>
                 </div>
+
                 {videoUrl && (
                   <div className="media-layer">
                     {mediaOverlays
@@ -2942,13 +4603,12 @@ export default function App() {
                               height: `${o.h * 100}%`,
                               borderRadius: radiusCqw,
                               opacity: o.opacity,
-                              boxShadow: o.shadow
-                                ? "0 1.4cqw 3.2cqw rgba(0,0,0,0.5)"
-                                : "none",
+                              boxShadow: o.shadow ? "0 1.4cqw 3.2cqw rgba(0,0,0,0.5)" : "none",
                             }}
                             onPointerDown={(e) => {
                               e.preventDefault();
-                              setSelectedMediaId(o.id);
+                              e.stopPropagation();
+                              selectMedia(o.id);
                               const layer = e.currentTarget.parentElement!.getBoundingClientRect();
                               mediaDragRef.current = {
                                 id: o.id,
@@ -3055,7 +4715,6 @@ export default function App() {
                                     orig: o,
                                     rect: layer,
                                   };
-                                  // Capture trên overlay cha để dùng chung onPointerMove của nó.
                                   e.currentTarget.parentElement!.setPointerCapture(e.pointerId);
                                 }}
                               />
@@ -3071,6 +4730,7 @@ export default function App() {
                     )}
                   </div>
                 )}
+
                 {videoUrl && (
                   <div className="text-layer">
                     {textOverlays
@@ -3083,7 +4743,6 @@ export default function App() {
                           style={{
                             left: `${o.x * 100}%`,
                             top: `${o.y * 100}%`,
-                            // Khớp export drawtext x=(w-text_w)*x, y=(h-text_h)*y
                             transform: `translate(${-o.x * 100}%, ${-o.y * 100}%)`,
                             color: o.color,
                             fontSize: `${(o.size / 12.8).toFixed(2)}cqw`,
@@ -3094,7 +4753,8 @@ export default function App() {
                           }}
                           onPointerDown={(e) => {
                             e.preventDefault();
-                            setSelectedTextId(o.id);
+                            e.stopPropagation();
+                            selectText(o.id);
                             const el = e.currentTarget;
                             const elRect = el.getBoundingClientRect();
                             const layer = el.parentElement!.getBoundingClientRect();
@@ -3149,74 +4809,91 @@ export default function App() {
             </div>
           </div>
 
+          {/* COMPACT TRANSPORT BAR DƯỚI PREVIEW */}
+          <div className="transport-bar">
+            <div className="transport-left">
+              {isTrimmed && (
+                <span className="meta-chip trim-chip">
+                  Cắt {fmtTimecode(activeTrimStart)}–{fmtTimecode(activeTrimEnd)}
+                </span>
+              )}
+              {(cutRanges.length > 0 || hasSpeed) && (
+                <span
+                  className="meta-chip trim-chip"
+                  title="Thời lượng bản xuất sau khi xóa đoạn ripple và áp tốc độ"
+                >
+                  Xuất {outDuration.toFixed(1)}s
+                  {hasSpeed ? ` · ${effectiveSpeedAt(time, globalSpeed, speedSegments)}×` : ""}
+                </span>
+              )}
+            </div>
+
+            <div className="transport-center">
+              <button
+                className="icon-btn"
+                disabled={!videoUrl}
+                title="Về đầu đoạn cắt"
+                onClick={() => seekTo(activeTrimStart)}
+              >
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <polygon points="19 20 9 12 19 4 19 20" />
+                  <line x1="5" y1="19" x2="5" y2="5" />
+                </svg>
+              </button>
+              <button
+                className="icon-btn play-btn"
+                disabled={!videoUrl}
+                title="Phát / Tạm dừng (Space)"
+                onClick={() => {
+                  if (
+                    !playing &&
+                    duration > 0 &&
+                    (time < activeTrimStart || time >= activeTrimEnd - 0.03)
+                  ) {
+                    seekTo(activeTrimStart);
+                  }
+                  setPlaying(!playing);
+                }}
+              >
+                {playing ? (
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+                    <rect x="6" y="5" width="4.5" height="14" rx="1.2" />
+                    <rect x="13.5" y="5" width="4.5" height="14" rx="1.2" />
+                  </svg>
+                ) : (
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+                    <path d="M7 5.2v13.6a1 1 0 0 0 1.52.85l10.6-6.8a1 1 0 0 0 0-1.7L8.52 4.35A1 1 0 0 0 7 5.2z" />
+                  </svg>
+                )}
+              </button>
+              <span className="timecode">
+                <b>{fmtTimecode(time)}</b>
+                <span className="tc-sep">/</span>
+                <span>{fmtTimecode(duration)}</span>
+              </span>
+            </div>
+
+            <div className="transport-right">
+              <button
+                className="meta-chip clickable"
+                title="Đổi tỉ lệ khung xuất ở bảng Xuất"
+                onClick={() => openRightTab("export")}
+              >
+                {exportAspect === "original" ? "Tỉ lệ gốc" : exportAspect}
+              </button>
+            </div>
+          </div>
+
           <div
             className="split-divider horizontal"
             title="Kéo để chỉnh chiều cao timeline · Nhấn đúp để về mặc định"
             {...dividerHandlers("timeline")}
           />
+
           {/* TIMELINE DOCK */}
           <div className="timeline-dock" style={{ height: timelineH }}>
             <div className="tl-toolbar">
-              <div className="tl-transport">
-                <button
-                  className="icon-btn play-btn"
-                  disabled={!videoUrl}
-                  title="Phát / Tạm dừng (Space)"
-                  onClick={() => {
-                    if (!playing && duration > 0 && (time < activeTrimStart || time >= activeTrimEnd - 0.03)) {
-                      seekTo(activeTrimStart);
-                    }
-                    setPlaying(!playing);
-                  }}
-                >
-                  {playing ? (
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
-                      <rect x="6" y="5" width="4.5" height="14" rx="1.2" />
-                      <rect x="13.5" y="5" width="4.5" height="14" rx="1.2" />
-                    </svg>
-                  ) : (
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
-                      <path d="M7 5.2v13.6a1 1 0 0 0 1.52.85l10.6-6.8a1 1 0 0 0 0-1.7L8.52 4.35A1 1 0 0 0 7 5.2z" />
-                    </svg>
-                  )}
-                </button>
-                <button
-                  className="icon-btn"
-                  disabled={!videoUrl}
-                  title="Về đầu đoạn cắt"
-                  onClick={() => seekTo(activeTrimStart)}
-                >
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                    <polygon points="19 20 9 12 19 4 19 20" />
-                    <line x1="5" y1="19" x2="5" y2="5" />
-                  </svg>
-                </button>
-                <span className="timecode">
-                  <b>{fmtTimecode(time)}</b>
-                  <span className="tc-sep">/</span>
-                  <span>{fmtTimecode(duration)}</span>
-                </span>
-                {isTrimmed && (
-                  <span className="meta-chip trim-chip">
-                    Cắt: {fmtTimecode(activeTrimStart)}–{fmtTimecode(activeTrimEnd)} ({trimmedDuration.toFixed(1)}s)
-                  </span>
-                )}
-                {(cutRanges.length > 0 || hasSpeed) && (
-                  <span className="meta-chip trim-chip" title="Thời lượng bản xuất sau khi xóa đoạn ripple và áp tốc độ">
-                    Xuất: {outDuration.toFixed(1)}s
-                    {hasSpeed ? ` · ${effectiveSpeedAt(time, globalSpeed, speedSegments)}×` : ""}
-                  </span>
-                )}
-              </div>
-
-              <div className="tl-meta">
-                {tlZoom > 1.01 && (
-                  <button className="mini-btn" title="Về zoom timeline mặc định" onClick={() => setTlZoom(1)}>
-                    Timeline {tlZoom.toFixed(1)}×
-                  </button>
-                )}
-                <span className="meta-chip">{activeClicks.length} click</span>
-                <span className="meta-chip">{clusters.length} cụm</span>
+              <div className="tl-actions">
                 <button
                   className="mini-btn"
                   disabled={!videoUrl || duration <= 0}
@@ -3248,6 +4925,7 @@ export default function App() {
                     Bỏ cắt
                   </button>
                 )}
+                <span className="tl-div" />
                 <button
                   className="mini-btn"
                   disabled={!videoUrl || duration <= 0}
@@ -3267,30 +4945,62 @@ export default function App() {
                 )}
                 <button
                   className="mini-btn"
-                  disabled={!videoUrl}
+                  disabled={!videoUrl || duration <= 0}
+                  title="Thêm mốc click/zoom tại playhead"
                   onClick={addZoomPoint}
                 >
                   + Mốc zoom
                 </button>
                 {selectedClick && (
                   <button className="mini-btn danger" onClick={deleteSelectedClick}>
-                    Xóa ({fmtTimecode(selectedClick.t / 1000)})
+                    Xóa click ({fmtTimecode(selectedClick.t / 1000)})
                   </button>
                 )}
+              </div>
+
+              <div className="tl-meta">
+                <span className="meta-chip tl-stat">
+                  {activeClicks.length} click · {clusters.length} cụm
+                </span>
+                <div className="tl-zoom-ctrl" title="Ctrl+scroll trên timeline để phóng to / thu nhỏ">
+                  <button
+                    className="mini-btn icon-only"
+                    disabled={tlZoom <= 1.01}
+                    aria-label="Thu nhỏ timeline"
+                    onClick={() => setTlZoom((z) => clampNum(z / 1.35, 1, 10))}
+                  >
+                    −
+                  </button>
+                  <button
+                    className="mini-btn zoom-val"
+                    title="Bấm để về 1×"
+                    onClick={() => setTlZoom(1)}
+                  >
+                    {tlZoom.toFixed(1)}×
+                  </button>
+                  <button
+                    className="mini-btn icon-only"
+                    disabled={tlZoom >= 9.95}
+                    aria-label="Phóng to timeline"
+                    onClick={() => setTlZoom((z) => clampNum(z * 1.35, 1, 10))}
+                  >
+                    +
+                  </button>
+                </div>
               </div>
             </div>
 
             <div
               ref={tlBodyRef}
               className={"tl-body" + (!videoUrl ? " empty" : "")}
-              title="Ctrl+scroll để zoom timeline"
+              title="Ctrl+scroll để zoom timeline · Shift+kéo để chọn đoạn"
               onPointerDown={(e) => {
                 if (!videoUrl || duration <= 0) return;
                 if (e.shiftKey) {
-                  // Shift+kéo: chọn đoạn để xóa ripple.
                   dragModeRef.current = "select";
                   selectAnchorRef.current = timeFromClientX(e.clientX);
                   setSelectedClick(null);
+                  setRightContextDismissed(false);
                 } else {
                   dragModeRef.current = "scrub";
                 }
@@ -3304,302 +5014,304 @@ export default function App() {
               onPointerUp={() => {
                 dragModeRef.current = "none";
               }}
+              onPointerCancel={() => {
+                dragModeRef.current = "none";
+              }}
             >
-              <div
-                ref={trackRef}
-                className="tl-inner"
-                style={{ width: `${tlZoom * 100}%` }}
-              >
-              {/* Ruler */}
-              <div className="tl-ruler">
-                {duration > 0 &&
-                  rulerTicks.map((s) => (
-                    <span
-                      key={s}
-                      className="tl-tick"
-                      style={{ left: `${(s / duration) * 100}%` }}
-                    >
-                      {s}s
-                    </span>
-                  ))}
-              </div>
+              <div ref={trackRef} className="tl-inner" style={{ width: `${tlZoom * 100}%` }}>
+                {/* Ruler */}
+                <div className="tl-ruler">
+                  {duration > 0 &&
+                    rulerTicks.map((s) => (
+                      <span
+                        key={s}
+                        className="tl-tick"
+                        style={{ left: `${(s / duration) * 100}%` }}
+                      >
+                        {s}s
+                      </span>
+                    ))}
+                </div>
 
-              {/* Trim overlay & draggable handles */}
-              {duration > 0 && (
-                <div className="tl-trim-layer">
-                  {activeTrimStart > 0.01 && (
+                {/* Trim overlay & draggable handles */}
+                {duration > 0 && (
+                  <div className="tl-trim-layer">
+                    {activeTrimStart > 0.01 && (
+                      <div
+                        className="tl-trim-shade left"
+                        style={{ width: `${(activeTrimStart / duration) * 100}%` }}
+                      />
+                    )}
+                    {activeTrimEnd < duration - 0.01 && (
+                      <div
+                        className="tl-trim-shade right"
+                        style={{
+                          left: `${(activeTrimEnd / duration) * 100}%`,
+                          width: `${((duration - activeTrimEnd) / duration) * 100}%`,
+                        }}
+                      />
+                    )}
                     <div
-                      className="tl-trim-shade left"
-                      style={{ width: `${(activeTrimStart / duration) * 100}%` }}
-                    />
-                  )}
-                  {activeTrimEnd < duration - 0.01 && (
-                    <div
-                      className="tl-trim-shade right"
+                      className={"tl-trim-frame" + (isTrimmed ? " trimmed" : "")}
                       style={{
-                        left: `${(activeTrimEnd / duration) * 100}%`,
-                        width: `${((duration - activeTrimEnd) / duration) * 100}%`,
+                        left: `${(activeTrimStart / duration) * 100}%`,
+                        width: `${((activeTrimEnd - activeTrimStart) / duration) * 100}%`,
                       }}
-                    />
-                  )}
-                  <div
-                    className={"tl-trim-frame" + (isTrimmed ? " trimmed" : "")}
-                    style={{
-                      left: `${(activeTrimStart / duration) * 100}%`,
-                      width: `${((activeTrimEnd - activeTrimStart) / duration) * 100}%`,
-                    }}
-                  >
-                    <div
-                      className="tl-trim-handle start"
-                      title={`Kéo để cắt đầu (${fmtTimecode(activeTrimStart)})`}
-                      onPointerDown={(e) => {
-                        e.stopPropagation();
-                        dragModeRef.current = "trim-start";
-                        trackRef.current?.setPointerCapture(e.pointerId);
-                      }}
-                    />
-                    <div
-                      className="tl-trim-handle end"
-                      title={`Kéo để cắt cuối (${fmtTimecode(activeTrimEnd)})`}
-                      onPointerDown={(e) => {
-                        e.stopPropagation();
-                        dragModeRef.current = "trim-end";
-                        trackRef.current?.setPointerCapture(e.pointerId);
-                      }}
-                    />
+                    >
+                      <div
+                        className="tl-trim-handle start"
+                        title={`Kéo để cắt đầu (${fmtTimecode(activeTrimStart)})`}
+                        onPointerDown={(e) => {
+                          e.stopPropagation();
+                          dragModeRef.current = "trim-start";
+                          tlBodyRef.current?.setPointerCapture(e.pointerId);
+                        }}
+                      />
+                      <div
+                        className="tl-trim-handle end"
+                        title={`Kéo để cắt cuối (${fmtTimecode(activeTrimEnd)})`}
+                        onPointerDown={(e) => {
+                          e.stopPropagation();
+                          dragModeRef.current = "trim-end";
+                          tlBodyRef.current?.setPointerCapture(e.pointerId);
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {/* Đoạn cắt ripple + đoạn đang chọn */}
+                {duration > 0 && (cutRanges.length > 0 || selRange) && (
+                  <div className="tl-cut-layer">
+                    {cutRanges.map((c) => (
+                      <div
+                        key={c.id}
+                        className="tl-cut-shade"
+                        title={`Đoạn đã xóa ${fmtTimecode(c.start)}–${fmtTimecode(c.end)} — khôi phục ở tab Lớp → Đoạn cắt`}
+                        style={{
+                          left: `${(c.start / duration) * 100}%`,
+                          width: `${((c.end - c.start) / duration) * 100}%`,
+                        }}
+                      />
+                    ))}
+                    {selRange && (
+                      <div
+                        className="tl-sel-shade"
+                        style={{
+                          left: `${(selRange.start / duration) * 100}%`,
+                          width: `${((selRange.end - selRange.start) / duration) * 100}%`,
+                        }}
+                      />
+                    )}
+                  </div>
+                )}
+
+                {/* Lane 0: Đoạn cắt/tách */}
+                <div className="tl-lane compact">
+                  <span className="lane-label">Cắt</span>
+                  <div className="lane-track">
+                    {duration > 0 &&
+                      keptSegments(activeTrimStart, activeTrimEnd, cutRanges).flatMap((seg) => {
+                        const bounds = [
+                          seg.start,
+                          ...splitPoints.filter((p) => p > seg.start && p < seg.end),
+                          seg.end,
+                        ];
+                        return bounds.slice(0, -1).map((a, i) => {
+                          const b = bounds[i + 1];
+                          const active =
+                            selRange !== null &&
+                            Math.abs(selRange.start - a) < 0.01 &&
+                            Math.abs(selRange.end - b) < 0.01;
+                          return (
+                            <button
+                              key={`${a}-${b}`}
+                              className={"tl-seg-block" + (active ? " active" : "")}
+                              title={`Đoạn ${fmtTimecode(a)}–${fmtTimecode(b)} — bấm để chọn, Delete để xóa ripple`}
+                              style={{
+                                left: `${(a / duration) * 100}%`,
+                                width: `${Math.max(1.5, ((b - a) / duration) * 100)}%`,
+                              }}
+                              onPointerDown={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                selectRange(active ? null : { start: a, end: b });
+                                seekTo(a);
+                              }}
+                            >
+                              {fmtTimecode(a)}
+                            </button>
+                          );
+                        });
+                      })}
                   </div>
                 </div>
-              )}
 
-              {/* Đoạn cắt ripple + đoạn đang chọn (phủ toàn bộ lane) */}
-              {duration > 0 && (cutRanges.length > 0 || selRange) && (
-                <div className="tl-cut-layer">
-                  {cutRanges.map((c) => (
-                    <div
-                      key={c.id}
-                      className="tl-cut-shade"
-                      title={`Đoạn đã xóa ${fmtTimecode(c.start)}–${fmtTimecode(c.end)} — khôi phục ở panel Cắt đoạn`}
-                      style={{
-                        left: `${(c.start / duration) * 100}%`,
-                        width: `${((c.end - c.start) / duration) * 100}%`,
-                      }}
-                    />
-                  ))}
-                  {selRange && (
-                    <div
-                      className="tl-sel-shade"
-                      style={{
-                        left: `${(selRange.start / duration) * 100}%`,
-                        width: `${((selRange.end - selRange.start) / duration) * 100}%`,
-                      }}
-                    />
-                  )}
-                </div>
-              )}
-
-              {/* Lane 0: Đoạn cắt/tách */}
-              <div className="tl-lane compact">
-                <span className="lane-label">Cắt</span>
-                <div className="lane-track">
-                  {duration > 0 &&
-                    keptSegments(activeTrimStart, activeTrimEnd, cutRanges).flatMap((seg) => {
-                      const bounds = [
-                        seg.start,
-                        ...splitPoints.filter((p) => p > seg.start && p < seg.end),
-                        seg.end,
-                      ];
-                      return bounds.slice(0, -1).map((a, i) => {
-                        const b = bounds[i + 1];
-                        const active =
-                          selRange !== null &&
-                          Math.abs(selRange.start - a) < 0.01 &&
-                          Math.abs(selRange.end - b) < 0.01;
-                        return (
-                          <button
-                            key={`${a}-${b}`}
-                            className={"tl-seg-block" + (active ? " active" : "")}
-                            title={`Đoạn ${fmtTimecode(a)}–${fmtTimecode(b)} — bấm để chọn, Delete để xóa ripple`}
-                            style={{
-                              left: `${(a / duration) * 100}%`,
-                              width: `${Math.max(1.5, ((b - a) / duration) * 100)}%`,
-                            }}
-                            onPointerDown={(e) => e.stopPropagation()}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setSelRange(active ? null : { start: a, end: b });
-                              setSelectedClick(null);
-                              seekTo(a);
-                            }}
-                          >
-                            {fmtTimecode(a)}
-                          </button>
-                        );
-                      });
-                    })}
-                </div>
-              </div>
-
-              {/* Lane tốc độ: đoạn riêng ghi đè toàn cục, bấm để chọn/sửa */}
-              <div className="tl-lane compact">
-                <span className="lane-label">Tốc độ</span>
-                <div className="lane-track">
-                  {duration > 0 &&
-                    speedSegments.map((o) => (
-                      <button
-                        key={o.id}
-                        className={"tl-speed-block" + (selectedSpeedId === o.id ? " active" : "")}
-                        title={`Tốc độ ${o.speed}× · ${fmtTimecode(o.start)} – ${fmtTimecode(o.end)} — bấm để sửa ở panel Tốc độ`}
-                        style={{
-                          left: `${(o.start / duration) * 100}%`,
-                          width: `${Math.max(1.5, ((o.end - o.start) / duration) * 100)}%`,
-                        }}
-                        onPointerDown={(e) => e.stopPropagation()}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setSelectedSpeedId(selectedSpeedId === o.id ? null : o.id);
-                          setSelRange({ start: o.start, end: o.end });
-                          seekTo(o.start);
-                        }}
-                      >
-                        {o.speed}×
-                      </button>
-                    ))}
-                  {duration > 0 && speedSegments.length === 0 && Math.abs(globalSpeed - 1) > 0.001 && (
-                    <div className="lane-empty-hint">Toàn cục {globalSpeed}×</div>
-                  )}
-                </div>
-              </div>
-
-              {/* Lane 1: Zoom & Pan clusters */}
-              <div className="tl-lane">
-                <span className="lane-label">Camera</span>
-                <div className="lane-track">
-                  {duration <= 0 && (
-                    <div className="lane-empty-hint">
-                      Các cụm zoom &amp; pan tự động sẽ hiển thị tại đây sau khi quay hoặc nạp video
-                    </div>
-                  )}
-                  {duration > 0 &&
-                    clusters.map((cl) => {
-                      const leftPct = (cl.enterStart / duration) * 100;
-                      const widthPct = Math.max(
-                        1.5,
-                        ((Math.min(duration, cl.exitEnd) - cl.enterStart) / duration) * 100
-                      );
-                      const span = Math.max(0.05, cl.exitEnd - cl.enterStart);
-                      const inFrac = ((cl.enterEnd - cl.enterStart) / span) * 100;
-                      const outFrac = ((cl.exitEnd - cl.exitStart) / span) * 100;
-                      return (
-                        <div
-                          key={cl.id}
-                          className="tl-cluster"
-                          title={`Cụm zoom ${cl.points.length} click · ${fmtTimecode(cl.enterStart)} – ${fmtTimecode(cl.exitEnd)}`}
-                          style={{
-                            left: `${leftPct}%`,
-                            width: `${widthPct}%`,
-                            ["--in" as string]: `${inFrac}%`,
-                            ["--out" as string]: `${100 - outFrac}%`,
-                          }}
-                        >
-                          <span>
-                            {zoom.toFixed(2)}× {cl.points.length > 1 ? `· ${cl.points.length} điểm` : ""}
-                          </span>
-                        </div>
-                      );
-                    })}
-                </div>
-              </div>
-
-              {/* Lane 2: Click keyframes */}
-              <div className="tl-lane compact">
-                <span className="lane-label">Click</span>
-                <div className="lane-track clicks-track">
-                  {duration > 0 &&
-                    clicks.map((c, i) => {
-                      const isSel = selectedClick === c;
-                      return (
+                {/* Lane tốc độ */}
+                <div className="tl-lane compact">
+                  <span className="lane-label">Tốc độ</span>
+                  <div className="lane-track">
+                    {duration > 0 &&
+                      speedSegments.map((o) => (
                         <button
-                          key={`${c.t}-${i}`}
-                          className={"tl-keyframe" + (isSel ? " active" : "")}
-                          title={`Click tại ${fmtTimecode(c.t / 1000)} — chọn để xem hoặc bấm Delete để xóa`}
-                          style={{ left: `${(c.t / 1000 / duration) * 100}%` }}
+                          key={o.id}
+                          className={"tl-speed-block" + (selectedSpeedId === o.id ? " active" : "")}
+                          title={`Tốc độ ${o.speed}× · ${fmtTimecode(o.start)} – ${fmtTimecode(o.end)}`}
+                          style={{
+                            left: `${(o.start / duration) * 100}%`,
+                            width: `${Math.max(1.5, ((o.end - o.start) / duration) * 100)}%`,
+                          }}
                           onPointerDown={(e) => e.stopPropagation()}
                           onClick={(e) => {
                             e.stopPropagation();
-                            setSelectedClick(isSel ? null : c);
-                            seekTo(c.t / 1000);
+                            if (selectedSpeedId === o.id) selectSpeed(null);
+                            else {
+                              selectSpeed(o.id);
+                              setSelRange({ start: o.start, end: o.end });
+                              seekTo(o.start);
+                            }
                           }}
-                        />
-                      );
-                    })}
+                        >
+                          {o.speed}×
+                        </button>
+                      ))}
+                    {duration > 0 && speedSegments.length === 0 && Math.abs(globalSpeed - 1) > 0.001 && (
+                      <div className="lane-empty-hint">Toàn cục {globalSpeed}×</div>
+                    )}
+                  </div>
                 </div>
-              </div>
 
-              {/* Lane 3: Text overlays */}
-              <div className="tl-lane compact">
-                <span className="lane-label">Chữ</span>
-                <div className="lane-track">
-                  {duration > 0 &&
-                    textOverlays.map((o) => (
-                      <button
-                        key={o.id}
-                        className={"tl-text-block" + (selectedTextId === o.id ? " active" : "")}
-                        title={`${o.text} · ${fmtTimecode(o.start)} – ${fmtTimecode(o.end)}`}
-                        style={{
-                          left: `${(o.start / duration) * 100}%`,
-                          width: `${Math.max(2, ((o.end - o.start) / duration) * 100)}%`,
-                        }}
-                        onPointerDown={(e) => e.stopPropagation()}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setSelectedTextId(o.id);
-                          seekTo(o.start);
-                        }}
-                      >
-                        {o.text}
-                      </button>
-                    ))}
+                {/* Lane 1: Zoom & Pan clusters */}
+                <div className="tl-lane">
+                  <span className="lane-label">Camera</span>
+                  <div className="lane-track">
+                    {duration <= 0 && (
+                      <div className="lane-empty-hint">
+                        Các cụm zoom &amp; pan tự động sẽ hiển thị tại đây sau khi quay hoặc nạp video
+                      </div>
+                    )}
+                    {duration > 0 &&
+                      clusters.map((cl) => {
+                        const leftPct = (cl.enterStart / duration) * 100;
+                        const widthPct = Math.max(
+                          1.5,
+                          ((Math.min(duration, cl.exitEnd) - cl.enterStart) / duration) * 100
+                        );
+                        const span = Math.max(0.05, cl.exitEnd - cl.enterStart);
+                        const inFrac = ((cl.enterEnd - cl.enterStart) / span) * 100;
+                        const outFrac = ((cl.exitEnd - cl.exitStart) / span) * 100;
+                        return (
+                          <div
+                            key={cl.id}
+                            className="tl-cluster"
+                            title={`Cụm zoom ${cl.points.length} click · ${fmtTimecode(cl.enterStart)} – ${fmtTimecode(cl.exitEnd)}`}
+                            style={{
+                              left: `${leftPct}%`,
+                              width: `${widthPct}%`,
+                              ["--in" as string]: `${inFrac}%`,
+                              ["--out" as string]: `${100 - outFrac}%`,
+                            }}
+                          >
+                            <span>
+                              {zoom.toFixed(2)}×{" "}
+                              {cl.points.length > 1 ? `· ${cl.points.length} điểm` : ""}
+                            </span>
+                          </div>
+                        );
+                      })}
+                  </div>
                 </div>
-              </div>
 
-              {/* Lane 4: Media overlays */}
-              <div className="tl-lane compact">
-                <span className="lane-label">Ảnh/video</span>
-                <div className="lane-track">
-                  {duration > 0 &&
-                    mediaOverlays.map((o) => (
-                      <button
-                        key={o.id}
-                        className={"tl-media-block" + (selectedMediaId === o.id ? " active" : "")}
-                        title={`${o.name} · ${fmtTimecode(o.start)} – ${fmtTimecode(o.end)}`}
-                        style={{
-                          left: `${(o.start / duration) * 100}%`,
-                          width: `${Math.max(2, ((o.end - o.start) / duration) * 100)}%`,
-                        }}
-                        onPointerDown={(e) => e.stopPropagation()}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setSelectedMediaId(o.id);
-                          seekTo(o.start);
-                        }}
-                      >
-                        {o.name}
-                      </button>
-                    ))}
+                {/* Lane 2: Click keyframes */}
+                <div className="tl-lane compact">
+                  <span className="lane-label">Click</span>
+                  <div className="lane-track clicks-track">
+                    {duration > 0 &&
+                      clicks.map((c, i) => {
+                        const isSel = selectedClick === c;
+                        return (
+                          <button
+                            key={`${c.t}-${i}`}
+                            className={"tl-keyframe" + (isSel ? " active" : "")}
+                            title={`Click tại ${fmtTimecode(c.t / 1000)} — chọn để xem hoặc bấm Delete để xóa`}
+                            style={{ left: `${(c.t / 1000 / duration) * 100}%` }}
+                            onPointerDown={(e) => e.stopPropagation()}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              selectClick(isSel ? null : c);
+                              seekTo(c.t / 1000);
+                            }}
+                          />
+                        );
+                      })}
+                  </div>
                 </div>
-              </div>
 
-              {/* Playhead */}
-              {duration > 0 && (
-                <div
-                  className="tl-playhead"
-                  style={{
-                    left: `calc(74px + (100% - 90px) * ${Math.min(1, Math.max(0, time / duration))})`,
-                  }}
-                >
-                  <div className="tl-playhead-cap" />
+                {/* Lane 3: Text overlays */}
+                <div className="tl-lane compact">
+                  <span className="lane-label">Chữ</span>
+                  <div className="lane-track">
+                    {duration > 0 &&
+                      textOverlays.map((o) => (
+                        <button
+                          key={o.id}
+                          className={"tl-text-block" + (selectedTextId === o.id ? " active" : "")}
+                          title={`${o.text} · ${fmtTimecode(o.start)} – ${fmtTimecode(o.end)}`}
+                          style={{
+                            left: `${(o.start / duration) * 100}%`,
+                            width: `${Math.max(2, ((o.end - o.start) / duration) * 100)}%`,
+                          }}
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            selectText(o.id);
+                            seekTo(o.start);
+                          }}
+                        >
+                          {o.text}
+                        </button>
+                      ))}
+                  </div>
                 </div>
-              )}
+
+                {/* Lane 4: Media overlays */}
+                <div className="tl-lane compact">
+                  <span className="lane-label">Ảnh/video</span>
+                  <div className="lane-track">
+                    {duration > 0 &&
+                      mediaOverlays.map((o) => (
+                        <button
+                          key={o.id}
+                          className={"tl-media-block" + (selectedMediaId === o.id ? " active" : "")}
+                          title={`${o.name} · ${fmtTimecode(o.start)} – ${fmtTimecode(o.end)}`}
+                          style={{
+                            left: `${(o.start / duration) * 100}%`,
+                            width: `${Math.max(2, ((o.end - o.start) / duration) * 100)}%`,
+                          }}
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            selectMedia(o.id);
+                            seekTo(o.start);
+                          }}
+                        >
+                          {o.name}
+                        </button>
+                      ))}
+                  </div>
+                </div>
+
+                {/* Playhead */}
+                {duration > 0 && (
+                  <div
+                    className="tl-playhead"
+                    style={{
+                      left: `calc(${LANE_LABEL_W}px + (100% - ${LANE_LABEL_W}px) * ${Math.min(1, Math.max(0, time / duration))})`,
+                    }}
+                  >
+                    <div className="tl-playhead-cap" />
+                  </div>
+                )}
               </div>
             </div>
 
@@ -3611,7 +5323,11 @@ export default function App() {
                   : busy || status.text}
               </span>
               {exportProgress !== null && (
-                <div className="export-progress" role="progressbar" aria-valuenow={Math.round(exportProgress)}>
+                <div
+                  className="export-progress"
+                  role="progressbar"
+                  aria-valuenow={Math.round(exportProgress)}
+                >
                   <div style={{ width: `${exportProgress}%` }} />
                 </div>
               )}
@@ -3652,1321 +5368,804 @@ export default function App() {
           </div>
         </section>
 
-        <div
-          className="split-divider vertical"
-          title="Kéo để chỉnh bề ngang panel · Nhấn đúp để về mặc định"
-          {...dividerHandlers("inspector")}
-        />
-        {/* RIGHT INSPECTOR PANEL */}
-        <aside className="inspector">
-          <div className="insp-section">
-            <div className="insp-title">Phong cách</div>
-            <div className="look-grid">
-              {LOOK_PRESETS.map((preset) => {
-                const active =
-                  bg === preset.bg &&
-                  paddingPct === preset.paddingPct &&
-                  borderRadius === preset.borderRadius &&
-                  zoom === preset.zoom &&
-                  cursorStyle === preset.cursorStyle &&
-                  cursorSize === preset.cursorSize &&
-                  highlightColor === preset.highlightColor;
-                return (
-                  <button
-                    key={preset.name}
-                    className={"look-swatch" + (active ? " on" : "")}
-                    style={{ background: preset.bg }}
-                    title={`${preset.name} — áp ngay nền, lề, bo góc, zoom và con trỏ`}
-                    onClick={() => applyLookPreset(preset)}
-                  >
-                    <span>{preset.name}</span>
-                  </button>
-                );
-              })}
-            </div>
-            <p className="hint-text">Một chạm áp cả nền, lề khung, bo góc, zoom và con trỏ. Ctrl+Z để hoàn tác.</p>
-          </div>
-
-          <div className="insp-section">
-            <div className="insp-title">Màn hình & Vùng quay</div>
-            <div className="ctrl-row">
-              <div className="ctrl-head">
-                <span>Màn hình quay</span>
-                <span className="ctrl-val">
-                  {selectedMonitor
-                    ? `${Math.round(selectedMonitor.width)}×${Math.round(selectedMonitor.height)}`
-                    : "—"}
-                </span>
-              </div>
-              <select
-                className="pro-select"
-                value={monitorIndex}
-                disabled={recording || monitors.length === 0}
-                onChange={(e) => setMonitorIndex(Number(e.target.value))}
-              >
-                {monitors.length === 0 && <option value={0}>Màn hình chính</option>}
-                {monitors.map((m) => (
-                  <option key={m.index} value={m.index}>
-                    {m.name} · {Math.round(m.width)}×{Math.round(m.height)}
-                    {m.primary ? " (chính)" : ""}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <label className="check-row">
-              <input
-                type="checkbox"
-                checked={roiEnabled}
-                disabled={recording}
-                onChange={(e) => setRoiEnabled(e.target.checked)}
-              />
-              <span>Chỉ quay vùng khoanh (ROI)</span>
-            </label>
-            {roiEnabled && (
-              <>
-                <button
-                  className="roi-overlay-btn"
-                  disabled={recording}
-                  onClick={async () => {
-                    try {
-                      await invoke("open_roi_overlay", {
-                        monitorIndex: monitors.length ? monitorIndex : 0,
-                        roi,
-                      });
-                    } catch (e) {
-                      setStatus({ text: "Không mở được cửa sổ khoanh vùng: " + String(e), tone: "err" });
-                    }
-                  }}
-                >
-                  Khoanh vùng trên màn hình
-                </button>
-                <p className="hint-text">
-                  Cửa sổ khoanh vùng hiện phủ kín màn hình đã chọn — kéo chuột trực tiếp
-                  trên màn hình thật, Enter xác nhận, Esc hủy.
-                </p>
-                <div className="roi-presets">
-                  <button className="mini-btn" onClick={() => setRoi({ x: 0, y: 0, width: 1, height: 1 })}>
-                    Toàn màn
-                  </button>
-                  <button className="mini-btn" onClick={() => setRoi({ x: 0.1, y: 0.1, width: 0.8, height: 0.8 })}>
-                    Giữa 80%
-                  </button>
-                  <span className="ctrl-val">
-                    {selectedMonitor
-                      ? `${Math.round(roi.width * selectedMonitor.width * selectedMonitor.scale)}×${Math.round(roi.height * selectedMonitor.height * selectedMonitor.scale)} px`
-                      : `${Math.round(roi.width * 100)}%×${Math.round(roi.height * 100)}%`}
-                  </span>
-                </div>
-              </>
-            )}
-          </div>
-
-          <div className="insp-section">
-            <div className="insp-title">Camera & Zoom</div>
-            <SliderRow
-              label="Độ sâu zoom"
-              valueText={`${zoom.toFixed(2)}×`}
-              min={1.2}
-              max={2.6}
-              step={0.05}
-              value={zoom}
-              onChange={setZoom}
+        {/* RIGHT CONTEXTUAL INSPECTOR */}
+        {!rightCollapsed && (
+          <>
+            <div
+              className="split-divider vertical"
+              title="Kéo để chỉnh bề ngang inspector · Nhấn đúp để về mặc định"
+              {...dividerHandlers("inspector")}
             />
-            <SliderRow
-              label="Độ ổn định camera"
-              valueText={`${Math.round(stability * 100)}% · an toàn ${Math.round((0.5 + 0.18 * stability) * 100)}%`}
-              min={0}
-              max={1}
-              step={0.05}
-              value={stability}
-              onChange={setStability}
-            />
-            <label className="check-row">
-              <input
-                type="checkbox"
-                checked={anticipate}
-                onChange={(e) => setAnticipate(e.target.checked)}
-              />
-              <span>Zoom đón đầu trước click</span>
-            </label>
-            {anticipate ? (
-              <SliderRow
-                label="Đón đầu trước click"
-                valueText={`${zoomLead.toFixed(2)}s`}
-                min={0.3}
-                max={1.5}
-                step={0.05}
-                value={zoomLead}
-                onChange={setZoomLead}
-              />
-            ) : (
-              <SliderRow
-                label="Thời gian zoom vào"
-                valueText={`${zoomIn.toFixed(2)}s`}
-                min={0.4}
-                max={1.8}
-                step={0.05}
-                value={zoomIn}
-                onChange={setZoomIn}
-              />
-            )}
-            <SliderRow
-              label="Thời gian zoom ra"
-              valueText={`${zoomOut.toFixed(2)}s`}
-              min={0.5}
-              max={2.4}
-              step={0.05}
-              value={zoomOut}
-              onChange={setZoomOut}
-            />
-            <SliderRow
-              label="Giữ sau cú click"
-              valueText={`${hold.toFixed(1)}s`}
-              min={0.6}
-              max={3.5}
-              step={0.1}
-              value={hold}
-              onChange={setHold}
-            />
-          </div>
-
-          <div className="insp-section">
-            <div className="insp-title">Con trỏ & Highlight</div>
-            <SliderRow
-              label="Làm mượt quỹ đạo chuột"
-              valueText={`${Math.round(smoothing * 100)}%`}
-              min={0}
-              max={1}
-              step={0.05}
-              value={smoothing}
-              onChange={setSmoothing}
-            />
-            <SliderRow
-              label="Vòng highlight click"
-              valueText={highlight === 0 ? "Tắt" : `${highlight}px`}
-              min={0}
-              max={110}
-              step={2}
-              value={highlight}
-              onChange={setHighlight}
-            />
-            <div className="ctrl-row">
-              <div className="ctrl-head">
-                <span>Kiểu con trỏ</span>
-                <span className="ctrl-val">{cursorStyleDef.label}</span>
-              </div>
-              <div className="seg-grid cols-4">
-                {CURSOR_STYLES.map((s) => (
-                  <button
-                    key={s.id}
-                    className={"seg-btn" + (cursorStyle === s.id ? " on" : "")}
-                    onClick={() => setCursorStyle(s.id)}
-                  >
-                    {s.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <SliderRow
-              label="Cỡ con trỏ"
-              valueText={`${Math.round(cursorSize * 100)}%`}
-              min={0.6}
-              max={2}
-              step={0.1}
-              value={cursorSize}
-              onChange={setCursorSize}
-            />
-            <div className="ctrl-row">
-              <div className="ctrl-head">
-                <span>Màu highlight</span>
-                <span className="ctrl-val">{highlightColor}</span>
-              </div>
-              <div className="color-row">
-                {["#facc15", "#6366f1", "#10b981", "#ef4444", "#38bdf8", "#ffffff"].map((c) => (
-                  <button
-                    key={c}
-                    className={"color-swatch" + (highlightColor === c ? " on" : "")}
-                    style={{ background: c }}
-                    onClick={() => setHighlightColor(c)}
-                    aria-label={c}
-                  />
-                ))}
-                <input
-                  type="color"
-                  className="color-input"
-                  value={highlightColor}
-                  onChange={(e) => setHighlightColor(e.target.value)}
-                />
-              </div>
-            </div>
-            <label className="check-row">
-              <input
-                type="checkbox"
-                checked={cursorVisibility === "click"}
-                onChange={(e) => setCursorVisibility(e.target.checked ? "click" : "always")}
-              />
-              <span>Chỉ hiện chuột khi click</span>
-            </label>
-            <label className="check-row">
-              <input
-                type="checkbox"
-                checked={cursorVisibility === "always"}
-                onChange={(e) => setCursorVisibility(e.target.checked ? "always" : "click")}
-              />
-              <span>Hiện chuột mọi lúc</span>
-            </label>
-            <label className="check-row">
-              <input
-                type="checkbox"
-                checked={cursorHideIdle}
-                onChange={(e) => setCursorHideIdle(e.target.checked)}
-              />
-              <span>Ẩn chuột khi đứng yên</span>
-            </label>
-          </div>
-
-          <div className="insp-section">
-            <div className="insp-title">Cắt đoạn (ripple)</div>
-            <p className="hint-text">
-              I/O đánh dấu đoạn, Shift+kéo trên timeline, hoặc bấm đoạn ở lane Cắt.
-              Ctrl+B tách đoạn. Xóa xong nội dung còn lại tự dồn lại.
-            </p>
-            <div className="media-actions">
-              <button className="mini-btn" disabled={!videoUrl || duration <= 0} onClick={splitAtPlayhead}>
-                Tách tại {fmtTimecode(time)} (Ctrl+B)
-              </button>
-              <button
-                className="mini-btn danger"
-                disabled={!selRange}
-                onClick={deleteSelectedSegment}
-              >
-                Xóa đoạn đã chọn
-              </button>
-            </div>
-            {selRange && (
-              <p className="hint-text">
-                Đang chọn {fmtTimecode(selRange.start)}–{fmtTimecode(selRange.end)} (
-                {(selRange.end - selRange.start).toFixed(1)}s)
-              </p>
-            )}
-            {cutRanges.length === 0 && <p className="hint-text">Chưa xóa đoạn nào.</p>}
-            {[...cutRanges]
-              .sort((a, b) => a.start - b.start)
-              .map((c) => (
-                <div key={c.id} className="text-card">
-                  <div className="text-row static">
-                    <span className="text-row-pill">Đã xóa {fmtTimecode(c.start)}–{fmtTimecode(c.end)}</span>
-                    <span className="text-row-time">{(c.end - c.start).toFixed(1)}s</span>
-                    <button
-                      className="mini-btn"
-                      title="Khôi phục đoạn này"
-                      onClick={() => setCutRanges((prev) => prev.filter((x) => x.id !== c.id))}
-                    >
-                      Khôi phục
-                    </button>
-                  </div>
-                </div>
-              ))}
-            {duration > 0 && (
-              <p className="hint-text">Thời lượng bản xuất: {outDuration.toFixed(1)}s</p>
-            )}
-          </div>
-
-          <div className="insp-section">
-            <div className="insp-title">Tốc độ</div>
-            <SliderRow
-              label="Tốc độ toàn cục"
-              valueText={`${globalSpeed}×`}
-              min={0.5}
-              max={4}
-              step={0.05}
-              value={globalSpeed}
-              onChange={(v) => setGlobalSpeed(clampSpeed(Math.round(v * 100) / 100))}
-            />
-            <div className="seg-grid cols-4">
-              {SPEED_PRESETS.map((v) => (
-                <button
-                  key={v}
-                  className={"seg-btn" + (Math.abs(globalSpeed - v) < 0.001 ? " on" : "")}
-                  onClick={() => setGlobalSpeed(v)}
-                >
-                  {v}×
-                </button>
-              ))}
-              <label className="speed-custom">
-                <input
-                  type="number" className="pro-input small" min={0.5} max={4} step={0.05}
-                  value={globalSpeed}
-                  title="Tốc độ toàn cục tùy chỉnh (0.5–4×)"
-                  onChange={(e) => setGlobalSpeed(clampSpeed(Number(e.target.value) || 1))}
-                />
-                ×
-              </label>
-            </div>
-            <p className="hint-text">
-              Chọn đoạn bằng I/O, Shift+kéo, hoặc bấm đoạn ở lane Cắt, rồi đặt
-              tốc độ riêng cho đoạn đó (ghi đè toàn cục). Đoạn mới thắng phần
-              chồng nhau với đoạn cũ.
-            </p>
-            {selRange ? (
-              <>
-                <p className="hint-text">
-                  Đang chọn {fmtTimecode(selRange.start)}–{fmtTimecode(selRange.end)} (
-                  {(selRange.end - selRange.start).toFixed(1)}s) — đặt tốc độ đoạn:
-                </p>
-                <div className="seg-grid cols-4">
-                  {[0.5, 1.5, 2, 4].map((v) => (
-                    <button key={v} className="seg-btn" onClick={() => applySpeedToSelection(v)}>
-                      {v}×
-                    </button>
-                  ))}
-                </div>
-              </>
-            ) : (
-              <p className="hint-text">Chưa chọn đoạn nào cho tốc độ riêng.</p>
-            )}
-            {speedSegments.length === 0 && <p className="hint-text">Chưa có đoạn tốc độ riêng.</p>}
-            {[...speedSegments]
-              .sort((a, b) => a.start - b.start)
-              .map((o) => {
-                const expanded = selectedSpeedId === o.id;
-                return (
-                  <div key={o.id} className={"text-card" + (expanded ? " on" : "")}>
-                    <button
-                      className="text-row"
-                      title={expanded ? "Bấm để thu gọn" : "Bấm để sửa đoạn tốc độ này"}
-                      onClick={() => {
-                        if (expanded) setSelectedSpeedId(null);
-                        else {
-                          setSelectedSpeedId(o.id);
-                          setSelRange({ start: o.start, end: o.end });
-                          seekTo(o.start);
-                        }
-                      }}
-                    >
-                      <span className="text-row-pill">{o.speed}×</span>
-                      <span className="text-row-time">
-                        {fmtTimecode(o.start)}–{fmtTimecode(o.end)}
-                      </span>
-                      <svg
-                        className={"text-row-chev" + (expanded ? " open" : "")}
-                        width="12" height="12" viewBox="0 0 24 24" fill="none"
-                        stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"
-                      >
-                        <polyline points="6 9 12 15 18 9" />
-                      </svg>
-                    </button>
-                    {expanded && (
-                      <div className="text-detail">
-                        <div className="text-times">
-                          <label>
-                            Từ (s)
-                            <input
-                              type="number" className="pro-input small" min={0} step={0.1}
-                              value={Number(o.start.toFixed(1))}
-                              onChange={(e) => patchSpeedSegment(o.id, { start: Math.max(0, Number(e.target.value) || 0) })}
-                            />
-                          </label>
-                          <label>
-                            Đến (s)
-                            <input
-                              type="number" className="pro-input small" min={0} step={0.1}
-                              value={Number(o.end.toFixed(1))}
-                              onChange={(e) => patchSpeedSegment(o.id, { end: Math.max(o.start + 0.1, Number(e.target.value) || 0) })}
-                            />
-                          </label>
-                          <label>
-                            Tốc độ (×)
-                            <input
-                              type="number" className="pro-input small" min={0.5} max={4} step={0.05}
-                              value={o.speed}
-                              onChange={(e) => patchSpeedSegment(o.id, { speed: clampSpeed(Number(e.target.value) || 1) })}
-                            />
-                          </label>
-                        </div>
-                        <div className="seg-grid cols-4">
-                          {[0.5, 1.5, 2, 4].map((v) => (
-                            <button
-                              key={v}
-                              className={"seg-btn" + (Math.abs(o.speed - v) < 0.001 ? " on" : "")}
-                              onClick={() => patchSpeedSegment(o.id, { speed: v })}
-                            >
-                              {v}×
-                            </button>
-                          ))}
-                        </div>
-                        <button
-                          className="mini-btn danger"
-                          onClick={() => {
-                            setSpeedSegments((prev) => prev.filter((x) => x.id !== o.id));
-                            setSelectedSpeedId(null);
-                          }}
-                        >
-                          Xóa đoạn tốc độ
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            {duration > 0 && (
-              <p className="hint-text">Thời lượng bản xuất: {outDuration.toFixed(1)}s</p>
-            )}
-          </div>
-
-          <div className="insp-section">
-            <div className="insp-title">Vùng mờ dữ liệu nhạy cảm</div>
-            <button className="mini-btn" disabled={!videoUrl} onClick={addBlurRegion}>
-              + Thêm vùng mờ tại {fmtTimecode(time)}
-            </button>
-            {blurRegions.length === 0 && (
-              <p className="hint-text">Che mật khẩu/dữ liệu thật: thêm vùng rồi kéo đúng chỗ trên khung hình.</p>
-            )}
-            {[...blurRegions]
-              .sort((a, b) => a.start - b.start)
-              .map((o) => {
-                const expanded = selectedBlurId === o.id;
-                return (
-                  <div key={o.id} className={"text-card" + (expanded ? " on" : "")}>
-                    <button
-                      className="text-row"
-                      onClick={() => {
-                        if (expanded) setSelectedBlurId(null);
-                        else {
-                          setSelectedBlurId(o.id);
-                          seekTo(o.start);
-                        }
-                      }}
-                    >
-                      <span className="text-row-pill">
-                        {o.mode === "pixelate" ? "Pixelate" : "Blur"} · {Math.round(o.strength)}
-                      </span>
-                      <span className="text-row-time">
-                        {fmtTimecode(o.start)}–{fmtTimecode(o.end)}
-                      </span>
-                      <svg
-                        className={"text-row-chev" + (expanded ? " open" : "")}
-                        width="12" height="12" viewBox="0 0 24 24" fill="none"
-                        stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"
-                      >
-                        <polyline points="6 9 12 15 18 9" />
-                      </svg>
-                    </button>
-                    {expanded && (
-                      <div className="text-detail">
-                        <div className="text-times">
-                          <label>
-                            Từ (s)
-                            <input
-                              type="number" className="pro-input small" min={0} step={0.1}
-                              value={Number(o.start.toFixed(1))}
-                              onChange={(e) => patchBlur(o.id, { start: Math.max(0, Number(e.target.value) || 0) })}
-                            />
-                          </label>
-                          <label>
-                            Đến (s)
-                            <input
-                              type="number" className="pro-input small" min={0} step={0.1}
-                              value={Number(o.end.toFixed(1))}
-                              onChange={(e) => patchBlur(o.id, { end: Math.max(o.start + 0.1, Number(e.target.value) || 0) })}
-                            />
-                          </label>
-                        </div>
-                        <div className="seg-grid cols-2">
-                          <button
-                            className={"seg-btn" + (o.mode === "blur" ? " on" : "")}
-                            onClick={() => patchBlur(o.id, { mode: "blur" })}
-                          >
-                            Blur
-                          </button>
-                          <button
-                            className={"seg-btn" + (o.mode === "pixelate" ? " on" : "")}
-                            onClick={() => patchBlur(o.id, { mode: "pixelate" })}
-                          >
-                            Pixelate
-                          </button>
-                        </div>
-                        <SliderRow
-                          label="Cường độ mờ"
-                          valueText={String(Math.round(o.strength))}
-                          min={2} max={40} step={1}
-                          value={o.strength}
-                          onChange={(v) => patchBlur(o.id, { strength: v })}
-                        />
-                        <button
-                          className="mini-btn danger"
-                          onClick={() => {
-                            setBlurRegions((prev) => prev.filter((x) => x.id !== o.id));
-                            setSelectedBlurId(null);
-                          }}
-                        >
-                          Xóa vùng mờ
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-          </div>
-
-          <div className="insp-section">
-            <div className="insp-title">Phím tắt trên video</div>
-            <label className="check-row">
-              <input
-                type="checkbox"
-                checked={keystrokesEnabled}
-                onChange={(e) => setKeystrokesEnabled(e.target.checked)}
-              />
-              <span>Ghi + hiện tổ hợp phím tắt (Ctrl/Alt)</span>
-            </label>
-            <p className="hint-text">
-              Chỉ ghi tổ hợp có Ctrl/Alt khi quay (Windows), không ghi phím gõ thường.
-              {keyEventCount > 0 ? ` Bản ghi này có ${keyEventCount} tổ hợp.` : ""}
-            </p>
-            {keystrokesEnabled && (
-              <SliderRow
-                label="Cỡ keycap"
-                valueText={`${Math.round(keystrokeSize)}px`}
-                min={18} max={56} step={2}
-                value={keystrokeSize}
-                onChange={setKeystrokeSize}
-              />
-            )}
-          </div>
-
-          <div className="insp-section">
-            <div className="insp-title">Chữ theo thời điểm</div>
-            <button className="mini-btn" disabled={!videoUrl} onClick={addTextOverlay}>
-              + Thêm chữ tại {fmtTimecode(time)} (phím T)
-            </button>
-            {textOverlays.length === 0 && (
-              <p className="hint-text">Chưa có đoạn chữ nào. Thêm chữ rồi chỉnh mốc bắt đầu/kết thúc, vị trí, cỡ và màu.</p>
-            )}
-            {textOverlays.length > 0 && (
-              <p className="hint-text">Kéo chữ trực tiếp trên khung hình để đổi vị trí.</p>
-            )}
-            {[...textOverlays]
-              .sort((a, b) => a.start - b.start)
-              .map((o) => {
-                const expanded = selectedTextId === o.id;
-                return (
-                  <div key={o.id} className={"text-card" + (expanded ? " on" : "")}>
-                    <button
-                      className="text-row"
-                      title={expanded ? "Bấm để thu gọn" : "Bấm để sửa đoạn chữ này"}
-                      onClick={() => {
-                        if (expanded) {
-                          setSelectedTextId(null);
-                        } else {
-                          setSelectedTextId(o.id);
-                          seekTo(o.start);
-                        }
-                      }}
-                    >
-                      <span
-                        className="text-row-pill"
-                        style={{
-                          color: o.color,
-                          fontWeight: o.bold ? 700 : 400,
-                          fontStyle: o.italic ? "italic" : "normal",
-                          background: o.bgEnabled ? hexToRgba(o.bgColor, 0.45) : "transparent",
-                          borderRadius: `${o.bgRadius}em`,
-                        }}
-                      >
-                        {o.text.trim() || "(chữ trống)"}
-                      </span>
-                      <span className="text-row-time">
-                        {fmtTimecode(o.start)}–{fmtTimecode(o.end)}
-                      </span>
-                      <svg
-                        className={"text-row-chev" + (expanded ? " open" : "")}
-                        width="12" height="12" viewBox="0 0 24 24" fill="none"
-                        stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"
-                      >
-                        <polyline points="6 9 12 15 18 9" />
-                      </svg>
-                    </button>
-                    {expanded && (
-                      <div className="text-detail">
-                        <div className="text-card-head">
-                          <input
-                            className="pro-input"
-                            value={o.text}
-                            placeholder="Nội dung chữ"
-                            onChange={(e) => patchText(o.id, { text: e.target.value })}
-                          />
-                          <button
-                            className="mini-btn danger"
-                            title="Xóa đoạn chữ này"
-                            onClick={() => {
-                              setTextOverlays((prev) => prev.filter((x) => x.id !== o.id));
-                              setSelectedTextId(null);
-                            }}
-                          >
-                            Xóa
-                          </button>
-                        </div>
-                        <div className="text-times">
-                          <label>
-                            Từ (s)
-                            <input
-                              type="number"
-                              className="pro-input small"
-                              min={0}
-                              step={0.1}
-                              value={Number(o.start.toFixed(1))}
-                              onChange={(e) => patchText(o.id, { start: Math.max(0, Number(e.target.value) || 0) })}
-                            />
-                          </label>
-                          <label>
-                            Đến (s)
-                            <input
-                              type="number"
-                              className="pro-input small"
-                              min={0}
-                              step={0.1}
-                              value={Number(o.end.toFixed(1))}
-                              onChange={(e) => patchText(o.id, { end: Math.max(o.start + 0.1, Number(e.target.value) || 0) })}
-                            />
-                          </label>
-                          <label>
-                            Màu chữ
-                            <input
-                              type="color"
-                              className="color-input"
-                              value={o.color}
-                              onChange={(e) => patchText(o.id, { color: e.target.value })}
-                            />
-                          </label>
-                        </div>
-                        <div className="text-style-row">
-                          <button
-                            className={"style-toggle" + (o.bold ? " on" : "")}
-                            title="Chữ đậm"
-                            onClick={() => patchText(o.id, { bold: !o.bold })}
-                          >
-                            <b>B</b>
-                          </button>
-                          <button
-                            className={"style-toggle" + (o.italic ? " on" : "")}
-                            title="Chữ nghiêng"
-                            onClick={() => patchText(o.id, { italic: !o.italic })}
-                          >
-                            <i>I</i>
-                          </button>
-                          <label className="check-row compact">
-                            <input
-                              type="checkbox"
-                              checked={o.bgEnabled}
-                              onChange={(e) => patchText(o.id, { bgEnabled: e.target.checked })}
-                            />
-                            <span>Nền chữ</span>
-                          </label>
-                          {o.bgEnabled && (
-                            <input
-                              type="color"
-                              className="color-input"
-                              title="Màu nền chữ"
-                              value={o.bgColor}
-                              onChange={(e) => patchText(o.id, { bgColor: e.target.value })}
-                            />
-                          )}
-                        </div>
-                        {o.bgEnabled && (
-                          <SliderRow label="Bo góc nền" valueText={`${o.bgRadius.toFixed(2)}em`} min={0} max={0.8} step={0.05} value={o.bgRadius} onChange={(v) => patchText(o.id, { bgRadius: v })} />
-                        )}
-                        <SliderRow label="Cỡ chữ" valueText={`${Math.round(o.size)}px`} min={16} max={72} step={2} value={o.size} onChange={(v) => patchText(o.id, { size: v })} />
-                        <SliderRow label="Vị trí ngang" valueText={`${Math.round(o.x * 100)}%`} min={0} max={1} step={0.01} value={o.x} onChange={(v) => patchText(o.id, { x: v })} />
-                        <SliderRow label="Vị trí dọc" valueText={`${Math.round(o.y * 100)}%`} min={0} max={1} step={0.01} value={o.y} onChange={(v) => patchText(o.id, { y: v })} />
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-          </div>
-
-          <div className="insp-section">
-            <div className="insp-title">Ảnh/video chèn</div>
-            <button className="mini-btn" disabled={!videoUrl} onClick={() => void addMediaOverlay()}>
-              + Chèn ảnh/video tại {fmtTimecode(time)}
-            </button>
-            {mediaOverlays.length === 0 && (
-              <p className="hint-text">
-                Chưa có ảnh/video chèn nào. Chèn logo, ảnh minh họa hoặc video phụ, rồi kéo trực
-                tiếp trên khung hình để đặt vị trí, kéo góc để đổi cỡ.
-              </p>
-            )}
-            {missingMediaIds.length > 0 && (
-              <p className="hint-text media-missing-note">
-                {missingMediaIds.length} file không còn ở đường dẫn cũ — mở từng mục và bấm
-                "Chọn lại file".
-              </p>
-            )}
-            {mediaOverlays
-              .map((o, layerIdx) => ({ o, layerIdx }))
-              .sort((a, b) => a.o.start - b.o.start || a.layerIdx - b.layerIdx)
-              .map(({ o, layerIdx }) => {
-                const expanded = selectedMediaId === o.id;
-                const missing = missingMediaIds.includes(o.id);
-                return (
-                  <div key={o.id} className={"text-card" + (expanded ? " on" : "")}>
-                    <button
-                      className="text-row"
-                      title={expanded ? "Bấm để thu gọn" : "Bấm để sửa mục chèn này"}
-                      onClick={() => {
-                        if (expanded) {
-                          setSelectedMediaId(null);
-                        } else {
-                          setSelectedMediaId(o.id);
-                          seekTo(o.start);
-                        }
-                      }}
-                    >
-                      <span className="media-row-kind">{o.kind === "video" ? "VIDEO" : "ẢNH"}</span>
-                      <span className="text-row-pill media-row-name">
-                        {o.name}
-                        {missing ? " · thiếu file" : ""}
-                      </span>
-                      <span className="text-row-time">
-                        {fmtTimecode(o.start)}–{fmtTimecode(o.end)}
-                      </span>
-                      <svg
-                        className={"text-row-chev" + (expanded ? " open" : "")}
-                        width="12" height="12" viewBox="0 0 24 24" fill="none"
-                        stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"
-                      >
-                        <polyline points="6 9 12 15 18 9" />
-                      </svg>
-                    </button>
-                    {expanded && (
-                      <div className="text-detail">
-                        <div className="text-times">
-                          <label>
-                            Từ (s)
-                            <input
-                              type="number"
-                              className="pro-input small"
-                              min={0}
-                              step={0.1}
-                              value={Number(o.start.toFixed(1))}
-                              onChange={(e) =>
-                                patchMedia(o.id, { start: Math.max(0, Number(e.target.value) || 0) })
-                              }
-                            />
-                          </label>
-                          <label>
-                            Đến (s)
-                            <input
-                              type="number"
-                              className="pro-input small"
-                              min={0}
-                              step={0.1}
-                              value={Number(o.end.toFixed(1))}
-                              onChange={(e) =>
-                                patchMedia(o.id, {
-                                  end: Math.max(o.start + 0.1, Number(e.target.value) || 0),
-                                })
-                              }
-                            />
-                          </label>
-                        </div>
-                        <SliderRow
-                          label="Độ mờ"
-                          valueText={`${Math.round(o.opacity * 100)}%`}
-                          min={0.05}
-                          max={1}
-                          step={0.01}
-                          value={o.opacity}
-                          onChange={(v) => patchMedia(o.id, { opacity: v })}
-                        />
-                        <SliderRow
-                          label="Bo góc"
-                          valueText={`${Math.round(o.radius)}px`}
-                          min={0}
-                          max={64}
-                          step={1}
-                          value={o.radius}
-                          onChange={(v) => patchMedia(o.id, { radius: v })}
-                        />
-                        <div className="media-toggle-row">
-                          <label className="check-row compact">
-                            <input
-                              type="checkbox"
-                              checked={o.shadow}
-                              onChange={(e) => patchMedia(o.id, { shadow: e.target.checked })}
-                            />
-                            <span>Đổ bóng</span>
-                          </label>
-                          {o.kind === "video" && (
-                            <>
-                              <label className="check-row compact">
-                                <input
-                                  type="checkbox"
-                                  checked={o.muted}
-                                  onChange={(e) => patchMedia(o.id, { muted: e.target.checked })}
-                                />
-                                <span>Tắt tiếng</span>
-                              </label>
-                              <label className="check-row compact">
-                                <input
-                                  type="checkbox"
-                                  checked={o.loop}
-                                  onChange={(e) => patchMedia(o.id, { loop: e.target.checked })}
-                                />
-                                <span>Lặp</span>
-                              </label>
-                            </>
-                          )}
-                        </div>
-                        {o.kind === "video" && (
-                          <>
-                            <SliderRow
-                              label="Âm lượng"
-                              valueText={`${Math.round(o.volume * 100)}%`}
-                              min={0}
-                              max={1}
-                              step={0.01}
-                              value={o.volume}
-                              onChange={(v) => patchMedia(o.id, { volume: v })}
-                            />
-                            <div className="text-times">
-                              <label>
-                                Cắt đầu video phụ (s)
-                                <input
-                                  type="number"
-                                  className="pro-input small"
-                                  min={0}
-                                  step={0.1}
-                                  value={Number(o.trimStart.toFixed(1))}
-                                  onChange={(e) =>
-                                    patchMedia(o.id, {
-                                      trimStart: Math.max(0, Number(e.target.value) || 0),
-                                    })
-                                  }
-                                />
-                              </label>
-                            </div>
-                          </>
-                        )}
-                        <div className="media-actions">
-                          <button
-                            className="mini-btn"
-                            title="Đưa lên lớp trên"
-                            disabled={layerIdx >= mediaOverlays.length - 1}
-                            onClick={() => moveMediaLayer(o.id, 1)}
-                          >
-                            Lớp ↑
-                          </button>
-                          <button
-                            className="mini-btn"
-                            title="Đưa xuống lớp dưới"
-                            disabled={layerIdx <= 0}
-                            onClick={() => moveMediaLayer(o.id, -1)}
-                          >
-                            Lớp ↓
-                          </button>
-                          <button className="mini-btn" onClick={() => duplicateMedia(o)}>
-                            Nhân đôi
-                          </button>
-                          <button
-                            className="mini-btn"
-                            title={o.path}
-                            onClick={() => void relocateMedia(o)}
-                          >
-                            Chọn lại file
-                          </button>
-                          <button
-                            className="mini-btn danger"
-                            onClick={() => {
-                              setMediaOverlays((prev) => prev.filter((x) => x.id !== o.id));
-                              setMissingMediaIds((prev) => prev.filter((id) => id !== o.id));
-                              setSelectedMediaId(null);
-                            }}
-                          >
-                            Xóa
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-          </div>
-
-          <div className="insp-section">
-            <div className="insp-title">Khung hình & Xuất tệp</div>
-            <div className="ctrl-row">
-              <div className="ctrl-head">
-                <span>Preset xuất</span>
-                <span className="ctrl-val">
-                  {EXPORT_PRESETS.find(
-                    (p) =>
-                      p.id === exportPresetId &&
-                      p.aspect === exportAspect &&
-                      p.format === exportFormat &&
-                      p.fps === exportFps &&
-                      p.compression === compression
-                  )?.name ?? "Tùy chỉnh"}
-                </span>
-              </div>
-              <div className="seg-grid cols-2">
-                {EXPORT_PRESETS.map((preset) => {
-                  const active =
-                    exportPresetId === preset.id &&
-                    exportAspect === preset.aspect &&
-                    exportFormat === preset.format &&
-                    exportFps === preset.fps &&
-                    compression === preset.compression;
-                  return (
-                    <button
-                      key={preset.id}
-                      className={"seg-btn" + (active ? " on" : "")}
-                      title={`${preset.aspect === "original" ? "Tỉ lệ gốc" : preset.aspect} · ${preset.format.toUpperCase()} · ${preset.fps}fps`}
-                      onClick={() => applyExportPreset(preset)}
-                    >
-                      {preset.name}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-            <div className="ctrl-row">
-              <div className="ctrl-head">
-                <span>Tỉ lệ khung xuất</span>
-                <span className="ctrl-val">
-                  {exportAspect === "original" ? "Gốc" : exportAspect}
-                </span>
-              </div>
-              <div className="seg-grid cols-4">
-                {ASPECT_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.id}
-                    className={"seg-btn" + (exportAspect === opt.id ? " on" : "")}
-                    onClick={() => setExportAspect(opt.id)}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <div className="ctrl-row">
-              <div className="ctrl-head">
-                <span>Định dạng xuất</span>
-                <span className="ctrl-val">
-                  {exportFormat === "gif" ? `GIF · ${Math.min(exportFps, 30)}fps` : `MP4 · ${exportFps}fps`}
-                </span>
-              </div>
-              <div className="seg-grid cols-2">
-                <button
-                  className={"seg-btn" + (exportFormat === "mp4" ? " on" : "")}
-                  onClick={() => setExportFormat("mp4")}
-                >
-                  MP4 (Video)
-                </button>
-                <button
-                  className={"seg-btn" + (exportFormat === "gif" ? " on" : "")}
-                  onClick={() => setExportFormat("gif")}
-                >
-                  GIF (Ảnh động)
-                </button>
-              </div>
-            </div>
-            <div className="ctrl-row">
-              <div className="ctrl-head">
-                <span>FPS xuất</span>
-                <span className="ctrl-val">{exportFps}fps{exportFormat === "gif" && exportFps > 30 ? " (GIF tối đa 30)" : ""}</span>
-              </div>
-              <div className="seg-grid cols-4">
-                {[15, 24, 30, 60].map((f) => (
-                  <button
-                    key={f}
-                    className={"seg-btn" + (exportFps === f ? " on" : "")}
-                    onClick={() => setExportFps(f)}
-                  >
-                    {f}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <div className="ctrl-row">
-              <div className="ctrl-head">
-                <span>Nén / chất lượng</span>
-                <span className="ctrl-val">{COMPRESSIONS.find((c) => c.id === compression)?.hint}</span>
-              </div>
-              <div className="seg-grid cols-2" style={{ gridTemplateColumns: "repeat(4, 1fr)" }}>
-                {COMPRESSIONS.map((c) => (
-                  <button
-                    key={c.id}
-                    className={"seg-btn" + (compression === c.id ? " on" : "")}
-                    onClick={() => setCompression(c.id)}
-                  >
-                    {c.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <div className="ctrl-row">
-              <div className="ctrl-head">
-                <span>Độ phân giải xuất</span>
-                <span className="ctrl-val">
-                  {exportResolution === "source"
-                    ? "Gốc theo nguồn (trần 2560)"
-                    : `${exportResolution}p${exportFormat === "gif" ? " · GIF tối đa 720p" : ""}`}
-                </span>
-              </div>
-              <div className="seg-grid cols-4">
+            <aside className="inspector">
+              <div className="insp-tabs" role="tablist">
                 {(
                   [
-                    ["720", "720p"],
-                    ["1080", "1080p"],
-                    ["1440", "1440p"],
-                    ["source", "Gốc"],
-                  ] as [ExportResolution, string][]
+                    ["overview", "Tổng quan"],
+                    ["camera", "Camera"],
+                    ["cursor", "Con trỏ"],
+                    ["export", "Xuất"],
+                  ] as const
                 ).map(([id, label]) => (
                   <button
                     key={id}
-                    className={"seg-btn" + (exportResolution === id ? " on" : "")}
-                    title={
-                      id === "source"
-                        ? "Giữ nguyên độ phân giải màn hình nguồn (trần cạnh dài 2560)"
-                        : `Xuất ${label} (không phóng to quá nguồn)`
-                    }
-                    onClick={() => {
-                      setExportResolution(id);
-                      try {
-                        localStorage.setItem("ssr.exportResolution", id);
-                      } catch { /* bỏ qua */ }
-                    }}
+                    role="tab"
+                    aria-selected={!showRightContext && rightTab === id}
+                    className={"insp-tab" + (!showRightContext && rightTab === id ? " on" : "")}
+                    onClick={() => openRightTab(id)}
                   >
                     {label}
                   </button>
                 ))}
               </div>
-            </div>
-            <div className="ctrl-row">
-              <button
-                className="mini-btn"
-                onClick={() => setShowAdvanced((v) => !v)}
-                title="Tùy biến nâng cao: CRF, FPS tự chọn, bóng đổ"
-              >
-                {showAdvanced ? "▾" : "▸"} Nâng cao
-              </button>
-              {showAdvanced && (
-                <div className="advanced-box">
-                  {compression === "custom" && (
-                    <SliderRow
-                      label="CRF (thấp = nét, file lớn)"
-                      valueText={String(crfValue)}
-                      min={14} max={34} step={1}
-                      value={crfValue}
-                      onChange={setCrfValue}
-                    />
-                  )}
-                  {compression !== "custom" && (
-                    <p className="hint-text">Chọn nén "Tùy chỉnh" để chỉnh CRF.</p>
-                  )}
-                  <div className="text-times">
-                    <label>
-                      FPS tự chọn
-                      <input
-                        type="number" className="pro-input small" min={10} max={60} step={1}
-                        value={exportFps}
-                        onChange={(e) =>
-                          setExportFps(Math.min(60, Math.max(10, Number(e.target.value) || 30)))
-                        }
-                      />
-                    </label>
-                  </div>
-                  <div className="ctrl-head">
-                    <span>Codec H.264 · Encoder preset</span>
-                    <span className="ctrl-val">{encoderPreset}</span>
-                  </div>
-                  <div className="seg-grid" style={{ gridTemplateColumns: "repeat(5, 1fr)" }}>
-                    {["superfast", "veryfast", "fast", "medium", "slow"].map((id) => (
+
+              <div className="panel-scroll">
+                {showRightContext ? (
+                  <div className="insp-section context-panel">
+                    <div className="context-head">
+                      <div className="context-title">
+                        <span className={"context-badge " + activeContextKind}>
+                          {activeContextKind === "text"
+                            ? "CHỮ"
+                            : activeContextKind === "media"
+                            ? selectedMediaEntry?.o.kind === "video"
+                              ? "VIDEO"
+                              : "ẢNH"
+                            : activeContextKind === "blur"
+                            ? "VÙNG MỜ"
+                            : activeContextKind === "speed"
+                            ? "TỐC ĐỘ"
+                            : activeContextKind === "click"
+                            ? "CLICK"
+                            : "ĐOẠN CHỌN"}
+                        </span>
+                        <b className="truncate">{activeContextLabel}</b>
+                      </div>
                       <button
-                        key={id}
-                        className={"seg-btn" + (encoderPreset === id ? " on" : "")}
-                        title="Chậm hơn = nén tốt hơn, xuất lâu hơn"
-                        onClick={() => setEncoderPreset(id)}
+                        className="mini-btn"
+                        title="Đóng chỉnh sửa đối tượng và quay lại tab"
+                        onClick={() => {
+                          clearObjectSelection();
+                          setSelRange(null);
+                        }}
                       >
-                        {id}
+                        Xong
                       </button>
-                    ))}
+                    </div>
+
+                    {activeContextKind === "text" && selectedText && renderTextDetail(selectedText)}
+                    {activeContextKind === "media" &&
+                      selectedMediaEntry &&
+                      renderMediaDetail(selectedMediaEntry.o, selectedMediaEntry.layerIdx)}
+                    {activeContextKind === "blur" && selectedBlur && renderBlurDetail(selectedBlur)}
+                    {activeContextKind === "speed" &&
+                      selectedSpeed &&
+                      renderSpeedDetail(selectedSpeed)}
+
+                    {activeContextKind === "click" && selectedClick && (
+                      <div className="text-detail">
+                        <div className="spec-row">
+                          <span>Thời điểm</span>
+                          <b>{fmtTimecode(selectedClick.t / 1000)}</b>
+                        </div>
+                        <div className="spec-row">
+                          <span>Vị trí</span>
+                          <b>
+                            {Math.round(selectedClick.x * 100)}% × {Math.round(selectedClick.y * 100)}%
+                          </b>
+                        </div>
+                        <div className="media-actions" style={{ marginTop: 4 }}>
+                          <button className="mini-btn" onClick={() => openRightTab("camera")}>
+                            Chỉnh Camera & Zoom
+                          </button>
+                          <button className="mini-btn danger" onClick={deleteSelectedClick}>
+                            Xóa mốc click
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {activeContextKind === "range" && selRange && (
+                      <div className="text-detail">
+                        <div className="spec-row">
+                          <span>Khoảng chọn</span>
+                          <b>
+                            {fmtTimecode(selRange.start)} – {fmtTimecode(selRange.end)} (
+                            {(selRange.end - selRange.start).toFixed(1)}s)
+                          </b>
+                        </div>
+                        <div className="ctrl-row" style={{ marginTop: 6 }}>
+                          <div className="ctrl-head">
+                            <span>Đặt tốc độ riêng cho đoạn</span>
+                          </div>
+                          <div className="seg-grid cols-4">
+                            {[0.5, 1.5, 2, 4].map((v) => (
+                              <button
+                                key={v}
+                                className="seg-btn"
+                                onClick={() => applySpeedToSelection(v)}
+                              >
+                                {v}×
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                        <div className="media-actions" style={{ marginTop: 4 }}>
+                          <button className="mini-btn danger" onClick={deleteSelectedSegment}>
+                            Xóa đoạn (ripple)
+                          </button>
+                          <button className="mini-btn" onClick={() => setSelRange(null)}>
+                            Bỏ chọn
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
-                  <div className="seg-grid cols-2">
-                    <button
-                      className={"seg-btn" + (rateMode === "crf" ? " on" : "")}
-                      onClick={() => setRateMode("crf")}
-                    >
-                      Theo CRF
-                    </button>
-                    <button
-                      className={"seg-btn" + (rateMode === "bitrate" ? " on" : "")}
-                      onClick={() => setRateMode("bitrate")}
-                    >
-                      Bitrate đích
-                    </button>
-                  </div>
-                  {rateMode === "bitrate" && (
-                    <SliderRow
-                      label="Bitrate đích"
-                      valueText={`${bitrateMbps.toFixed(0)} Mbps`}
-                      min={2} max={50} step={1}
-                      value={bitrateMbps}
-                      onChange={setBitrateMbps}
-                    />
-                  )}
-                  {duration > 0 && exportFormat === "mp4" && (
-                    <p className="hint-text">
-                      Ước lượng dung lượng:{" "}
-                      {rateMode === "bitrate"
-                        ? `~${(((bitrateMbps + 0.192) * outDuration) / 8).toFixed(1)} MB`
-                        : `~${(
-                            (Math.pow(2, (23 - (compression === "custom" ? crfValue : compression === "quality" ? 17 : compression === "light" ? 28 : 23)) / 6) *
-                              (exportResolution === "720" ? 4 : exportResolution === "1440" ? 18 : 9) *
-                              (exportFps / 30) *
-                              outDuration) /
-                            8
-                          ).toFixed(1)} MB (ước lượng theo CRF)`}
-                    </p>
-                  )}
-                  <label className="check-row">
-                    <input
-                      type="checkbox"
-                      checked={shadowEnabled}
-                      onChange={(e) => setShadowEnabled(e.target.checked)}
-                    />
-                    <span>Bóng đổ khung màn hình</span>
-                  </label>
-                  {shadowEnabled && (
-                    <SliderRow
-                      label="Cường độ bóng"
-                      valueText={`${Math.round(shadowStrength * 100)}%`}
-                      min={0} max={1} step={0.02}
-                      value={shadowStrength}
-                      onChange={setShadowStrength}
-                    />
-                  )}
-                </div>
-              )}
-            </div>
-            {exportProgress !== null && (
-              <div className="ctrl-row">
-                <div className="ctrl-head">
-                  <span>Tiến trình xuất</span>
-                  <span className="ctrl-val">{Math.round(exportProgress)}%</span>
-                </div>
-                <div className="export-progress big">
-                  <div style={{ width: `${exportProgress}%` }} />
-                </div>
-                {busy && (
-                  <button className="mini-btn danger" onClick={cancelExport} style={{ marginTop: 8 }}>
-                    Hủy xuất
-                  </button>
+                ) : (
+                  <>
+                    {activeContextKind !== null && !objectsPanelOpen && (
+                      <div className="context-banner">
+                        <span className="truncate">Đang chọn: {activeContextLabel}</span>
+                        <button
+                          className="mini-btn"
+                          onClick={() => setRightContextDismissed(false)}
+                        >
+                          Sửa
+                        </button>
+                      </div>
+                    )}
+
+                    {rightTab === "overview" && (
+                      <>
+                        <div className="insp-section">
+                          <div className="insp-title">Tóm tắt dự án</div>
+                          <div className="summary-card">
+                            <div className="spec-row">
+                              <span>Dự án</span>
+                              <b className="truncate" title={projectPath ?? projectName}>
+                                {projectName}
+                                {projectDirty ? " ●" : ""}
+                              </b>
+                            </div>
+                            <div className="spec-row">
+                              <span>Thời lượng xuất</span>
+                              <b>
+                                {duration > 0
+                                  ? cutRanges.length > 0 || hasSpeed || isTrimmed
+                                    ? `${outDuration.toFixed(1)}s (gốc ${duration.toFixed(1)}s)`
+                                    : `${duration.toFixed(1)}s`
+                                  : "Chưa nạp video"}
+                              </b>
+                            </div>
+                            <div className="spec-row">
+                              <span>Định dạng & tỉ lệ</span>
+                              <b>
+                                {exportFormat.toUpperCase()}{" "}
+                                {exportResolution === "source" ? "Gốc" : `${exportResolution}p`} ·{" "}
+                                {exportFormat === "gif" ? Math.min(exportFps, 30) : exportFps}fps ·{" "}
+                                {exportAspect === "original" ? "Gốc" : exportAspect}
+                              </b>
+                            </div>
+                            <div className="spec-row">
+                              <span>Âm thanh</span>
+                              <b>{exportFormat === "gif" ? "Không (GIF)" : "Giữ nguyên (AAC)"}</b>
+                            </div>
+                            <div className="spec-row">
+                              <span>Nội dung</span>
+                              <b>
+                                {activeClicks.length} click · {clusters.length} cụm · {totalObjects} lớp
+                              </b>
+                            </div>
+                          </div>
+                        </div>
+
+                        {exportProgress !== null && (
+                          <div className="insp-section">
+                            <div className="ctrl-head">
+                              <span>Tiến trình xuất</span>
+                              <span className="ctrl-val">{Math.round(exportProgress)}%</span>
+                            </div>
+                            <div className="export-progress big">
+                              <div style={{ width: `${exportProgress}%` }} />
+                            </div>
+                            {busy && (
+                              <button
+                                className="mini-btn danger"
+                                onClick={cancelExport}
+                                style={{ marginTop: 8 }}
+                              >
+                                Hủy xuất
+                              </button>
+                            )}
+                          </div>
+                        )}
+
+                        <div className="insp-section">
+                          <div className="insp-title">Tùy chỉnh nhanh</div>
+                          <div className="quick-links">
+                            <button
+                              className="quick-link"
+                              onClick={() => {
+                                setLeftTab("style");
+                                setLeftCollapsed(false);
+                              }}
+                            >
+                              <span
+                                className="quick-swatch"
+                                style={{
+                                  background: bgImagePath
+                                    ? `url(${convertFileSrc(bgImagePath)}) center / cover`
+                                    : bg,
+                                }}
+                              />
+                              <span className="quick-link-text">
+                                <b>Phong cách & Nền</b>
+                                <span>
+                                  {activeBgLabel} · lề {paddingPct}% · bo {borderRadius}px
+                                </span>
+                              </span>
+                              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                <polyline points="9 18 15 12 9 6" />
+                              </svg>
+                            </button>
+
+                            <button className="quick-link" onClick={() => openRightTab("camera")}>
+                              <span className="quick-link-text">
+                                <b>Camera & Zoom</b>
+                                <span>
+                                  {zoom.toFixed(2)}× · {anticipate ? `đón đầu ${zoomLead.toFixed(1)}s` : `vào ${zoomIn.toFixed(1)}s`}
+                                </span>
+                              </span>
+                              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                <polyline points="9 18 15 12 9 6" />
+                              </svg>
+                            </button>
+
+                            <button className="quick-link" onClick={() => openRightTab("cursor")}>
+                              <span className="quick-link-text">
+                                <b>Con trỏ & Highlight</b>
+                                <span>
+                                  {cursorStyleDef.label} · {Math.round(cursorSize * 100)}% ·{" "}
+                                  {highlight === 0 ? "tắt vòng" : `vòng ${highlight}px`}
+                                </span>
+                              </span>
+                              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                <polyline points="9 18 15 12 9 6" />
+                              </svg>
+                            </button>
+
+                            <button className="quick-link" onClick={() => openRightTab("export")}>
+                              <span className="quick-link-text">
+                                <b>Khung hình & Xuất tệp</b>
+                                <span>
+                                  {exportFormat.toUpperCase()} ·{" "}
+                                  {COMPRESSIONS.find((c) => c.id === compression)?.label} ·{" "}
+                                  {exportResolution === "source" ? "Gốc" : `${exportResolution}p`}
+                                </span>
+                              </span>
+                              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                <polyline points="9 18 15 12 9 6" />
+                              </svg>
+                            </button>
+                          </div>
+                        </div>
+                      </>
+                    )}
+
+                    {rightTab === "camera" && (
+                      <div className="insp-section">
+                        <div className="insp-title">Camera & Zoom</div>
+                        <SliderRow
+                          label="Độ sâu zoom"
+                          valueText={`${zoom.toFixed(2)}×`}
+                          min={1.2}
+                          max={2.6}
+                          step={0.05}
+                          value={zoom}
+                          onChange={setZoom}
+                        />
+                        <SliderRow
+                          label="Độ ổn định camera"
+                          valueText={`${Math.round(stability * 100)}% · an toàn ${Math.round((0.5 + 0.18 * stability) * 100)}%`}
+                          min={0}
+                          max={1}
+                          step={0.05}
+                          value={stability}
+                          onChange={setStability}
+                        />
+                        <label className="check-row">
+                          <input
+                            type="checkbox"
+                            checked={anticipate}
+                            onChange={(e) => setAnticipate(e.target.checked)}
+                          />
+                          <span>Zoom đón đầu trước click</span>
+                        </label>
+                        {anticipate ? (
+                          <SliderRow
+                            label="Đón đầu trước click"
+                            valueText={`${zoomLead.toFixed(2)}s`}
+                            min={0.3}
+                            max={1.5}
+                            step={0.05}
+                            value={zoomLead}
+                            onChange={setZoomLead}
+                          />
+                        ) : (
+                          <SliderRow
+                            label="Thời gian zoom vào"
+                            valueText={`${zoomIn.toFixed(2)}s`}
+                            min={0.4}
+                            max={1.8}
+                            step={0.05}
+                            value={zoomIn}
+                            onChange={setZoomIn}
+                          />
+                        )}
+                        <SliderRow
+                          label="Thời gian zoom ra"
+                          valueText={`${zoomOut.toFixed(2)}s`}
+                          min={0.5}
+                          max={2.4}
+                          step={0.05}
+                          value={zoomOut}
+                          onChange={setZoomOut}
+                        />
+                        <SliderRow
+                          label="Giữ sau cú click"
+                          valueText={`${hold.toFixed(1)}s`}
+                          min={0.6}
+                          max={3.5}
+                          step={0.1}
+                          value={hold}
+                          onChange={setHold}
+                        />
+                        <div className="summary-card" style={{ marginTop: 14 }}>
+                          <div className="spec-row">
+                            <span>Ổn định pan</span>
+                            <b>Dead zone · Hysteresis</b>
+                          </div>
+                          <div className="spec-row">
+                            <span>Phát hiện tự động</span>
+                            <b>
+                              {clusters.length} cụm từ {activeClicks.length} click
+                            </b>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {rightTab === "cursor" && (
+                      <div className="insp-section">
+                        <div className="insp-title">Con trỏ & Highlight</div>
+                        <SliderRow
+                          label="Làm mượt quỹ đạo chuột"
+                          valueText={`${Math.round(smoothing * 100)}%`}
+                          min={0}
+                          max={1}
+                          step={0.05}
+                          value={smoothing}
+                          onChange={setSmoothing}
+                        />
+                        <SliderRow
+                          label="Vòng highlight click"
+                          valueText={highlight === 0 ? "Tắt" : `${highlight}px`}
+                          min={0}
+                          max={110}
+                          step={2}
+                          value={highlight}
+                          onChange={setHighlight}
+                        />
+                        <div className="ctrl-row">
+                          <div className="ctrl-head">
+                            <span>Kiểu con trỏ</span>
+                            <span className="ctrl-val">{cursorStyleDef.label}</span>
+                          </div>
+                          <div className="seg-grid cols-4">
+                            {CURSOR_STYLES.map((s) => (
+                              <button
+                                key={s.id}
+                                className={"seg-btn" + (cursorStyle === s.id ? " on" : "")}
+                                onClick={() => setCursorStyle(s.id)}
+                              >
+                                {s.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                        <SliderRow
+                          label="Cỡ con trỏ"
+                          valueText={`${Math.round(cursorSize * 100)}%`}
+                          min={0.6}
+                          max={2}
+                          step={0.1}
+                          value={cursorSize}
+                          onChange={setCursorSize}
+                        />
+                        <div className="ctrl-row">
+                          <div className="ctrl-head">
+                            <span>Màu highlight</span>
+                            <span className="ctrl-val">{highlightColor}</span>
+                          </div>
+                          <div className="color-row">
+                            {["#facc15", "#6366f1", "#10b981", "#ef4444", "#38bdf8", "#ffffff"].map(
+                              (c) => (
+                                <button
+                                  key={c}
+                                  className={"color-swatch" + (highlightColor === c ? " on" : "")}
+                                  style={{ background: c }}
+                                  onClick={() => setHighlightColor(c)}
+                                  aria-label={c}
+                                />
+                              )
+                            )}
+                            <input
+                              type="color"
+                              className="color-input"
+                              value={highlightColor}
+                              onChange={(e) => setHighlightColor(e.target.value)}
+                            />
+                          </div>
+                        </div>
+                        <div className="ctrl-row">
+                          <div className="ctrl-head">
+                            <span>Hiển thị chuột</span>
+                            <span className="ctrl-val">
+                              {cursorVisibility === "click" ? "Chỉ khi click" : "Mọi lúc"}
+                            </span>
+                          </div>
+                          <div className="seg-grid cols-2">
+                            <button
+                              className={"seg-btn" + (cursorVisibility === "always" ? " on" : "")}
+                              onClick={() => setCursorVisibility("always")}
+                            >
+                              Mọi lúc
+                            </button>
+                            <button
+                              className={"seg-btn" + (cursorVisibility === "click" ? " on" : "")}
+                              onClick={() => setCursorVisibility("click")}
+                            >
+                              Chỉ khi click
+                            </button>
+                          </div>
+                        </div>
+                        <label className="check-row">
+                          <input
+                            type="checkbox"
+                            checked={cursorHideIdle}
+                            onChange={(e) => setCursorHideIdle(e.target.checked)}
+                          />
+                          <span>Ẩn chuột khi đứng yên</span>
+                        </label>
+                      </div>
+                    )}
+
+                    {rightTab === "export" && (
+                      <div className="insp-section">
+                        <div className="insp-title">Khung hình & Xuất tệp</div>
+                        <div className="ctrl-row">
+                          <div className="ctrl-head">
+                            <span>Preset xuất</span>
+                            <span className="ctrl-val">
+                              {EXPORT_PRESETS.find(
+                                (p) =>
+                                  p.id === exportPresetId &&
+                                  p.aspect === exportAspect &&
+                                  p.format === exportFormat &&
+                                  p.fps === exportFps &&
+                                  p.compression === compression
+                              )?.name ?? "Tùy chỉnh"}
+                            </span>
+                          </div>
+                          <div className="seg-grid cols-2">
+                            {EXPORT_PRESETS.map((preset) => {
+                              const active =
+                                exportPresetId === preset.id &&
+                                exportAspect === preset.aspect &&
+                                exportFormat === preset.format &&
+                                exportFps === preset.fps &&
+                                compression === preset.compression;
+                              return (
+                                <button
+                                  key={preset.id}
+                                  className={"seg-btn" + (active ? " on" : "")}
+                                  title={`${preset.aspect === "original" ? "Tỉ lệ gốc" : preset.aspect} · ${preset.format.toUpperCase()} · ${preset.fps}fps`}
+                                  onClick={() => applyExportPreset(preset)}
+                                >
+                                  {preset.name}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                        <div className="ctrl-row">
+                          <div className="ctrl-head">
+                            <span>Tỉ lệ khung xuất</span>
+                            <span className="ctrl-val">
+                              {exportAspect === "original" ? "Gốc" : exportAspect}
+                            </span>
+                          </div>
+                          <div className="seg-grid cols-4">
+                            {ASPECT_OPTIONS.map((opt) => (
+                              <button
+                                key={opt.id}
+                                className={"seg-btn" + (exportAspect === opt.id ? " on" : "")}
+                                onClick={() => setExportAspect(opt.id)}
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                        <div className="ctrl-row">
+                          <div className="ctrl-head">
+                            <span>Định dạng xuất</span>
+                            <span className="ctrl-val">
+                              {exportFormat === "gif"
+                                ? `GIF · ${Math.min(exportFps, 30)}fps`
+                                : `MP4 · ${exportFps}fps`}
+                            </span>
+                          </div>
+                          <div className="seg-grid cols-2">
+                            <button
+                              className={"seg-btn" + (exportFormat === "mp4" ? " on" : "")}
+                              onClick={() => setExportFormat("mp4")}
+                            >
+                              MP4 (Video)
+                            </button>
+                            <button
+                              className={"seg-btn" + (exportFormat === "gif" ? " on" : "")}
+                              onClick={() => setExportFormat("gif")}
+                            >
+                              GIF (Ảnh động)
+                            </button>
+                          </div>
+                        </div>
+                        <div className="ctrl-row">
+                          <div className="ctrl-head">
+                            <span>FPS xuất</span>
+                            <span className="ctrl-val">
+                              {exportFps}fps
+                              {exportFormat === "gif" && exportFps > 30 ? " (GIF tối đa 30)" : ""}
+                            </span>
+                          </div>
+                          <div className="seg-grid cols-4">
+                            {[15, 24, 30, 60].map((f) => (
+                              <button
+                                key={f}
+                                className={"seg-btn" + (exportFps === f ? " on" : "")}
+                                onClick={() => setExportFps(f)}
+                              >
+                                {f}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                        <div className="ctrl-row">
+                          <div className="ctrl-head">
+                            <span>Độ phân giải xuất</span>
+                            <span className="ctrl-val">
+                              {exportResolution === "source"
+                                ? "Gốc (trần 2560)"
+                                : `${exportResolution}p${exportFormat === "gif" ? " · GIF ≤720p" : ""}`}
+                            </span>
+                          </div>
+                          <div className="seg-grid cols-4">
+                            {(
+                              [
+                                ["720", "720p"],
+                                ["1080", "1080p"],
+                                ["1440", "1440p"],
+                                ["source", "Gốc"],
+                              ] as [ExportResolution, string][]
+                            ).map(([id, label]) => (
+                              <button
+                                key={id}
+                                className={"seg-btn" + (exportResolution === id ? " on" : "")}
+                                title={
+                                  id === "source"
+                                    ? "Giữ nguyên độ phân giải màn hình nguồn (trần cạnh dài 2560)"
+                                    : `Xuất ${label} (không phóng to quá nguồn)`
+                                }
+                                onClick={() => {
+                                  setExportResolution(id);
+                                  try {
+                                    localStorage.setItem("ssr.exportResolution", id);
+                                  } catch { /* bỏ qua */ }
+                                }}
+                              >
+                                {label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                        <div className="ctrl-row">
+                          <div className="ctrl-head">
+                            <span>Nén / chất lượng</span>
+                            <span className="ctrl-val">
+                              {COMPRESSIONS.find((c) => c.id === compression)?.hint}
+                            </span>
+                          </div>
+                          <div className="seg-grid cols-2">
+                            {COMPRESSIONS.map((c) => (
+                              <button
+                                key={c.id}
+                                className={"seg-btn" + (compression === c.id ? " on" : "")}
+                                onClick={() => setCompression(c.id)}
+                              >
+                                {c.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="ctrl-row">
+                          <button
+                            className="advanced-toggle"
+                            onClick={() => setShowAdvanced((v) => !v)}
+                            title="Tùy biến nâng cao: CRF, FPS tự chọn, encoder preset, bitrate"
+                          >
+                            <span>{showAdvanced ? "▾" : "▸"} Tùy chọn nâng cao</span>
+                            <span className="ctrl-val">{encoderPreset}</span>
+                          </button>
+                          {showAdvanced && (
+                            <div className="advanced-box">
+                              {compression === "custom" ? (
+                                <SliderRow
+                                  label="CRF (thấp = nét, file lớn)"
+                                  valueText={String(crfValue)}
+                                  min={14}
+                                  max={34}
+                                  step={1}
+                                  value={crfValue}
+                                  onChange={setCrfValue}
+                                />
+                              ) : (
+                                <p className="hint-text" style={{ marginTop: 0 }}>
+                                  Chọn nén "Tùy chỉnh" ở trên để chỉnh CRF thủ công.
+                                </p>
+                              )}
+                              <div className="text-times">
+                                <label>
+                                  FPS tự chọn
+                                  <input
+                                    type="number"
+                                    className="pro-input small"
+                                    min={10}
+                                    max={60}
+                                    step={1}
+                                    value={exportFps}
+                                    onChange={(e) =>
+                                      setExportFps(
+                                        Math.min(60, Math.max(10, Number(e.target.value) || 30))
+                                      )
+                                    }
+                                  />
+                                </label>
+                              </div>
+                              <div>
+                                <div className="ctrl-head">
+                                  <span>Codec H.264 · Encoder preset</span>
+                                  <span className="ctrl-val">{encoderPreset}</span>
+                                </div>
+                                <div className="seg-wrap">
+                                  {["superfast", "veryfast", "fast", "medium", "slow"].map((id) => (
+                                    <button
+                                      key={id}
+                                      className={"seg-btn" + (encoderPreset === id ? " on" : "")}
+                                      title="Chậm hơn = nén tốt hơn, xuất lâu hơn"
+                                      onClick={() => setEncoderPreset(id)}
+                                    >
+                                      {id}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                              <div className="seg-grid cols-2">
+                                <button
+                                  className={"seg-btn" + (rateMode === "crf" ? " on" : "")}
+                                  onClick={() => setRateMode("crf")}
+                                >
+                                  Theo CRF
+                                </button>
+                                <button
+                                  className={"seg-btn" + (rateMode === "bitrate" ? " on" : "")}
+                                  onClick={() => setRateMode("bitrate")}
+                                >
+                                  Bitrate đích
+                                </button>
+                              </div>
+                              {rateMode === "bitrate" && (
+                                <SliderRow
+                                  label="Bitrate đích"
+                                  valueText={`${bitrateMbps.toFixed(0)} Mbps`}
+                                  min={2}
+                                  max={50}
+                                  step={1}
+                                  value={bitrateMbps}
+                                  onChange={setBitrateMbps}
+                                />
+                              )}
+                              {duration > 0 && exportFormat === "mp4" && (
+                                <p className="hint-text" style={{ marginTop: 0 }}>
+                                  Ước lượng dung lượng:{" "}
+                                  {rateMode === "bitrate"
+                                    ? `~${(((bitrateMbps + 0.192) * outDuration) / 8).toFixed(1)} MB`
+                                    : `~${(
+                                        (Math.pow(
+                                          2,
+                                          (23 -
+                                            (compression === "custom"
+                                              ? crfValue
+                                              : compression === "quality"
+                                              ? 17
+                                              : compression === "light"
+                                              ? 28
+                                              : 23)) /
+                                            6
+                                        ) *
+                                          (exportResolution === "720"
+                                            ? 4
+                                            : exportResolution === "1440"
+                                            ? 18
+                                            : 9) *
+                                          (exportFps / 30) *
+                                          outDuration) /
+                                        8
+                                      ).toFixed(1)} MB (ước lượng theo CRF)`}
+                                </p>
+                              )}
+                            </div>
+                          )}
+                        </div>
+
+                        {exportProgress !== null && (
+                          <div className="ctrl-row">
+                            <div className="ctrl-head">
+                              <span>Tiến trình xuất</span>
+                              <span className="ctrl-val">{Math.round(exportProgress)}%</span>
+                            </div>
+                            <div className="export-progress big">
+                              <div style={{ width: `${exportProgress}%` }} />
+                            </div>
+                            {busy && (
+                              <button
+                                className="mini-btn danger"
+                                onClick={cancelExport}
+                                style={{ marginTop: 8 }}
+                              >
+                                Hủy xuất
+                              </button>
+                            )}
+                          </div>
+                        )}
+
+                        <button
+                          className="export-cta"
+                          onClick={exportVideo}
+                          disabled={!!busy || !videoPath}
+                        >
+                          {busy ? (
+                            <span className="spinner" />
+                          ) : (
+                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                              <polyline points="7 10 12 15 17 10" />
+                              <line x1="12" y1="15" x2="12" y2="3" />
+                            </svg>
+                          )}
+                          <span>
+                            {exportFormat === "gif" ? "Xuất tệp GIF" : "Xuất video MP4"}
+                            {duration > 0 ? ` · ${outDuration.toFixed(1)}s` : ""}
+                          </span>
+                        </button>
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
-            )}
-            <div className="ctrl-head">
-              <span>Nền khung</span>
-              <span className="ctrl-val">{BG_PRESETS.find((p) => p.css === bg)?.name ?? ""}</span>
-            </div>
-            <div className="swatch-grid">
-              {BG_PRESETS.map((preset) => (
-                <button
-                  key={preset.name}
-                  title={preset.name}
-                  className={"swatch" + (bg === preset.css ? " on" : "")}
-                  style={{ background: preset.css }}
-                  onClick={() => setBg(preset.css)}
-                />
-              ))}
-            </div>
-            <div className="media-actions">
-              <label className="check-row compact">
-                <span>Màu nền tự chọn</span>
-                <input
-                  type="color"
-                  className="color-input"
-                  value={/^#[0-9a-f]{6}$/i.test(bg) ? bg : "#1e1b4b"}
-                  onChange={(e) => {
-                    setBg(e.target.value);
-                    setBgImagePath("");
-                  }}
-                />
-              </label>
-              <button
-                className="mini-btn"
-                title="Chọn ảnh nền từ máy (phủ kín khung, khớp bản xuất)"
-                onClick={async () => {
-                  try {
-                    const picked = await openDialog({
-                      title: "Chọn ảnh nền",
-                      multiple: false,
-                      filters: [{ name: "Ảnh", extensions: MEDIA_IMAGE_EXTS }],
-                    });
-                    if (picked && !Array.isArray(picked)) setBgImagePath(picked);
-                  } catch (e) {
-                    setStatus({ text: "Không chọn được ảnh nền: " + String(e), tone: "err" });
-                  }
-                }}
-              >
-                Ảnh nền từ máy
-              </button>
-              {bgImagePath && (
-                <button className="mini-btn" onClick={() => setBgImagePath("")}>
-                  Bỏ ảnh nền
-                </button>
-              )}
-            </div>
-            {bgImagePath && <p className="hint-text">Ảnh nền: {baseName(bgImagePath)}</p>}
-            <SliderRow
-              label="Lề khung"
-              valueText={`${paddingPct.toFixed(1)}%`}
-              min={0}
-              max={10}
-              step={0.5}
-              value={paddingPct}
-              onChange={setPaddingPct}
-            />
-            <SliderRow
-              label="Bo góc màn hình"
-              valueText={`${borderRadius}px`}
-              min={0}
-              max={28}
-              step={1}
-              value={borderRadius}
-              onChange={setBorderRadius}
-            />
-          </div>
-
-          <div className="insp-section specs-card">
-            <div className="spec-row">
-              <span>Ổn định pan</span>
-              <b>Dead zone · Hysteresis</b>
-            </div>
-            <div className="spec-row">
-              <span>Định dạng & tỉ lệ</span>
-              <b>
-                {exportFormat.toUpperCase()} {exportFormat === "gif" ? Math.min(exportFps, 30) : exportFps}fps ·{" "}
-                {exportAspect === "original" ? "Gốc" : exportAspect}
-              </b>
-            </div>
-            <div className="spec-row">
-              <span>Đoạn xuất</span>
-              <b>
-                {duration > 0
-                  ? isTrimmed
-                    ? `Đã cắt (${trimmedDuration.toFixed(1)}s)`
-                    : `Toàn bộ (${duration.toFixed(1)}s)`
-                  : "Chưa nạp video"}
-              </b>
-            </div>
-            <div className="spec-row">
-              <span>Âm thanh</span>
-              <b>{exportFormat === "gif" ? "Không (GIF)" : "Giữ nguyên (AAC)"}</b>
-            </div>
-          </div>
-        </aside>
+            </aside>
+          </>
+        )}
       </div>
 
       {showShortcuts && (
@@ -5010,8 +6209,8 @@ export default function App() {
           <div className="drop-card">
             <b>Thả file vào đây</b>
             <span>
-              .ssrproj mở project · ảnh/video chèn lên khung hình · video làm video chính nếu
-              chưa có
+              .ssrproj mở project · ảnh/video chèn lên khung hình · video làm video chính nếu chưa
+              có
             </span>
           </div>
         </div>
