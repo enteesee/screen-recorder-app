@@ -4,11 +4,14 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as openDialog, save as saveDialog, ask as askDialog } from "@tauri-apps/plugin-dialog";
 import {
+  activeHighlightRegions,
   canonicalProject,
   clampSpeed,
   cutAt,
   effectiveSpeedAt,
   formatCoordPercent,
+  highlightFadeAlpha,
+  isHighlightRegionActive,
   keptSegments,
   normalizeCutRanges,
   normalizeProject,
@@ -622,24 +625,6 @@ function interpRawCursor(events: CursorEvent[], tt: number) {
 /** Vùng nổi bật đang đóng băng hình tại t (start <= t < end), nếu có. */
 function freezeRegionAt(regions: HighlightRegion[], t: number): HighlightRegion | null {
   return regions.find((r) => r.freezeFrame && r.end > r.start && t >= r.start && t < r.end) ?? null;
-}
-
-/** Alpha fade vùng nổi bật: vào 180ms ease-out, ra 150ms ease-in (khớp export). */
-function highlightFadeAlpha(o: HighlightRegion, t: number): number {
-  if (t < o.start || t > o.end || o.end <= o.start) return 0;
-  const dur = o.end - o.start;
-  const fadeIn = Math.min(0.18, dur / 2);
-  const fadeOut = Math.min(0.15, dur / 2);
-  let alpha = 1;
-  if (fadeIn > 0 && t < o.start + fadeIn) {
-    const q = Math.min(1, Math.max(0, (t - o.start) / fadeIn));
-    alpha = Math.min(alpha, 1 - Math.pow(1 - q, 3));
-  }
-  if (fadeOut > 0 && t > o.end - fadeOut) {
-    const q = Math.min(1, Math.max(0, (t - (o.end - fadeOut)) / fadeOut));
-    alpha = Math.min(alpha, 1 - Math.pow(q, 3));
-  }
-  return Math.min(1, Math.max(0, alpha));
 }
 
 function cursorAt(events: CursorEvent[], clicks: CursorEvent[], t: number, smoothing: number) {
@@ -2141,6 +2126,7 @@ export default function App() {
   // Đóng băng hình: camera + con trỏ + ripple đứng yên tại start của vùng,
   // khớp export (scene_t); chữ/media/viền vẫn theo playhead thật.
   const activeFreeze = freezeRegionAt(highlightRegions, time);
+  const activeHighlights = activeHighlightRegions(highlightRegions, time);
   const sceneTime = activeFreeze ? activeFreeze.start : time;
   const cam = cameraAt(clusters, sceneTime, camCfg);
   const { scale, cxEff, cyEff, k } = cam;
@@ -4635,7 +4621,7 @@ export default function App() {
                                         if (expanded) selectHighlight(null);
                                         else {
                                           selectHighlight(o.id);
-                                          seekTo(o.start);
+                                          if (!isHighlightRegionActive(o, time)) seekTo(o.start);
                                         }
                                       }}
                                     >
@@ -5086,9 +5072,7 @@ export default function App() {
                         {(() => {
                           // Hợp nhất mask mọi vùng đang hiện: nền ngoài MỌI vùng chỉ
                           // dim/blur 1 lần (mạnh nhất), không cộng dồn — khớp export.
-                          const active = highlightRegions.filter(
-                            (o) => time >= o.start && time <= o.end
-                          );
+                          const active = activeHighlights;
                           if (active.length === 0) return null;
                           let dim: { color: string; opacity: number } | null = null;
                           let blurPx = 0;
@@ -5157,13 +5141,8 @@ export default function App() {
                             </div>
                           );
                         })()}
-                        {highlightRegions
-                          .filter(
-                            (o) => (time >= o.start && time <= o.end) || selectedHighlightId === o.id
-                          )
-                          .map((o) => {
-                            const active = time >= o.start && time <= o.end;
-                            const fade = active ? highlightFadeAlpha(o, time) : 1;
+                        {activeHighlights.map((o) => {
+                            const fade = highlightFadeAlpha(o, time);
                             return (
                               <div key={o.id} className="highlight-layer">
                                 <div

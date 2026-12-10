@@ -4,6 +4,10 @@
 
 Chạy native trên **macOS và Windows**: giao diện editor dùng chung (**React / TypeScript / Vite**), lõi native viết bằng **Rust (Tauri 2)**, compositor đa luồng sub-pixel + **FFmpeg**.
 
+## Mới ở v0.2.13 (bản test)
+
+- **Sửa viền vùng nổi bật hiện suốt video trong preview**: viền + tay kéo đổi cỡ nay chỉ hiện trong khoảng start–end của vùng, kể cả khi vùng đang được chọn; trước start/sau end preview ẩn hoàn toàn như bản xuất.
+
 ## Mới ở v0.2.12 (bản test)
 
 - **Đặt vị trí mốc zoom bằng toạ độ X/Y**: thêm mốc zoom trong editor xong mốc được chọn ngay; inspector hiện 2 ô **Vị trí X (%)** và **Vị trí Y (%)** để nhập chính xác chỗ zoom (0–100% khung hình), preview cập nhật ngay, lưu vào project và bản xuất áp dụng đúng toạ độ. Áp dụng cả mốc click thật lúc quay.

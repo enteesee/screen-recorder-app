@@ -724,3 +724,45 @@ export function updateEventPosition<T extends ProjectCursorEvent>(
     updated,
   };
 }
+
+// ── Vùng nổi bật (highlight region): lọc theo thời gian + fade khớp export.rs ──
+
+/** Kiểm tra vùng nổi bật có đang hoạt động tại thời điểm t hay không (khớp export.rs). */
+export function isHighlightRegionActive(
+  region: Pick<ProjectHighlightRegion, "start" | "end">,
+  t: number
+): boolean {
+  if (!Number.isFinite(t) || !Number.isFinite(region.start) || !Number.isFinite(region.end)) {
+    return false;
+  }
+  return region.end > region.start && t >= region.start && t <= region.end;
+}
+
+/** Lọc các vùng nổi bật đang hoạt động tại thời điểm t (dùng chung cho dim/blur + viền preview). */
+export function activeHighlightRegions<T extends Pick<ProjectHighlightRegion, "start" | "end">>(
+  regions: readonly T[],
+  t: number
+): T[] {
+  return regions.filter((r) => isHighlightRegionActive(r, t));
+}
+
+/** Alpha fade vùng nổi bật: vào 180ms ease-out, ra 150ms ease-in (khớp export.rs::highlight_fade_alpha). */
+export function highlightFadeAlpha(
+  region: Pick<ProjectHighlightRegion, "start" | "end">,
+  t: number
+): number {
+  if (!isHighlightRegionActive(region, t)) return 0;
+  const dur = region.end - region.start;
+  const fadeIn = Math.min(0.18, dur / 2);
+  const fadeOut = Math.min(0.15, dur / 2);
+  let alpha = 1;
+  if (fadeIn > 0 && t < region.start + fadeIn) {
+    const q = Math.min(1, Math.max(0, (t - region.start) / fadeIn));
+    alpha = Math.min(alpha, 1 - Math.pow(1 - q, 3));
+  }
+  if (fadeOut > 0 && t > region.end - fadeOut) {
+    const q = Math.min(1, Math.max(0, (t - (region.end - fadeOut)) / fadeOut));
+    alpha = Math.min(alpha, 1 - Math.pow(q, 3));
+  }
+  return Math.min(1, Math.max(0, alpha));
+}

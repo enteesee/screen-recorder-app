@@ -13,7 +13,7 @@ execFileSync("node_modules/.bin/esbuild", [
   "--format=esm",
   `--outfile=${out}`,
 ]);
-const { parseProject, serializeProject, canonicalProject, normalizeProject, keptSegments, outputDuration, sourceToOutput, sourceToOutputClamped, outputToSource, cutAt, normalizeSpeedSegments, effectiveSpeedAt, clampSpeed, parseCoordPercent, formatCoordPercent, updateEventPosition } = await import(out);
+const { parseProject, serializeProject, canonicalProject, normalizeProject, keptSegments, outputDuration, sourceToOutput, sourceToOutputClamped, outputToSource, cutAt, normalizeSpeedSegments, effectiveSpeedAt, clampSpeed, parseCoordPercent, formatCoordPercent, updateEventPosition, isHighlightRegionActive, activeHighlightRegions, highlightFadeAlpha } = await import(out);
 
 const original = {
   version: 1,
@@ -256,4 +256,57 @@ assert.throws(() => parseProject("{hỏng"), /bị hỏng/);
   assert.deepStrictEqual([rtManual.x, rtManual.y], [1, 0]);
 }
 
-console.log("test-project: PASS (round-trip gồm cắt/tốc độ/mờ/nổi bật+đóng băng/tắt zoom chuột/phím/độ phân giải/sửa X-Y mốc click, project cũ mở được với tốc độ 1x mặc định, media hỏng bị lọc/kẹp, ánh xạ ripple + tốc độ đúng)");
+// Hồi quy vùng nổi bật (highlight region): chỉ active trong [start, end], không hiện viền ngoài khoảng.
+{
+  const [hl1, hl2] = original.editor.highlightRegions; // hl1: [4, 8], hl2: [9, 11]
+  // Trước start -> không active, fade = 0.
+  assert.strictEqual(isHighlightRegionActive(hl1, 0), false, "trước start phải không active");
+  assert.strictEqual(isHighlightRegionActive(hl1, 3.999), false, "sát trước start phải không active");
+  assert.strictEqual(highlightFadeAlpha(hl1, 3.999), 0, "fade trước start phải bằng 0");
+  assert.deepStrictEqual(activeHighlightRegions([hl1, hl2], 3.999), []);
+
+  // Tại start -> active, fade bắt đầu fade-in (0).
+  assert.strictEqual(isHighlightRegionActive(hl1, 4), true, "tại start phải active");
+  assert.strictEqual(highlightFadeAlpha(hl1, 4), 0, "fade tại start = 0 (đầu fade-in)");
+  assert.deepStrictEqual(activeHighlightRegions([hl1, hl2], 4).map((r) => r.id), [hl1.id]);
+
+  // Trong fade-in / giữa khoảng / trong fade-out -> active.
+  const fadeInMid = highlightFadeAlpha(hl1, 4.09);
+  assert.ok(fadeInMid > 0 && fadeInMid < 1, `fade trong đoạn vào phải (0, 1), got ${fadeInMid}`);
+  assert.strictEqual(isHighlightRegionActive(hl1, 6), true, "giữa khoảng phải active");
+  assert.strictEqual(highlightFadeAlpha(hl1, 6), 1, "giữa khoảng fade = 1");
+  assert.deepStrictEqual(activeHighlightRegions([hl1, hl2], 6).map((r) => r.id), [hl1.id]);
+  const fadeOutMid = highlightFadeAlpha(hl1, 7.92);
+  assert.ok(fadeOutMid > 0 && fadeOutMid < 1, `fade trong đoạn ra phải (0, 1), got ${fadeOutMid}`);
+
+  // Tại end -> active, fade kết thúc (0).
+  assert.strictEqual(isHighlightRegionActive(hl1, 8), true, "tại end phải active");
+  assert.strictEqual(highlightFadeAlpha(hl1, 8), 0, "fade tại end = 0 (cuối fade-out)");
+  assert.deepStrictEqual(activeHighlightRegions([hl1, hl2], 8).map((r) => r.id), [hl1.id]);
+
+  // Sau end (và giữa 2 vùng) -> không active, fade = 0.
+  assert.strictEqual(isHighlightRegionActive(hl1, 8.001), false, "sát sau end phải không active");
+  assert.strictEqual(isHighlightRegionActive(hl1, 10), false, "sau end phải không active");
+  assert.strictEqual(highlightFadeAlpha(hl1, 8.001), 0, "fade sau end phải bằng 0");
+  assert.deepStrictEqual(activeHighlightRegions([hl1, hl2], 8.5), []);
+  assert.deepStrictEqual(activeHighlightRegions([hl1, hl2], 9).map((r) => r.id), [hl2.id]);
+
+  // Vùng suy biến (end <= start) hoặc thời gian không hữu hạn -> không active.
+  assert.strictEqual(isHighlightRegionActive({ start: 5, end: 5 }, 5), false);
+  assert.strictEqual(isHighlightRegionActive({ start: 6, end: 4 }, 5), false);
+  assert.strictEqual(isHighlightRegionActive(hl1, Number.NaN), false);
+  assert.strictEqual(highlightFadeAlpha({ start: 5, end: 5 }, 5), 0);
+
+  // Preview phải dùng helper dùng chung activeHighlightRegions (không ngoại lệ đang chọn hiện viền mọi lúc).
+  const app = fs.readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(
+    app.includes("const activeHighlights = activeHighlightRegions(highlightRegions, time);"),
+    "preview phải lọc vùng nổi bật qua helper activeHighlightRegions"
+  );
+  assert.ok(
+    !app.includes("(time >= o.start && time <= o.end) || selectedHighlightId === o.id"),
+    "không được giữ ngoại lệ selectedHighlightId khiến viền hiện ngoài khoảng start–end"
+  );
+}
+
+console.log("test-project: PASS (round-trip gồm cắt/tốc độ/mờ/nổi bật+đóng băng/tắt zoom chuột/phím/độ phân giải/sửa X-Y mốc click, project cũ mở được với tốc độ 1x mặc định, media hỏng bị lọc/kẹp, ánh xạ ripple + tốc độ đúng, lọc vùng nổi bật theo start–end khớp export)");
