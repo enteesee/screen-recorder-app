@@ -5,13 +5,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import assert from "node:assert";
 import { buildSync } from "esbuild";
+import { pathToFileURL } from "node:url";
 
 const out = join(mkdtempSync(join(tmpdir(), "ssrproj-")), "project.mjs");
 buildSync({ entryPoints: ["src/project.ts"], bundle: true, format: "esm", outfile: out });
 const outTl = join(mkdtempSync(join(tmpdir(), "ssrtl-")), "timelineOps.mjs");
 buildSync({ entryPoints: ["src/timelineOps.ts"], bundle: true, format: "esm", outfile: outTl });
-const { pasteAttributesToTarget, cloneTimedItem, computeDraggedSpan, snapTime, defaultSelectedAttributeGroups, ATTRIBUTE_GROUPS } = await import(outTl);
-const { parseProject, serializeProject, canonicalProject, normalizeProject, keptSegments, outputDuration, sourceToOutput, sourceToOutputClamped, outputToSource, cutAt, normalizeSpeedSegments, effectiveSpeedAt, clampSpeed, parseCoordPercent, formatCoordPercent, updateEventPosition, isHighlightRegionActive, activeHighlightRegions, highlightFadeAlpha, highlightPreviewTime, screenCoordsFromStagePoint, isBlurRegionActive, activeBlurRegions, freezeSceneTimeClamped, filterPointerEvents, activeKeycapAt, safeCssUrl, COLOR_PRESETS, DEFAULT_COLOR_GRADE, computeColorMatrix, colorMatrixToSvgValues, applyColorMatrixRgb, gradeFromPreset, patchColorGrade, detectColorPreset, normalizeColorSegments, effectiveColorAt, isColorRegionActive, activeColorRegions } = await import(out);
+const { pasteAttributesToTarget, cloneTimedItem, computeDraggedSpan, snapTime, defaultSelectedAttributeGroups, ATTRIBUTE_GROUPS } = await import(pathToFileURL(outTl).href);
+const { parseProject, serializeProject, canonicalProject, normalizeProject, keptSegments, outputDuration, sourceToOutput, sourceToOutputClamped, outputToSource, cutAt, normalizeSpeedSegments, effectiveSpeedAt, clampSpeed, parseCoordPercent, formatCoordPercent, updateEventPosition, isHighlightRegionActive, activeHighlightRegions, highlightFadeAlpha, highlightPreviewTime, screenCoordsFromStagePoint, isBlurRegionActive, activeBlurRegions, freezeSceneTimeClamped, filterPointerEvents, activeKeycapAt, safeCssUrl, COLOR_PRESETS, DEFAULT_COLOR_GRADE, computeColorMatrix, colorMatrixToSvgValues, applyColorMatrixRgb, gradeFromPreset, patchColorGrade, detectColorPreset, normalizeColorSegments, effectiveColorAt, isColorRegionActive, activeColorRegions } = await import(pathToFileURL(out).href);
 
 const original = {
   version: 1,
