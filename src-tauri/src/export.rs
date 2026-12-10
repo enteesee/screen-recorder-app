@@ -1321,6 +1321,187 @@ pub fn compute_layout(
     }
 }
 
+/// Chữ chèn đã render sẵn: lớp RGBA trong suốt (chữ đậm, premultiplied) phủ
+/// đúng canvas + hộp bao của nét chữ. Compositor vẽ nền pill bo góc khớp
+/// preview CSS (rgba(0,0,0,0.45), padding 0.18em/0.45em, border-radius 0.3em,
+/// font-weight 700) — thay drawtext `box=1` của FFmpeg vốn chỉ vẽ hộp vuông.
+struct TextPill {
+    start: f64,
+    end: f64,
+    rgba: Vec<u8>,
+    bbox: (usize, usize, usize, usize), // x0, y0, x1, y1 (bao gồm)
+    font_px: f64,
+}
+
+fn render_text_pills(
+    ffmpeg: &Path,
+    work_dir: &Path,
+    out_stamp: u128,
+    overlays: &[TextOverlay],
+    canvas_w: usize,
+    canvas_h: usize,
+) -> Result<Vec<TextPill>, String> {
+    #[cfg(target_os = "windows")]
+    let (font_bold, font_regular) = (
+        "C\\:/Windows/Fonts/arialbd.ttf",
+        "C\\:/Windows/Fonts/arial.ttf",
+    );
+    #[cfg(target_os = "macos")]
+    let (font_bold, font_regular) = (
+        "/System/Library/Fonts/Helvetica.ttc",
+        "/System/Library/Fonts/Helvetica.ttc",
+    );
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let (font_bold, font_regular) = (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    );
+    // Font đậm khớp font-weight 700 của preview; thiếu file đậm thì dùng thường.
+    let bold_path = font_bold.replace("\\:", ":");
+    let fontfile = if Path::new(&bold_path).exists() {
+        font_bold
+    } else {
+        font_regular
+    };
+
+    let mut pills = Vec::new();
+    for (i, o) in overlays
+        .iter()
+        .filter(|o| !o.text.trim().is_empty() && o.end > o.start)
+        .enumerate()
+    {
+        let tf = work_dir.join(format!("overlay-{out_stamp}-{i}.txt"));
+        std::fs::write(&tf, o.text.replace('\n', " ")).map_err(|e| e.to_string())?;
+        let tf_esc = tf
+            .to_string_lossy()
+            .replace('\\', "/")
+            .replace(':', "\\:")
+            .replace('\'', "\\'");
+        // Cỡ chữ khớp preview: size/12.8 cqw của chiều ngang canvas.
+        let fs = (o.size.clamp(12.0, 96.0) * (canvas_w as f64 / 1280.0))
+            .round()
+            .max(10.0);
+        let (r, g, b) = parse_hex_color(&o.color);
+        let drawtext = format!(
+            "drawtext=fontfile='{fontfile}':textfile='{tf_esc}':expansion=none:fontsize={fs:.0}:fontcolor=0x{r:02x}{g:02x}{b:02x}:x=(w-text_w)*{:.4}:y=(h-text_h)*{:.4},format=rgba",
+            o.x.clamp(0.0, 1.0),
+            o.y.clamp(0.0, 1.0),
+            r = r as u32,
+            g = g as u32,
+            b = b as u32
+        );
+        let output = Command::new(ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c=black@0.0:s={canvas_w}x{canvas_h},format=rgba"),
+                "-vf",
+                &drawtext,
+                "-frames:v",
+                "1",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgba",
+                "pipe:1",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("Không render được chữ chèn: {e}"))?;
+        let _ = std::fs::remove_file(&tf);
+        if !output.status.success() || output.stdout.len() != canvas_w * canvas_h * 4 {
+            return Err(format!(
+                "Không render được chữ chèn \"{}\": {}",
+                o.text,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        let rgba = output.stdout;
+        let (mut x0, mut y0, mut x1, mut y1) = (canvas_w, canvas_h, 0usize, 0usize);
+        let mut found = false;
+        for y in 0..canvas_h {
+            for x in 0..canvas_w {
+                if rgba[(y * canvas_w + x) * 4 + 3] > 8 {
+                    found = true;
+                    x0 = x0.min(x);
+                    y0 = y0.min(y);
+                    x1 = x1.max(x);
+                    y1 = y1.max(y);
+                }
+            }
+        }
+        if found {
+            pills.push(TextPill {
+                start: o.start,
+                end: o.end,
+                rgba,
+                bbox: (x0, y0, x1, y1),
+                font_px: fs,
+            });
+        }
+    }
+    Ok(pills)
+}
+
+/// Vẽ nền pill bo góc (SDF + khử răng cưa) rồi phủ lớp chữ premultiplied.
+fn draw_text_pill(out: &mut [u8], canvas_w: usize, canvas_h: usize, pill: &TextPill) {
+    let (bx0, by0, bx1, by1) = pill.bbox;
+    let fs = pill.font_px;
+    // Padding khớp CSS preview; dọc cộng thêm nửa phần line-height 1.25 thừa.
+    let pad_x = 0.45 * fs;
+    let pad_y = 0.305 * fs;
+    let radius = 0.3 * fs;
+    let rx0 = bx0 as f64 - pad_x;
+    let ry0 = by0 as f64 - pad_y;
+    let rx1 = bx1 as f64 + 1.0 + pad_x;
+    let ry1 = by1 as f64 + 1.0 + pad_y;
+    let cx = (rx0 + rx1) / 2.0;
+    let cy = (ry0 + ry1) / 2.0;
+    let hx = (rx1 - rx0) / 2.0;
+    let hy = (ry1 - ry0) / 2.0;
+    let x_lo = (rx0.floor() as i64).max(0) as usize;
+    let y_lo = (ry0.floor() as i64).max(0) as usize;
+    let x_hi = ((rx1.ceil() as i64).max(0) as usize).min(canvas_w);
+    let y_hi = ((ry1.ceil() as i64).max(0) as usize).min(canvas_h);
+    for y in y_lo..y_hi {
+        for x in x_lo..x_hi {
+            let qx = (x as f64 + 0.5 - cx).abs() - (hx - radius);
+            let qy = (y as f64 + 0.5 - cy).abs() - (hy - radius);
+            let sdf = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt()
+                + qx.max(qy).min(0.0)
+                - radius;
+            let cov = (0.5 - sdf).clamp(0.0, 1.0);
+            if cov <= 0.0 {
+                continue;
+            }
+            let keep = 1.0 - 0.45 * cov;
+            let idx = (y * canvas_w + x) * 3;
+            out[idx] = (out[idx] as f64 * keep).round() as u8;
+            out[idx + 1] = (out[idx + 1] as f64 * keep).round() as u8;
+            out[idx + 2] = (out[idx + 2] as f64 * keep).round() as u8;
+        }
+    }
+    // Lớp chữ premultiplied: dst = src_rgb + dst * (1 - alpha).
+    for y in by0..=by1.min(canvas_h - 1) {
+        for x in bx0..=bx1.min(canvas_w - 1) {
+            let s = (y * canvas_w + x) * 4;
+            let a = pill.rgba[s + 3] as f64 / 255.0;
+            if a <= 0.0 {
+                continue;
+            }
+            let d = (y * canvas_w + x) * 3;
+            for c in 0..3 {
+                out[d + c] =
+                    (pill.rgba[s + c] as f64 + out[d + c] as f64 * (1.0 - a)).round() as u8;
+            }
+        }
+    }
+}
+
 pub fn run_export(
     ffmpeg: &Path,
     work_dir: &Path,
@@ -1440,6 +1621,16 @@ pub fn run_export(
     let ext = if is_gif { "gif" } else { "mp4" };
     let out_path = work_dir.join(format!("xuat-{out_stamp}.{ext}"));
 
+    // Chữ chèn: render sẵn lớp trong suốt, compositor vẽ pill bo góc khớp preview.
+    let text_pills = render_text_pills(
+        ffmpeg,
+        work_dir,
+        out_stamp,
+        &opts.text_overlays,
+        canvas_w,
+        canvas_h,
+    )?;
+
     // 1. FFmpeg decoder: giải mã đoạn video (có trim chính xác theo frame) -> RGB24.
     let vf_dec = format!("fps={export_fps},scale={dec_w}:{dec_h}:flags=bilinear");
     let mut dec_args: Vec<String> = vec![
@@ -1489,46 +1680,6 @@ pub fn run_export(
         s
     });
 
-    // Chuỗi drawtext cho các đoạn chữ theo thời điểm (textfile tránh lỗi escape nội dung).
-    let drawtext_chain: Option<String> = {
-        let items: Vec<&TextOverlay> = opts
-            .text_overlays
-            .iter()
-            .filter(|o| !o.text.trim().is_empty() && o.end > o.start)
-            .collect();
-        if items.is_empty() {
-            None
-        } else {
-            #[cfg(target_os = "windows")]
-            let fontfile = "C\\:/Windows/Fonts/arial.ttf";
-            #[cfg(target_os = "macos")]
-            let fontfile = "/System/Library/Fonts/Helvetica.ttc";
-            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-            let fontfile = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
-            let mut parts: Vec<String> = Vec::new();
-            for (i, o) in items.iter().enumerate() {
-                let tf = work_dir.join(format!("overlay-{out_stamp}-{i}.txt"));
-                let _ = std::fs::write(&tf, o.text.replace('\n', " "));
-                let tf_esc = tf
-                    .to_string_lossy()
-                    .replace('\\', "/")
-                    .replace(':', "\\:")
-                    .replace('\'', "\\'");
-                let fs = (o.size.clamp(12.0, 96.0) * (canvas_w as f64 / 1280.0)).round().max(10.0);
-                let (r, g, b) = parse_hex_color(&o.color);
-                let s = (o.start - trim_start).max(0.0);
-                let e = (o.end - trim_start).max(s + 0.05);
-                parts.push(format!(
-                    "drawtext=fontfile='{fontfile}':textfile='{tf_esc}':expansion=none:fontsize={fs:.0}:fontcolor=0x{r:02x}{g:02x}{b:02x}:box=1:boxcolor=black@0.45:boxborderw=8:x=(w-text_w)*{:.4}:y=(h-text_h)*{:.4}:enable='between(t,{s:.3},{e:.3})'",
-                    o.x.clamp(0.0, 1.0),
-                    o.y.clamp(0.0, 1.0),
-                    r = r as u32, g = g as u32, b = b as u32
-                ));
-            }
-            Some(parts.join(","))
-        }
-    };
-
     // 2. FFmpeg encoder:
     // - MP4: H.264 + giữ âm thanh gốc đã cắt đồng bộ nếu có.
     // - GIF: palettegen + paletteuse chất lượng cao (sierra2_4a, diff_mode=rectangle).
@@ -1549,14 +1700,9 @@ pub fn run_export(
         "pipe:0".into(),
     ];
     if is_gif {
-        let chain = match &drawtext_chain {
-            Some(dt) => format!(
-                "[0:v]{dt},split[s0][s1];[s0]palettegen=max_colors={gif_colors}:stats_mode=diff[p];[s1][p]paletteuse=dither=sierra2_4a:diff_mode=rectangle"
-            ),
-            None => format!(
-                "[0:v]split[s0][s1];[s0]palettegen=max_colors={gif_colors}:stats_mode=diff[p];[s1][p]paletteuse=dither=sierra2_4a:diff_mode=rectangle"
-            ),
-        };
+        let chain = format!(
+            "[0:v]split[s0][s1];[s0]palettegen=max_colors={gif_colors}:stats_mode=diff[p];[s1][p]paletteuse=dither=sierra2_4a:diff_mode=rectangle"
+        );
         enc_args.extend([
             "-filter_complex".into(),
             chain,
@@ -1573,11 +1719,7 @@ pub fn run_export(
             enc_args.push(format!("{d:.4}"));
         }
         enc_args.extend(["-i".into(), input_path.clone()]);
-        let vf_enc = match &drawtext_chain {
-            Some(dt) => format!("{dt},format=yuv420p"),
-            None => "format=yuv420p".to_string(),
-        };
-        enc_args.extend(["-vf".into(), vf_enc]);
+        enc_args.extend(["-vf".into(), "format=yuv420p".into()]);
         enc_args.extend([
             "-map".into(),
             "0:v:0".into(),
@@ -1823,6 +1965,13 @@ pub fn run_export(
             }
         }
 
+        // 4. Chữ chèn theo thời điểm: nền pill bo góc + chữ, khớp preview.
+        for pill in &text_pills {
+            if t >= pill.start && t <= pill.end {
+                draw_text_pill(&mut out_buf, canvas_w, canvas_h, pill);
+            }
+        }
+
         // Gửi frame cho writer không chặn cứng: kiểm tra hủy/watchdog trong lúc chờ.
         let mut pending = out_buf;
         loop {
@@ -1955,4 +2104,52 @@ fn read_exact_or_eof<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<bool, String>
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod pill_gradient_tests {
+    use super::*;
+
+    #[test]
+    fn text_pill_corners_rounded_not_square() {
+        let (w, h) = (200usize, 100usize);
+        // Lớp chữ giả: hộp đặc alpha ở giữa.
+        let mut rgba = vec![0u8; w * h * 4];
+        for y in 40..60 {
+            for x in 60..140 {
+                let i = (y * w + x) * 4;
+                rgba[i] = 255;
+                rgba[i + 1] = 255;
+                rgba[i + 2] = 255;
+                rgba[i + 3] = 255;
+            }
+        }
+        let pill = TextPill {
+            start: 0.0,
+            end: 1.0,
+            rgba,
+            bbox: (60, 40, 139, 59),
+            font_px: 40.0,
+        };
+        let mut out = vec![200u8; w * h * 3];
+        draw_text_pill(&mut out, w, h, &pill);
+        let px = |x: usize, y: usize| out[(y * w + x) * 3];
+        // Góc pill (ngoài bán kính bo) giữ nguyên nền — không vuông góc.
+        assert_eq!(px(43, 29), 200);
+        // Cạnh giữa pill bị tối đi đúng alpha 0.45.
+        assert_eq!(px(100, 29), 110);
+        // Chữ trắng phủ lên giữa.
+        assert_eq!(px(100, 50), 255);
+    }
+
+    #[test]
+    fn gradient_parser_multi_stop_with_percents() {
+        let stops = parse_css_gradient(
+            "linear-gradient(135deg,#1e1b4b 0%,#4338ca 35%,#9333ea 70%,#db2777 100%)",
+        );
+        assert_eq!(stops.len(), 4);
+        assert_eq!(stops[0], (0.0, [0x1e, 0x1b, 0x4b]));
+        assert_eq!(stops[3], (1.0, [0xdb, 0x27, 0x77]));
+        assert_eq!(sample_gradient(&stops, 0.35), [0x43, 0x38, 0xca]);
+    }
 }

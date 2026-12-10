@@ -785,8 +785,108 @@ fn roi_overlay_cancel(app: tauri::AppHandle) {
     close_roi_overlay(&app);
 }
 
+// ── Project (.ssrproj): lưu/mở, autosave draft, project gần đây ─────────────
+
+/// Ghi file nguyên tử: ghi file tạm cùng thư mục rồi rename đè,
+/// tránh hỏng project nếu app tắt giữa lúc lưu.
+fn write_text_atomic(path: &std::path::Path, contents: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    let tmp = path.with_extension(format!(
+        "tmp-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+    ));
+    std::fs::write(&tmp, contents).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })
+}
+
+fn app_data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+#[tauri::command]
+fn write_text_file(path: String, contents: String) -> Result<(), String> {
+    write_text_atomic(std::path::Path::new(&path), &contents)
+}
+
+#[tauri::command]
+fn read_text_file(path: String) -> Result<String, String> {
+    std::fs::read_to_string(&path).map_err(|e| format!("Không đọc được file: {e}"))
+}
+
+#[tauri::command]
+fn file_exists(path: String) -> bool {
+    !path.trim().is_empty() && std::path::Path::new(&path).is_file()
+}
+
+/// Autosave draft phiên chỉnh sửa (khôi phục khi app đóng/treo bất ngờ).
+#[tauri::command]
+fn save_draft(app: tauri::AppHandle, contents: String) -> Result<(), String> {
+    let dir = app_data_dir(&app)?;
+    write_text_atomic(&dir.join("draft-project.json"), &contents)
+}
+
+#[tauri::command]
+fn load_draft(app: tauri::AppHandle) -> Option<String> {
+    let dir = app_data_dir(&app).ok()?;
+    std::fs::read_to_string(dir.join("draft-project.json")).ok()
+}
+
+#[tauri::command]
+fn clear_draft(app: tauri::AppHandle) {
+    if let Ok(dir) = app_data_dir(&app) {
+        let _ = std::fs::remove_file(dir.join("draft-project.json"));
+    }
+}
+
+fn recent_list(app: &tauri::AppHandle) -> Vec<String> {
+    let Ok(dir) = app_data_dir(app) else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(dir.join("recent-projects.json")) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<String>>(&text).unwrap_or_default()
+}
+
+/// Đưa path lên đầu danh sách gần đây, bỏ trùng, giữ tối đa 8.
+fn push_recent(mut list: Vec<String>, path: &str) -> Vec<String> {
+    list.retain(|p| p != path);
+    list.insert(0, path.to_string());
+    list.truncate(8);
+    list
+}
+
+#[tauri::command]
+fn get_recent_projects(app: tauri::AppHandle) -> Vec<String> {
+    recent_list(&app)
+}
+
+#[tauri::command]
+fn add_recent_project(app: tauri::AppHandle, path: String) -> Vec<String> {
+    let list = push_recent(recent_list(&app), &path);
+    if let Ok(dir) = app_data_dir(&app) {
+        if let Ok(text) = serde_json::to_string(&list) {
+            let _ = write_text_atomic(&dir.join("recent-projects.json"), &text);
+        }
+    }
+    list
+}
+
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             platform_info,
             list_monitors,
@@ -800,7 +900,15 @@ pub fn run() {
             open_roi_overlay,
             roi_overlay_state,
             roi_overlay_confirm,
-            roi_overlay_cancel
+            roi_overlay_cancel,
+            write_text_file,
+            read_text_file,
+            file_exists,
+            save_draft,
+            load_draft,
+            clear_draft,
+            get_recent_projects,
+            add_recent_project
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -809,6 +917,31 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_atomic_write_roundtrip_and_recent() {
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("sra-project-test-{uniq}"));
+        let path = dir.join("demo.ssrproj");
+        let json = r#"{"version":1,"videoPath":"C:\\video.mp4","events":[]}"#;
+        write_text_atomic(&path, json).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), json);
+        // Ghi đè (Ctrl+S lần sau) vẫn đúng nội dung mới.
+        write_text_atomic(&path, "{\"version\":1,\"events\":[1]}").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{\"version\":1,\"events\":[1]}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let list = push_recent(vec!["a".into(), "b".into()], "b");
+        assert_eq!(list, vec!["b".to_string(), "a".to_string()]);
+        let many: Vec<String> = (0..10).map(|i| i.to_string()).collect();
+        assert_eq!(push_recent(many, "x").len(), 8);
+    }
 
     #[test]
     fn windows_bundled_ffmpeg_lookup_order() {

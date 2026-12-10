@@ -1,1 +1,17 @@
-{"$schema": "../gen/schemas/desktop-schema.json", "description": "Quyền mặc định cho cửa sổ chính", "identifier": "default", "permissions": ["core:default"], "windows": ["main", "roi-overlay"]}
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "description": "Quyền mặc định cho cửa sổ chính",
+  "identifier": "default",
+  "permissions": [
+    "core:default",
+    "dialog:allow-open",
+    "dialog:allow-save",
+    "dialog:allow-ask",
+    "dialog:allow-confirm",
+    "dialog:allow-message"
+  ],
+  "windows": [
+    "main",
+    "roi-overlay"
+  ]
+}

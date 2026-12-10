@@ -1,6 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { open as openDialog, save as saveDialog, ask as askDialog } from "@tauri-apps/plugin-dialog";
+import {
+  canonicalProject,
+  normalizeProject,
+  parseProject,
+  projectNameFromPath,
+  serializeProject,
+  type ProjectFile,
+} from "./project";
 
 type CursorEvent = { t: number; x: number; y: number; kind: string };
 type ClickPoint = { t: number; x: number; y: number };
@@ -147,6 +156,18 @@ const BG_PRESETS = [
     name: "Peach Light",
     css: "linear-gradient(135deg,#fff7ed,#fed7aa 52%,#fdba74)",
   },
+  // Gradient mềm nhiều lớp kiểu hình nền macOS (tự phối màu, không dùng asset Apple).
+  // Góc 135deg + stop % để export render khớp preview từng màu.
+  { name: "Hoàng hôn tím", css: "linear-gradient(135deg,#2e1065 0%,#7c3aed 35%,#db2777 70%,#fb923c 100%)" },
+  { name: "Biển sâu", css: "linear-gradient(135deg,#082f49 0%,#0369a1 38%,#0891b2 72%,#2dd4bf 100%)" },
+  { name: "Rừng sương", css: "linear-gradient(135deg,#052e16 0%,#166534 38%,#059669 72%,#a7f3d0 100%)" },
+  { name: "Bình minh hồng", css: "linear-gradient(135deg,#500724 0%,#be185d 35%,#f472b6 70%,#fde68a 100%)" },
+  { name: "Thung lũng xanh", css: "linear-gradient(135deg,#172554 0%,#1d4ed8 38%,#38bdf8 72%,#bae6fd 100%)" },
+  { name: "Sa mạc cát", css: "linear-gradient(135deg,#451a03 0%,#b45309 38%,#f59e0b 72%,#fde68a 100%)" },
+  { name: "Đêm sao", css: "linear-gradient(135deg,#020617 0%,#1e293b 40%,#4338ca 75%,#7e22ce 100%)" },
+  { name: "Hồ băng", css: "linear-gradient(135deg,#0c4a6e 0%,#0284c7 35%,#7dd3fc 70%,#e0f2fe 100%)" },
+  { name: "Vườn xuân", css: "linear-gradient(135deg,#14532d 0%,#65a30d 38%,#facc15 75%,#fef9c3 100%)" },
+  { name: "Núi lửa dịu", css: "linear-gradient(135deg,#450a0a 0%,#991b1b 38%,#ea580c 72%,#fbbf24 100%)" },
   { name: "Solid Indigo", css: "#4338ca" },
   { name: "Solid Black", css: "#000000" },
   { name: "Solid White", css: "#ffffff" },
@@ -590,6 +611,16 @@ export default function App() {
   const [textOverlays, setTextOverlays] = useState<TextOverlay[]>([]);
   const [selectedTextId, setSelectedTextId] = useState<number | null>(null);
   const [exportProgress, setExportProgress] = useState<number | null>(null);
+  const [projectPath, setProjectPath] = useState<string | null>(null);
+  const [lastSavedCanonical, setLastSavedCanonical] = useState("");
+  const [recentProjects, setRecentProjects] = useState<string[]>([]);
+  const [showRecent, setShowRecent] = useState(false);
+  // Ảnh/video overlay: chưa có UI (đợt sau), giữ nguyên qua lưu/mở để không mất dữ liệu.
+  const [mediaOverlays, setMediaOverlays] = useState<unknown[]>([]);
+  const draftReadyRef = useRef(false);
+  const preserveTrimRef = useRef(false);
+  const saveProjectRef = useRef<(saveAs: boolean) => Promise<void>>(async () => {});
+  const openProjectRef = useRef<() => Promise<void>>(async () => {});
   const textDragRef = useRef<{
     id: number;
     grabDX: number;
@@ -638,6 +669,295 @@ export default function App() {
   const clusters = useMemo(() => buildClusters(activeEvents, camCfg), [activeEvents, camCfg]);
   const clicks = useMemo(() => sortedEvents.filter((e) => e.kind === "click"), [sortedEvents]);
   const activeClicks = useMemo(() => activeEvents.filter((e) => e.kind === "click"), [activeEvents]);
+
+  // ── Project (.ssrproj): snapshot toàn bộ trạng thái editor ────────────────
+  const currentProject = useMemo<ProjectFile>(
+    () => ({
+      version: 1,
+      app: "Smart Screen Recorder",
+      savedAt: new Date().toISOString(),
+      videoPath,
+      duration,
+      sourceAspect,
+      events: sortedEvents,
+      editor: {
+        zoom,
+        stability,
+        zoomIn,
+        zoomOut,
+        hold,
+        anticipate,
+        zoomLead,
+        smoothing,
+        highlight,
+        cursorStyle,
+        cursorSize,
+        highlightColor,
+        cursorVisibility,
+        bg,
+        paddingPct,
+        borderRadius,
+        exportAspect,
+        exportFormat,
+        exportFps,
+        compression,
+        trimStart,
+        trimEnd,
+        textOverlays,
+        mediaOverlays,
+        monitorIndex,
+        roiEnabled,
+        roi,
+      },
+    }),
+    [
+      videoPath, duration, sourceAspect, sortedEvents, zoom, stability, zoomIn, zoomOut,
+      hold, anticipate, zoomLead, smoothing, highlight, cursorStyle, cursorSize,
+      highlightColor, cursorVisibility, bg, paddingPct, borderRadius, exportAspect,
+      exportFormat, exportFps, compression, trimStart, trimEnd, textOverlays,
+      mediaOverlays, monitorIndex, roiEnabled, roi,
+    ]
+  );
+  const currentCanonical = useMemo(() => canonicalProject(currentProject), [currentProject]);
+  const hasProjectContent = !!videoPath || events.length > 0 || textOverlays.length > 0;
+  const projectDirty = hasProjectContent && currentCanonical !== lastSavedCanonical;
+  const projectName = projectPath ? projectNameFromPath(projectPath) : "Project mới";
+
+  useEffect(() => {
+    document.title = `${projectDirty ? "● " : ""}${projectName} — Smart Screen Recorder`;
+  }, [projectDirty, projectName]);
+
+  function applyProject(p: ProjectFile, path: string | null, markSaved: boolean) {
+    const e = p.editor;
+    if (objectUrlRef.current) {
+      URL.revokeObjectURL(objectUrlRef.current);
+      objectUrlRef.current = null;
+    }
+    preserveTrimRef.current = true;
+    setVideoPath(p.videoPath);
+    setVideoUrl(p.videoPath ? convertFileSrc(p.videoPath) : "");
+    setEvents(p.events);
+    setDuration(p.duration);
+    setSourceAspect(p.sourceAspect);
+    setZoom(e.zoom);
+    setStability(e.stability);
+    setZoomIn(e.zoomIn);
+    setZoomOut(e.zoomOut);
+    setHold(e.hold);
+    setAnticipate(e.anticipate);
+    setZoomLead(e.zoomLead);
+    setSmoothing(e.smoothing);
+    setHighlight(e.highlight);
+    setCursorStyle(
+      (["classic", "white", "accent", "dot"].includes(e.cursorStyle)
+        ? e.cursorStyle
+        : "classic") as CursorStyle
+    );
+    setCursorSize(e.cursorSize);
+    setHighlightColor(e.highlightColor);
+    setCursorVisibility(e.cursorVisibility === "click" ? "click" : "always");
+    setBg(e.bg);
+    setPaddingPct(e.paddingPct);
+    setBorderRadius(e.borderRadius);
+    setExportAspect(
+      (["original", "16:9", "9:16", "1:1"].includes(e.exportAspect)
+        ? e.exportAspect
+        : "original") as ExportAspect
+    );
+    setExportFormat(e.exportFormat === "gif" ? "gif" : "mp4");
+    setExportFps(e.exportFps);
+    setCompression(
+      (["light", "balanced", "quality"].includes(e.compression)
+        ? e.compression
+        : "balanced") as Compression
+    );
+    setTrimStart(e.trimStart);
+    setTrimEnd(e.trimEnd);
+    setTextOverlays(e.textOverlays);
+    setMediaOverlays(e.mediaOverlays);
+    setMonitorIndex(e.monitorIndex);
+    setRoiEnabled(e.roiEnabled);
+    setRoi(e.roi);
+    setSelectedClick(null);
+    setSelectedTextId(null);
+    setTime(0);
+    setPlaying(false);
+    setProjectPath(path);
+    setLastSavedCanonical(markSaved ? canonicalProject(p) : "");
+  }
+
+  /** Video gốc thiếu/không có đường dẫn: mời người dùng chỉ lại file. Null = hủy. */
+  async function ensureProjectVideo(p: ProjectFile): Promise<ProjectFile | null> {
+    if (p.videoPath && (await invoke<boolean>("file_exists", { path: p.videoPath }))) return p;
+    const picked = await openDialog({
+      title: p.videoPath
+        ? "Không thấy video gốc — hãy chọn lại file video"
+        : "Project chưa có video — hãy chọn file video",
+      multiple: false,
+      filters: [{ name: "Video", extensions: ["mp4", "mov", "mkv", "webm", "avi"] }],
+    });
+    if (!picked || Array.isArray(picked)) return null;
+    return { ...p, videoPath: picked };
+  }
+
+  async function confirmDiscardUnsaved(): Promise<boolean> {
+    if (!projectDirty) return true;
+    try {
+      return await askDialog(
+        "Project đang có thay đổi chưa lưu. Bỏ các thay đổi này và tiếp tục?",
+        {
+          title: "Chưa lưu project",
+          kind: "warning",
+          okLabel: "Bỏ thay đổi",
+          cancelLabel: "Ở lại",
+        }
+      );
+    } catch {
+      return true;
+    }
+  }
+
+  async function saveProject(saveAs: boolean) {
+    try {
+      let path = saveAs ? null : projectPath;
+      if (!path) {
+        const picked = await saveDialog({
+          title: "Lưu project",
+          defaultPath: `${projectName}.ssrproj`,
+          filters: [{ name: "Smart Screen Recorder Project", extensions: ["ssrproj"] }],
+        });
+        if (!picked) return;
+        path = /\.ssrproj$/i.test(picked) ? picked : `${picked}.ssrproj`;
+      }
+      const snapshot: ProjectFile = { ...currentProject, savedAt: new Date().toISOString() };
+      await invoke("write_text_file", { path, contents: serializeProject(snapshot) });
+      setProjectPath(path);
+      setLastSavedCanonical(canonicalProject(snapshot));
+      invoke<string[]>("add_recent_project", { path }).then(setRecentProjects).catch(() => {});
+      setStatus({
+        text: snapshot.videoPath
+          ? `Đã lưu project: ${path}`
+          : `Đã lưu project (chưa gắn video gốc): ${path}`,
+        tone: "ok",
+      });
+    } catch (e) {
+      setStatus({ text: "Lưu project thất bại: " + String(e), tone: "err" });
+    }
+  }
+
+  async function openProjectFromPath(path: string) {
+    const text = await invoke<string>("read_text_file", { path });
+    const parsed = parseProject(text);
+    const withVideo = await ensureProjectVideo(parsed);
+    if (!withVideo) {
+      setStatus({
+        text: "Đã hủy mở project vì chưa chọn lại file video gốc.",
+        tone: "err",
+      });
+      return;
+    }
+    applyProject(withVideo, path, withVideo.videoPath === parsed.videoPath);
+    invoke<string[]>("add_recent_project", { path }).then(setRecentProjects).catch(() => {});
+    setStatus({ text: `Đã mở project: ${path}`, tone: "ok" });
+  }
+
+  async function openProject() {
+    try {
+      if (!(await confirmDiscardUnsaved())) return;
+      const picked = await openDialog({
+        title: "Mở project",
+        multiple: false,
+        filters: [{ name: "Smart Screen Recorder Project", extensions: ["ssrproj", "json"] }],
+      });
+      if (!picked || Array.isArray(picked)) return;
+      await openProjectFromPath(picked);
+    } catch (e) {
+      setStatus({ text: "Mở project thất bại: " + String(e), tone: "err" });
+    }
+  }
+
+  saveProjectRef.current = saveProject;
+  openProjectRef.current = openProject;
+
+  // Ctrl+S lưu project / Ctrl+Shift+S lưu thành / Ctrl+O mở — toàn app,
+  // kể cả khi đang focus ô nhập hay panel (bắt ở capture phase).
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      const key = e.key.toLowerCase();
+      if (key === "s") {
+        e.preventDefault();
+        e.stopPropagation();
+        void saveProjectRef.current(e.shiftKey);
+      } else if (key === "o") {
+        e.preventDefault();
+        e.stopPropagation();
+        void openProjectRef.current();
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, []);
+
+  // Khởi động: nạp project gần đây + mời khôi phục draft phiên trước.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const recent = await invoke<string[]>("get_recent_projects");
+        if (!cancelled) setRecentProjects(recent);
+        const draftText = await invoke<string | null>("load_draft");
+        if (cancelled || !draftText) return;
+        const wrapper = JSON.parse(draftText) as { projectPath?: string | null; project?: unknown };
+        const draft = normalizeProject(wrapper.project);
+        if (!draft.videoPath && draft.events.length === 0 && draft.editor.textOverlays.length === 0) {
+          return;
+        }
+        const restore = await askDialog(
+          "Có phiên chỉnh sửa trước chưa lưu thành project. Khôi phục lại không?",
+          {
+            title: "Khôi phục phiên trước",
+            kind: "info",
+            okLabel: "Khôi phục",
+            cancelLabel: "Bỏ qua",
+          }
+        );
+        if (cancelled) return;
+        if (!restore) {
+          await invoke("clear_draft").catch(() => {});
+          return;
+        }
+        const withVideo = await ensureProjectVideo(draft);
+        // Hủy chọn video vẫn khôi phục cài đặt/chữ để không mất việc.
+        applyProject(withVideo ?? { ...draft, videoPath: "" }, wrapper.projectPath ?? null, false);
+        setStatus({
+          text: withVideo
+            ? "Đã khôi phục phiên chỉnh sửa trước. Bấm Ctrl+S để lưu project."
+            : "Đã khôi phục cài đặt phiên trước nhưng chưa có video gốc.",
+          tone: "ok",
+        });
+      } catch {
+        /* Draft hỏng/không đọc được: bỏ qua, không chặn khởi động. */
+      } finally {
+        draftReadyRef.current = true;
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Autosave draft (debounce) để đóng/treo app không mất phiên chỉnh sửa.
+  useEffect(() => {
+    if (!draftReadyRef.current || recording || !hasProjectContent) return;
+    const id = setTimeout(() => {
+      invoke("save_draft", {
+        contents: JSON.stringify({ projectPath, project: currentProject }),
+      }).catch(() => {});
+    }, 1200);
+    return () => clearTimeout(id);
+  }, [currentProject, projectPath, recording, hasProjectContent]);
 
   useEffect(() => {
     invoke<PlatformInfo>("platform_info").then(setPlatform).catch(() => setPlatform(null));
@@ -843,6 +1163,7 @@ export default function App() {
 
   async function toggleRecord() {
     if (!recording) {
+      if (!(await confirmDiscardUnsaved())) return;
       setBusy("Đang khởi động phiên ghi…");
       try {
         await invoke("start_recording", {
@@ -873,6 +1194,8 @@ export default function App() {
           URL.revokeObjectURL(objectUrlRef.current);
           objectUrlRef.current = null;
         }
+        setProjectPath(null);
+        setLastSavedCanonical("");
         setVideoPath(r.video_path);
         setVideoUrl(convertFileSrc(r.video_path));
         setEvents(r.events);
@@ -895,10 +1218,13 @@ export default function App() {
     }
   }
 
-  function importVideo(f: File) {
+  async function importVideo(f: File) {
+    if (!(await confirmDiscardUnsaved())) return;
     if (objectUrlRef.current) URL.revokeObjectURL(objectUrlRef.current);
     const url = URL.createObjectURL(f);
     objectUrlRef.current = url;
+    setProjectPath(null);
+    setLastSavedCanonical("");
     setVideoUrl(url);
     setVideoPath("");
     setEvents([]);
@@ -914,6 +1240,7 @@ export default function App() {
   }
 
   async function makeSample() {
+    if (!(await confirmDiscardUnsaved())) return;
     setBusy("Đang tạo clip kiểm thử bằng FFmpeg…");
     try {
       const p = await invoke<string>("create_sample_video");
@@ -921,6 +1248,8 @@ export default function App() {
         URL.revokeObjectURL(objectUrlRef.current);
         objectUrlRef.current = null;
       }
+      setProjectPath(null);
+      setLastSavedCanonical("");
       setVideoPath(p);
       setVideoUrl(convertFileSrc(p));
       setEvents(sampleEvents());
@@ -1046,6 +1375,14 @@ export default function App() {
             </svg>
           </div>
           <span className="brand-title">Smart Screen Recorder</span>
+          <span
+            className="project-pill"
+            title={projectPath ?? "Chưa lưu project — bấm Ctrl+S để lưu"}
+          >
+            {projectDirty && <span className="dirty-dot" title="Có thay đổi chưa lưu" />}
+            <span className="project-name">{projectName}</span>
+            {projectDirty && <span className="dirty-label">chưa lưu</span>}
+          </span>
           <span className="sys-pill">
             <span className="dot ok" />
             {backendLabel}
@@ -1070,6 +1407,65 @@ export default function App() {
         </div>
 
         <div className="tb-right">
+          <button
+            className="tb-btn"
+            title="Mở project đã lưu (Ctrl+O)"
+            onClick={() => void openProject()}
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+            </svg>
+            <span>Mở project</span>
+          </button>
+          <button
+            className="tb-btn"
+            title="Lưu project (Ctrl+S) · Lưu thành file khác (Ctrl+Shift+S)"
+            onClick={() => void saveProject(false)}
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" />
+              <polyline points="17 21 17 13 7 13 7 21" />
+              <polyline points="7 3 7 8 15 8" />
+            </svg>
+            <span>Lưu project{projectDirty ? " ●" : ""}</span>
+          </button>
+          {recentProjects.length > 0 && (
+            <div className="recent-wrap">
+              <button
+                className="tb-btn"
+                title="Project mở gần đây"
+                onClick={() => setShowRecent((v) => !v)}
+              >
+                <span>Gần đây</span>
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <polyline points="6 9 12 15 18 9" />
+                </svg>
+              </button>
+              {showRecent && (
+                <div className="recent-menu">
+                  {recentProjects.map((path) => (
+                    <button
+                      key={path}
+                      className="recent-item"
+                      title={path}
+                      onClick={async () => {
+                        setShowRecent(false);
+                        try {
+                          if (!(await confirmDiscardUnsaved())) return;
+                          await openProjectFromPath(path);
+                        } catch (e) {
+                          setStatus({ text: "Mở project thất bại: " + String(e), tone: "err" });
+                        }
+                      }}
+                    >
+                      <b>{projectNameFromPath(path)}</b>
+                      <span>{path}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
           <label className="tb-btn">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
@@ -1157,8 +1553,14 @@ export default function App() {
                             const v = e.currentTarget;
                             if (v.duration && isFinite(v.duration)) {
                               setDuration(v.duration);
-                              setTrimStart(0);
-                              setTrimEnd(v.duration);
+                              // Mở project/khôi phục draft: giữ nguyên trim đã lưu,
+                              // metadata nạp lại không được ghi đè điểm cắt.
+                              if (preserveTrimRef.current) {
+                                preserveTrimRef.current = false;
+                              } else {
+                                setTrimStart(0);
+                                setTrimEnd(v.duration);
+                              }
                             }
                             if (v.videoWidth && v.videoHeight) {
                               setSourceAspect(v.videoWidth / v.videoHeight);
