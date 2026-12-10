@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct CursorEvent {
@@ -45,7 +45,7 @@ pub struct MonitorInfo {
 }
 
 /// Vùng quay ROI theo tỉ lệ 0..1 của màn hình đã chọn.
-#[derive(Deserialize, Clone, Copy)]
+#[derive(Serialize, Deserialize, Clone, Copy)]
 pub struct RoiRect {
     pub x: f64,
     pub y: f64,
@@ -640,6 +640,142 @@ async fn export_video(
     .map_err(|e| format!("Luồng xuất video bị gián đoạn: {e}"))?
 }
 
+/// Trạng thái phiên khoanh vùng ROI trên màn hình thật (cửa sổ overlay).
+struct RoiOverlayState {
+    monitor_index: usize,
+    initial: Option<RoiRect>,
+}
+
+static ROI_OVERLAY: Mutex<Option<RoiOverlayState>> = Mutex::new(None);
+
+#[derive(Serialize, Clone)]
+struct RoiSelected {
+    monitor_index: usize,
+    roi: RoiRect,
+}
+
+fn clamp_roi(r: RoiRect) -> RoiRect {
+    let x = r.x.clamp(0.0, 0.98);
+    let y = r.y.clamp(0.0, 0.98);
+    RoiRect {
+        x,
+        y,
+        width: r.width.clamp(0.01, 1.0 - x),
+        height: r.height.clamp(0.01, 1.0 - y),
+    }
+}
+
+fn close_roi_overlay(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("roi-overlay") {
+        let _ = win.close();
+    }
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.set_focus();
+    }
+}
+
+/// Mở cửa sổ overlay trong suốt phủ đúng màn hình đã chọn để kéo khoanh
+/// vùng quay trực tiếp trên màn hình thật (kiểu Snipping Tool).
+/// Async command: tạo cửa sổ trong sync command có thể deadlock trên Windows.
+#[tauri::command]
+async fn open_roi_overlay(
+    app: tauri::AppHandle,
+    monitor_index: usize,
+    roi: Option<RoiRect>,
+) -> Result<(), String> {
+    let monitors = app.available_monitors().map_err(|e| e.to_string())?;
+    let (index, mon) = match monitors.get(monitor_index) {
+        Some(m) => (monitor_index, m),
+        None => (0, monitors.first().ok_or("Không tìm thấy màn hình nào")?),
+    };
+    // Tọa độ/kích thước vật lý (physical px) của màn hình đích.
+    let pos = *mon.position();
+    let size = *mon.size();
+    let scale = mon.scale_factor().max(0.5);
+    *ROI_OVERLAY.lock().unwrap() = Some(RoiOverlayState {
+        monitor_index: index,
+        initial: roi.map(clamp_roi),
+    });
+
+    // Đã có overlay (mở lại): tái sử dụng, dời sang đúng màn hình + báo frontend reset.
+    if let Some(win) = app.get_webview_window("roi-overlay") {
+        let _ = win.set_position(tauri::PhysicalPosition::new(pos.x, pos.y));
+        let _ = win.set_size(tauri::PhysicalSize::new(size.width, size.height));
+        let _ = win.set_position(tauri::PhysicalPosition::new(pos.x, pos.y));
+        let _ = win.show();
+        let _ = win.set_focus();
+        let _ = app.emit("roi-overlay-reset", ());
+        return Ok(());
+    }
+
+    let win = tauri::WebviewWindowBuilder::new(
+        &app,
+        "roi-overlay",
+        tauri::WebviewUrl::App("index.html#roi-overlay".into()),
+    )
+    .title("Khoanh vùng quay")
+    .transparent(true)
+    .decorations(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .shadow(false)
+    // Loại overlay khỏi mọi capture (Windows WDA_EXCLUDEFROMCAPTURE) và
+    // overlay đóng trước khi quay nên không lọt vào video.
+    .content_protected(true)
+    .no_redirection_bitmap(true)
+    .visible(false)
+    // Vị trí/kích thước logic ban đầu (physical / scale của màn đích);
+    // ngay sau đó chốt lại bằng tọa độ vật lý tuyệt đối để đúng DPI
+    // kể cả khi màn đích khác scale với màn chứa cửa sổ chính.
+    .position(pos.x as f64 / scale, pos.y as f64 / scale)
+    .inner_size(size.width as f64 / scale, size.height as f64 / scale)
+    .build()
+    .map_err(|e| e.to_string())?;
+    // Dời trước để cửa sổ nhận DPI của màn đích, rồi đặt kích thước vật lý,
+    // rồi khẳng định lại vị trí (resize có thể làm Windows dịch cửa sổ).
+    let _ = win.set_position(tauri::PhysicalPosition::new(pos.x, pos.y));
+    let _ = win.set_size(tauri::PhysicalSize::new(size.width, size.height));
+    let _ = win.set_position(tauri::PhysicalPosition::new(pos.x, pos.y));
+    win.show().map_err(|e| e.to_string())?;
+    let _ = win.set_focus();
+    Ok(())
+}
+
+/// ROI ban đầu để overlay vẽ sẵn vùng đang chọn (nếu có).
+#[tauri::command]
+fn roi_overlay_state() -> Option<RoiRect> {
+    ROI_OVERLAY
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|s| s.initial)
+}
+
+#[tauri::command]
+fn roi_overlay_confirm(app: tauri::AppHandle, roi: RoiRect) {
+    let monitor_index = ROI_OVERLAY
+        .lock()
+        .unwrap()
+        .take()
+        .map(|s| s.monitor_index)
+        .unwrap_or(0);
+    close_roi_overlay(&app);
+    let _ = app.emit(
+        "roi-selected",
+        RoiSelected {
+            monitor_index,
+            roi: clamp_roi(roi),
+        },
+    );
+}
+
+#[tauri::command]
+fn roi_overlay_cancel(app: tauri::AppHandle) {
+    *ROI_OVERLAY.lock().unwrap() = None;
+    close_roi_overlay(&app);
+}
+
 pub fn run() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
@@ -650,7 +786,11 @@ pub fn run() {
             stop_recording,
             create_sample_video,
             export_video,
-            open_recordings_folder
+            open_recordings_folder,
+            open_roi_overlay,
+            roi_overlay_state,
+            roi_overlay_confirm,
+            roi_overlay_cancel
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

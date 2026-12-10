@@ -18,7 +18,8 @@
         "title": "Smart Screen Recorder",
         "width": 1280
       }
-    ]
+    ],
+    "macOSPrivateApi": true
   },
   "build": {
     "beforeBuildCommand": "npm run build",
@@ -45,5 +46,5 @@
   },
   "identifier": "com.enteesee.screenrecorder",
   "productName": "Smart Screen Recorder",
-  "version": "0.2.0"
+  "version": "0.2.1"
 }

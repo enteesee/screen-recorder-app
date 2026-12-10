@@ -109,6 +109,45 @@ const BG_PRESETS = [
     name: "Warm Ember",
     css: "linear-gradient(135deg,#7c2d12,#ea580c 52%,#e11d48)",
   },
+  {
+    name: "Sakura Pink",
+    css: "linear-gradient(135deg,#831843,#db2777 52%,#f472b6)",
+  },
+  {
+    name: "Teal Lagoon",
+    css: "linear-gradient(135deg,#042f2e,#0d9488 52%,#2dd4bf)",
+  },
+  {
+    name: "Sunset Amber",
+    css: "linear-gradient(135deg,#431407,#ea580c 52%,#fbbf24)",
+  },
+  {
+    name: "Rose Gold",
+    css: "linear-gradient(135deg,#4c0519,#be123c 52%,#fb7185)",
+  },
+  {
+    name: "Mint Fresh",
+    css: "linear-gradient(135deg,#022c22,#059669 52%,#6ee7b7)",
+  },
+  {
+    name: "Graphite",
+    css: "linear-gradient(135deg,#09090b,#27272a 55%,#52525b)",
+  },
+  {
+    name: "Sky Light",
+    css: "linear-gradient(135deg,#e0f2fe,#7dd3fc 52%,#38bdf8)",
+  },
+  {
+    name: "Lavender Light",
+    css: "linear-gradient(135deg,#ede9fe,#c4b5fd 52%,#a78bfa)",
+  },
+  {
+    name: "Peach Light",
+    css: "linear-gradient(135deg,#fff7ed,#fed7aa 52%,#fdba74)",
+  },
+  { name: "Solid Indigo", css: "#4338ca" },
+  { name: "Solid Black", css: "#000000" },
+  { name: "Solid White", css: "#ffffff" },
 ];
 
 function sampleEvents(): CursorEvent[] {
@@ -540,7 +579,14 @@ export default function App() {
   const [textOverlays, setTextOverlays] = useState<TextOverlay[]>([]);
   const [selectedTextId, setSelectedTextId] = useState<number | null>(null);
   const [exportProgress, setExportProgress] = useState<number | null>(null);
-  const roiDragRef = useRef<{ x: number; y: number } | null>(null);
+  const textDragRef = useRef<{
+    id: number;
+    grabDX: number;
+    grabDY: number;
+    elW: number;
+    elH: number;
+    rect: DOMRect;
+  } | null>(null);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const rafRef = useRef(0);
@@ -594,8 +640,15 @@ export default function App() {
     const unlisten = listen<number>("export-progress", (e) => {
       setExportProgress(Math.min(100, Math.max(0, e.payload)));
     });
+    const unlistenRoi = listen<{ monitor_index: number; roi: Roi }>("roi-selected", (e) => {
+      setMonitorIndex(e.payload.monitor_index);
+      setRoi(e.payload.roi);
+      setRoiEnabled(true);
+      setStatus({ text: "Đã khoanh vùng quay trên màn hình. Bấm quay để ghi đúng vùng này.", tone: "ok" });
+    });
     return () => {
       unlisten.then((fn) => fn()).catch(() => {});
+      unlistenRoi.then((fn) => fn()).catch(() => {});
     };
   }, []);
 
@@ -1181,25 +1234,63 @@ export default function App() {
                     )}
                   </div>
                 )}
-                    {videoUrl &&
-                      textOverlays
-                        .filter((o) => time >= o.start && time <= o.end && o.text.trim())
-                        .map((o) => (
-                          <div
-                            key={o.id}
-                            className="text-overlay"
-                            style={{
-                              left: `${o.x * 100}%`,
-                              top: `${o.y * 100}%`,
-                              color: o.color,
-                              fontSize: `${(o.size / 12.8).toFixed(2)}cqw`,
-                            }}
-                          >
-                            {o.text}
-                          </div>
-                        ))}
                   </div>
                 </div>
+                {videoUrl && (
+                  <div className="text-layer">
+                    {textOverlays
+                      .filter((o) => time >= o.start && time <= o.end && o.text.trim())
+                      .map((o) => (
+                        <div
+                          key={o.id}
+                          className={"text-overlay" + (selectedTextId === o.id ? " selected" : "")}
+                          title="Kéo để đổi vị trí chữ"
+                          style={{
+                            left: `${o.x * 100}%`,
+                            top: `${o.y * 100}%`,
+                            // Khớp export drawtext x=(w-text_w)*x, y=(h-text_h)*y
+                            transform: `translate(${-o.x * 100}%, ${-o.y * 100}%)`,
+                            color: o.color,
+                            fontSize: `${(o.size / 12.8).toFixed(2)}cqw`,
+                          }}
+                          onPointerDown={(e) => {
+                            e.preventDefault();
+                            setSelectedTextId(o.id);
+                            const el = e.currentTarget;
+                            const elRect = el.getBoundingClientRect();
+                            const layer = el.parentElement!.getBoundingClientRect();
+                            textDragRef.current = {
+                              id: o.id,
+                              grabDX: e.clientX - elRect.left,
+                              grabDY: e.clientY - elRect.top,
+                              elW: elRect.width,
+                              elH: elRect.height,
+                              rect: layer,
+                            };
+                            el.setPointerCapture(e.pointerId);
+                          }}
+                          onPointerMove={(e) => {
+                            const d = textDragRef.current;
+                            if (!d || d.id !== o.id) return;
+                            const freeW = Math.max(1, d.rect.width - d.elW);
+                            const freeH = Math.max(1, d.rect.height - d.elH);
+                            patchText(o.id, {
+                              x: Math.min(1, Math.max(0, (e.clientX - d.grabDX - d.rect.left) / freeW)),
+                              y: Math.min(1, Math.max(0, (e.clientY - d.grabDY - d.rect.top) / freeH)),
+                            });
+                          }}
+                          onPointerUp={() => {
+                            textDragRef.current = null;
+                          }}
+                          onPointerCancel={() => {
+                            textDragRef.current = null;
+                          }}
+                        >
+                          {o.text}
+                        </div>
+                      ))}
+                  </div>
+                )}
 
                 {videoUrl && k > 0.03 && (
                   <div className="hud-zoom">
@@ -1547,49 +1638,26 @@ export default function App() {
             </label>
             {roiEnabled && (
               <>
-                <div
-                  className="roi-box"
-                  style={{
-                    aspectRatio: selectedMonitor
-                      ? `${selectedMonitor.width} / ${selectedMonitor.height}`
-                      : "16 / 9",
-                  }}
-                  onPointerDown={(e) => {
-                    const r = e.currentTarget.getBoundingClientRect();
-                    const x = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
-                    const y = Math.min(1, Math.max(0, (e.clientY - r.top) / r.height));
-                    roiDragRef.current = { x, y };
-                    e.currentTarget.setPointerCapture(e.pointerId);
-                    setRoi({ x, y, width: 0.01, height: 0.01 });
-                  }}
-                  onPointerMove={(e) => {
-                    const start = roiDragRef.current;
-                    if (!start) return;
-                    const r = e.currentTarget.getBoundingClientRect();
-                    const x = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
-                    const y = Math.min(1, Math.max(0, (e.clientY - r.top) / r.height));
-                    setRoi({
-                      x: Math.min(start.x, x),
-                      y: Math.min(start.y, y),
-                      width: Math.max(0.05, Math.abs(x - start.x)),
-                      height: Math.max(0.05, Math.abs(y - start.y)),
-                    });
-                  }}
-                  onPointerUp={() => {
-                    roiDragRef.current = null;
+                <button
+                  className="roi-overlay-btn"
+                  disabled={recording}
+                  onClick={async () => {
+                    try {
+                      await invoke("open_roi_overlay", {
+                        monitorIndex: monitors.length ? monitorIndex : 0,
+                        roi,
+                      });
+                    } catch (e) {
+                      setStatus({ text: "Không mở được cửa sổ khoanh vùng: " + String(e), tone: "err" });
+                    }
                   }}
                 >
-                  <div
-                    className="roi-rect"
-                    style={{
-                      left: `${roi.x * 100}%`,
-                      top: `${roi.y * 100}%`,
-                      width: `${roi.width * 100}%`,
-                      height: `${roi.height * 100}%`,
-                    }}
-                  />
-                  <span className="roi-hint">Kéo để khoanh vùng quay</span>
-                </div>
+                  Khoanh vùng trên màn hình
+                </button>
+                <p className="hint-text">
+                  Cửa sổ khoanh vùng hiện phủ kín màn hình đã chọn — kéo chuột trực tiếp
+                  trên màn hình thật, Enter xác nhận, Esc hủy.
+                </p>
                 <div className="roi-presets">
                   <button className="mini-btn" onClick={() => setRoi({ x: 0, y: 0, width: 1, height: 1 })}>
                     Toàn màn
@@ -1598,7 +1666,9 @@ export default function App() {
                     Giữa 80%
                   </button>
                   <span className="ctrl-val">
-                    {Math.round(roi.width * 100)}%×{Math.round(roi.height * 100)}%
+                    {selectedMonitor
+                      ? `${Math.round(roi.width * selectedMonitor.width * selectedMonitor.scale)}×${Math.round(roi.height * selectedMonitor.height * selectedMonitor.scale)} px`
+                      : `${Math.round(roi.width * 100)}%×${Math.round(roi.height * 100)}%`}
                   </span>
                 </div>
               </>
@@ -1749,6 +1819,9 @@ export default function App() {
             {textOverlays.length === 0 && (
               <p className="hint-text">Chưa có đoạn chữ nào. Thêm chữ rồi chỉnh mốc bắt đầu/kết thúc, vị trí, cỡ và màu.</p>
             )}
+            {textOverlays.length > 0 && (
+              <p className="hint-text">Kéo chữ trực tiếp trên khung hình để đổi vị trí.</p>
+            )}
             {textOverlays.map((o) => (
               <div key={o.id} className={"text-card" + (selectedTextId === o.id ? " on" : "")}>
                 <div className="text-card-head">
@@ -1894,6 +1967,10 @@ export default function App() {
                 </div>
               </div>
             )}
+            <div className="ctrl-head">
+              <span>Nền khung</span>
+              <span className="ctrl-val">{BG_PRESETS.find((p) => p.css === bg)?.name ?? ""}</span>
+            </div>
             <div className="swatch-grid">
               {BG_PRESETS.map((preset) => (
                 <button

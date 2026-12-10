@@ -229,7 +229,7 @@ body,
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 308px;
+  grid-template-columns: minmax(0, 1fr) 324px;
 }
 
 .editor-col {
@@ -248,7 +248,7 @@ body,
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 20px 26px;
+  padding: 30px 40px;
   overflow: hidden;
 }
 
@@ -263,11 +263,12 @@ body,
 
 .stage {
   position: relative;
+  container-type: size;
   width: min(100cqw, calc(100cqh * var(--stage-ar, 1.6)));
   height: min(100cqh, calc(100cqw / var(--stage-ar, 1.6)));
-  border-radius: 16px;
+  border-radius: 18px;
   overflow: hidden;
-  box-shadow: 0 28px 70px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.08);
+  box-shadow: 0 32px 80px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.08);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -894,7 +895,7 @@ body,
 }
 
 .insp-section {
-  padding: 15px 16px;
+  padding: 18px 20px;
   border-bottom: 1px solid var(--border);
 }
 
@@ -908,7 +909,7 @@ body,
   text-transform: uppercase;
   letter-spacing: 0.06em;
   color: var(--text-3);
-  margin-bottom: 12px;
+  margin-bottom: 14px;
 }
 
 .ctrl-row {
@@ -1016,8 +1017,8 @@ body,
 }
 
 .swatch {
-  height: 28px;
-  border-radius: 7px;
+  height: 34px;
+  border-radius: 9px;
   border: 1.5px solid rgba(255, 255, 255, 0.12);
   cursor: pointer;
   transition: transform 0.12s, border-color 0.12s, box-shadow 0.12s;
@@ -1125,21 +1126,6 @@ body,
   margin-bottom: 10px; cursor: pointer;
 }
 .check-row input { accent-color: var(--accent); width: 14px; height: 14px; }
-.roi-box {
-  position: relative; width: 100%; max-height: 170px;
-  border-radius: 8px; border: 1px solid var(--border-strong);
-  background: linear-gradient(135deg, rgba(99,102,241,0.16), rgba(255,255,255,0.03));
-  cursor: crosshair; touch-action: none; overflow: hidden; margin-bottom: 8px;
-}
-.roi-rect {
-  position: absolute; border: 1.5px solid var(--accent-hover);
-  background: rgba(99, 102, 241, 0.22); border-radius: 3px;
-  box-shadow: 0 0 0 999px rgba(5, 6, 10, 0.45);
-}
-.roi-hint {
-  position: absolute; left: 8px; bottom: 6px; font-size: 10.5px;
-  color: var(--text-2); pointer-events: none;
-}
 .roi-presets { display: flex; align-items: center; gap: 6px; }
 .roi-presets .ctrl-val { margin-left: auto; }
 .color-row { display: flex; align-items: center; gap: 7px; }
@@ -1166,10 +1152,11 @@ body,
   font-size: 11px; color: var(--text-3);
 }
 .text-overlay {
-  position: absolute; transform: translate(-50%, -50%); z-index: 6;
+  position: absolute; z-index: 6;
   font-weight: 700; line-height: 1.25; text-align: center;
   background: rgba(0,0,0,0.45); padding: 0.18em 0.45em; border-radius: 0.3em;
-  pointer-events: none; white-space: nowrap; max-width: 92%;
+  pointer-events: auto; white-space: nowrap; max-width: 92%;
+  cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none;
   overflow: hidden; text-overflow: ellipsis;
 }
 .tl-text-block {
@@ -1189,3 +1176,123 @@ body,
   transition: width 0.25s ease;
 }
 .export-progress.big { flex: none; width: 100%; height: 8px; }
+
+/* ── v0.2.1: ROI overlay trên màn hình thật + kéo thả chữ ── */
+.roi-overlay-btn {
+  width: 100%;
+  height: 34px;
+  border-radius: 9px;
+  border: 1px solid rgba(129, 140, 248, 0.65);
+  background: var(--accent-soft);
+  color: #eef2ff;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s, border-color 0.14s;
+}
+.roi-overlay-btn:hover:not(:disabled) {
+  background: rgba(99, 102, 241, 0.3);
+  border-color: rgba(129, 140, 248, 0.9);
+}
+.roi-overlay-btn:disabled { opacity: 0.38; cursor: not-allowed; }
+
+html.roi-overlay-mode,
+html.roi-overlay-mode body,
+html.roi-overlay-mode #root {
+  background: transparent !important;
+}
+.roi-overlay-root {
+  position: fixed;
+  inset: 0;
+  cursor: crosshair;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", Roboto, sans-serif;
+}
+.roi-overlay-dim {
+  position: absolute;
+  inset: 0;
+  background: rgba(5, 6, 10, 0.45);
+}
+.roi-overlay-rect {
+  position: absolute;
+  border: 1.5px solid #818cf8;
+  border-radius: 2px;
+  background: rgba(99, 102, 241, 0.08);
+  box-shadow: 0 0 0 9999px rgba(5, 6, 10, 0.55);
+  pointer-events: none;
+}
+.roi-overlay-size {
+  position: absolute;
+  left: 0;
+  top: -26px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: rgba(15, 17, 23, 0.92);
+  border: 1px solid rgba(129, 140, 248, 0.55);
+  color: #eef2ff;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.roi-overlay-hint {
+  position: absolute;
+  left: 50%;
+  top: 22px;
+  transform: translateX(-50%);
+  padding: 7px 14px;
+  border-radius: 999px;
+  background: rgba(15, 17, 23, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #f4f5f8;
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+}
+.roi-overlay-actions {
+  position: absolute;
+  display: flex;
+  gap: 8px;
+}
+.roi-overlay-actions .roi-overlay-btn { width: auto; }
+.roi-overlay-btn {
+  height: 34px;
+  padding: 0 16px;
+  border-radius: 9px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+}
+.roi-overlay-btn.cancel {
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(15, 17, 23, 0.92);
+  color: #f4f5f8;
+}
+.roi-overlay-btn.confirm {
+  border: 1px solid rgba(129, 140, 248, 0.8);
+  background: #6366f1;
+  color: #fff;
+}
+.roi-overlay-btn.confirm:hover { background: #7578f8; }
+
+/* Lớp chữ phủ toàn khung stage (kể cả lề nền) để vị trí khớp export */
+.text-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  pointer-events: none;
+}
+.text-overlay:hover {
+  outline: 1.5px dashed rgba(129, 140, 248, 0.85);
+  outline-offset: 3px;
+}
+.text-overlay.selected {
+  outline: 1.5px solid rgba(129, 140, 248, 0.95);
+  outline-offset: 3px;
+}
+.text-overlay:active { cursor: grabbing; }
