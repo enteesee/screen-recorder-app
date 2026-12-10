@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 type CursorEvent = { t: number; x: number; y: number; kind: string };
 type ClickPoint = { t: number; x: number; y: number };
@@ -24,11 +25,72 @@ type CameraConfig = {
 };
 type ExportAspect = "original" | "16:9" | "9:16" | "1:1";
 type ExportFormat = "mp4" | "gif";
+type ExportFps = 24 | 30 | 60;
+type ExportQuality = "high" | "balanced" | "small";
+type CursorStyle = "mac" | "windows" | "dot" | "ring";
+type CursorVisibility = "always" | "click-only";
+type MonitorInfo = {
+  id: string;
+  name: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  primary: boolean;
+  scale: number;
+};
+type RoiRect = {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+};
+type ExportProgress = {
+  percent: number;
+  frame: number;
+  total_frames: number;
+};
+type TextOverlay = {
+  id: string;
+  text: string;
+  start: number;
+  end: number;
+  x: number;
+  y: number;
+  font_size: number;
+  color: string;
+  bg: boolean;
+};
+
 const ASPECT_OPTIONS: { id: ExportAspect; label: string }[] = [
-  { id: "original", label: "Gốc" },
+  { id: "original", label: "Original" },
   { id: "16:9", label: "16:9" },
   { id: "9:16", label: "9:16" },
   { id: "1:1", label: "1:1" },
+];
+const FPS_OPTIONS: ExportFps[] = [24, 30, 60];
+const QUALITY_OPTIONS: { id: ExportQuality; label: string; hint: string }[] = [
+  { id: "high", label: "High", hint: "CRF 18 · Best sharpness (larger file)" },
+  { id: "balanced", label: "Balanced", hint: "CRF 23 · Good quality & size" },
+  { id: "small", label: "Small", hint: "CRF 28 · Smaller file, max 1280px width" },
+];
+const CURSOR_STYLE_OPTIONS: { id: CursorStyle; label: string }[] = [
+  { id: "mac", label: "Mac" },
+  { id: "windows", label: "Windows" },
+  { id: "dot", label: "Dot" },
+  { id: "ring", label: "Ring" },
+];
+const HIGHLIGHT_PRESETS = ["#facc15", "#38bdf8", "#a855f7", "#10b981", "#f43f5e", "#ffffff"];
+const TEXT_POS_PRESETS: { label: string; x: number; y: number }[] = [
+  { label: "TL", x: 0.16, y: 0.14 },
+  { label: "TC", x: 0.5, y: 0.14 },
+  { label: "TR", x: 0.84, y: 0.14 },
+  { label: "ML", x: 0.16, y: 0.5 },
+  { label: "MC", x: 0.5, y: 0.5 },
+  { label: "MR", x: 0.84, y: 0.5 },
+  { label: "BL", x: 0.16, y: 0.86 },
+  { label: "BC", x: 0.5, y: 0.86 },
+  { label: "BR", x: 0.84, y: 0.86 },
 ];
 type PlatformInfo = {
   os: string;
@@ -428,6 +490,94 @@ function fmtTimecode(s: number) {
   return `${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}.${tenth}`;
 }
 
+function hexToRgb(hex: string): [number, number, number] {
+  const clean = hex.trim().replace(/^#/, "");
+  if (clean.length === 6 && /^[0-9a-fA-F]{6}$/.test(clean)) {
+    return [
+      parseInt(clean.slice(0, 2), 16),
+      parseInt(clean.slice(2, 4), 16),
+      parseInt(clean.slice(4, 6), 16),
+    ];
+  }
+  return [250, 204, 21];
+}
+
+/** Độ mờ con trỏ theo chế độ hiện chuột — đồng nhất với `export.rs::cursor_opacity_at`. */
+function cursorOpacityAt(clicks: CursorEvent[], t: number, visibility: CursorVisibility): number {
+  if (visibility === "always") return 1;
+  const preWin = 0.35;
+  const fadeIn = 0.15;
+  const postWin = 0.8;
+  const fadeOut = 0.25;
+  let best = 0;
+  for (const c of clicks) {
+    const dt = t - c.t / 1000;
+    if (dt < -preWin || dt > postWin) continue;
+    let alpha = 1;
+    if (dt < -preWin + fadeIn) {
+      alpha = smootherstep01((dt + preWin) / fadeIn);
+    } else if (dt > postWin - fadeOut) {
+      alpha = 1 - smootherstep01((dt - (postWin - fadeOut)) / fadeOut);
+    }
+    if (alpha > best) best = alpha;
+  }
+  return best;
+}
+
+function CursorGraphic(props: { style: CursorStyle; highlightColor: string; sizePx: number }) {
+  const { style, highlightColor, sizePx } = props;
+  if (style === "windows") {
+    return (
+      <svg width={sizePx} height={sizePx} viewBox="0 0 32 32" aria-hidden="true">
+        <path
+          d="M4 2.5 L4 25 L9.3 19.9 L12.9 27.6 L15.9 26.2 L12.3 18.6 L19.8 18.6 Z"
+          fill="#ffffff"
+          stroke="#0e0f14"
+          strokeWidth="2.35"
+          strokeLinejoin="round"
+          strokeLinecap="round"
+          paintOrder="stroke fill"
+        />
+      </svg>
+    );
+  }
+  if (style === "dot") {
+    return (
+      <svg width={sizePx} height={sizePx} viewBox="0 0 32 32" aria-hidden="true">
+        <circle
+          cx="16"
+          cy="16"
+          r="9.2"
+          fill={highlightColor}
+          stroke="#ffffff"
+          strokeWidth="2.6"
+        />
+      </svg>
+    );
+  }
+  if (style === "ring") {
+    return (
+      <svg width={sizePx} height={sizePx} viewBox="0 0 32 32" aria-hidden="true">
+        <circle cx="16" cy="16" r="10.2" fill="none" stroke="rgba(14,15,20,0.72)" strokeWidth="5.2" />
+        <circle cx="16" cy="16" r="10.2" fill="none" stroke={highlightColor} strokeWidth="2.8" />
+      </svg>
+    );
+  }
+  return (
+    <svg width={sizePx} height={sizePx} viewBox="0 0 32 32" aria-hidden="true">
+      <path
+        d="M4 2.5 L4 25 L9.3 19.9 L12.9 27.6 L15.9 26.2 L12.3 18.6 L19.8 18.6 Z"
+        fill="#0e0f12"
+        stroke="#ffffff"
+        strokeWidth="2.35"
+        strokeLinejoin="round"
+        strokeLinecap="round"
+        paintOrder="stroke fill"
+      />
+    </svg>
+  );
+}
+
 /** Thanh trượt tinh gọn kiểu Linear có thanh tiến trình tô màu theo tỉ lệ. */
 function SliderRow(props: {
   label: string;
@@ -487,6 +637,20 @@ export default function App() {
   const [sourceAspect, setSourceAspect] = useState(16 / 10);
   const [exportAspect, setExportAspect] = useState<ExportAspect>("original");
   const [exportFormat, setExportFormat] = useState<ExportFormat>("mp4");
+  const [exportFps, setExportFps] = useState<ExportFps>(60);
+  const [exportQuality, setExportQuality] = useState<ExportQuality>("balanced");
+  const [cursorStyle, setCursorStyle] = useState<CursorStyle>("mac");
+  const [cursorSize, setCursorSize] = useState(1.0);
+  const [highlightColor, setHighlightColor] = useState("#facc15");
+  const [cursorVisibility, setCursorVisibility] = useState<CursorVisibility>("always");
+  const [textOverlays, setTextOverlays] = useState<TextOverlay[]>([]);
+  const [selectedTextId, setSelectedTextId] = useState<string | null>(null);
+  const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
+  const [selectedMonitorId, setSelectedMonitorId] = useState<string>("");
+  const [roi, setRoi] = useState<RoiRect | null>(null);
+  const [roiModalOpen, setRoiModalOpen] = useState(false);
+  const [draftRoi, setDraftRoi] = useState<RoiRect | null>(null);
+  const [exportProgress, setExportProgress] = useState<ExportProgress | null>(null);
   const [trimStart, setTrimStart] = useState(0);
   const [trimEnd, setTrimEnd] = useState(0);
   const [bg, setBg] = useState(BG_PRESETS[0].css);
@@ -498,6 +662,8 @@ export default function App() {
   const objectUrlRef = useRef<string | null>(null);
   const trackRef = useRef<HTMLDivElement>(null);
   const dragModeRef = useRef<"none" | "scrub" | "trim-start" | "trim-end">("none");
+  const roiSurfaceRef = useRef<HTMLDivElement>(null);
+  const roiDragStartRef = useRef<{ x: number; y: number } | null>(null);
 
   const activeTrimEnd =
     duration > 0 ? Math.min(duration, trimEnd > 0 ? Math.max(0.2, trimEnd) : duration) : 0;
@@ -535,6 +701,45 @@ export default function App() {
 
   useEffect(() => {
     invoke<PlatformInfo>("platform_info").then(setPlatform).catch(() => setPlatform(null));
+    invoke<MonitorInfo[]>("list_monitors")
+      .then((list) => {
+        if (list.length > 0) {
+          setMonitors(list);
+          const primary = list.find((m) => m.primary) ?? list[0];
+          setSelectedMonitorId((prev) => (prev && list.some((m) => m.id === prev) ? prev : primary.id));
+        }
+      })
+      .catch(() => {
+        const fallback: MonitorInfo = {
+          id: "0",
+          name: "Monitor 1",
+          x: 0,
+          y: 0,
+          width: 1920,
+          height: 1080,
+          primary: true,
+          scale: 1,
+        };
+        setMonitors([fallback]);
+        setSelectedMonitorId("0");
+      });
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    let unlistenFn: (() => void) | null = null;
+    listen<ExportProgress>("export-progress", (ev) => {
+      if (active) setExportProgress(ev.payload);
+    })
+      .then((fn) => {
+        if (active) unlistenFn = fn;
+        else fn();
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      if (unlistenFn) unlistenFn();
+    };
   }, []);
 
   useEffect(() => {
@@ -543,11 +748,15 @@ export default function App() {
     };
   }, []);
 
-  // Phím tắt chuyên nghiệp: Space để phát/tạm dừng, Backspace/Delete để xóa mốc click đang chọn.
+  // Keyboard shortcuts: Space play/pause, Backspace/Delete remove selected click, Escape close ROI modal.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && roiModalOpen) {
+        setRoiModalOpen(false);
+        return;
+      }
       const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA") return;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if (e.code === "Space" && videoUrl) {
         e.preventDefault();
         setPlaying((p) => {
@@ -564,7 +773,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [videoUrl, time, duration, selectedClick, activeTrimStart, activeTrimEnd]);
+  }, [videoUrl, time, duration, selectedClick, activeTrimStart, activeTrimEnd, roiModalOpen]);
 
   // Đồng bộ playhead trực tiếp từ video.currentTime ở 60fps (tôn trọng trim in/out).
   useEffect(() => {
@@ -684,28 +893,121 @@ export default function App() {
     }
   }
 
+  const selectedMonitor: MonitorInfo = useMemo(() => {
+    const found = monitors.find((m) => m.id === selectedMonitorId);
+    if (found) return found;
+    if (monitors.length > 0) return monitors[0];
+    return {
+      id: "0",
+      name: "Monitor 1",
+      x: 0,
+      y: 0,
+      width: platform?.screen_w || 1920,
+      height: platform?.screen_h || 1080,
+      primary: true,
+      scale: 1,
+    };
+  }, [monitors, selectedMonitorId, platform]);
+
+  const highlightRgb = useMemo(() => hexToRgb(highlightColor), [highlightColor]);
+  const cursorOpacity = cursorOpacityAt(activeClicks, time, cursorVisibility);
+  const isCenteredCursor = cursorStyle === "dot" || cursorStyle === "ring";
+  const activeTextOverlays = useMemo(
+    () => textOverlays.filter((ov) => time >= ov.start && time <= ov.end),
+    [textOverlays, time]
+  );
+  const selectedTextOverlay = useMemo(
+    () => textOverlays.find((ov) => ov.id === selectedTextId) ?? null,
+    [textOverlays, selectedTextId]
+  );
+
+  function openRoiModal() {
+    setDraftRoi(roi);
+    setRoiModalOpen(true);
+  }
+
+  function updateRoiFromPointer(clientX: number, clientY: number) {
+    const el = roiSurfaceRef.current;
+    const start = roiDragStartRef.current;
+    if (!el || !start) return;
+    const rect = el.getBoundingClientRect();
+    const cx = Math.min(1, Math.max(0, (clientX - rect.left) / Math.max(1, rect.width)));
+    const cy = Math.min(1, Math.max(0, (clientY - rect.top) / Math.max(1, rect.height)));
+    const x = Math.min(start.x, cx);
+    const y = Math.min(start.y, cy);
+    const width = Math.abs(cx - start.x);
+    const height = Math.abs(cy - start.y);
+    if (width >= 0.03 && height >= 0.03) {
+      setDraftRoi({ x, y, width, height });
+    }
+  }
+
+  function addTextOverlay() {
+    if (!videoUrl) return;
+    const start = Number(time.toFixed(2));
+    const maxEnd = duration > 0 ? duration : start + 3;
+    const end = Number(Math.min(maxEnd, start + 3).toFixed(2));
+    const safeEnd = end > start + 0.1 ? end : Number((start + 1).toFixed(2));
+    const item: TextOverlay = {
+      id: `txt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      text: "Caption text",
+      start,
+      end: safeEnd,
+      x: 0.5,
+      y: 0.86,
+      font_size: 36,
+      color: "#ffffff",
+      bg: true,
+    };
+    setTextOverlays((prev) => [...prev, item].sort((a, b) => a.start - b.start));
+    setSelectedTextId(item.id);
+  }
+
+  function updateTextOverlay(id: string, patch: Partial<TextOverlay>) {
+    setTextOverlays((prev) =>
+      prev.map((ov) => {
+        if (ov.id !== id) return ov;
+        const next = { ...ov, ...patch };
+        if (next.start < 0) next.start = 0;
+        if (next.end < next.start + 0.1) next.end = Number((next.start + 0.1).toFixed(2));
+        return next;
+      })
+    );
+  }
+
+  function deleteTextOverlay(id: string) {
+    setTextOverlays((prev) => prev.filter((ov) => ov.id !== id));
+    if (selectedTextId === id) setSelectedTextId(null);
+  }
+
   async function toggleRecord() {
     if (!recording) {
-      setBusy("Đang khởi động phiên ghi…");
+      setBusy("Starting recording…");
       try {
-        await invoke("start_recording");
+        await invoke("start_recording", {
+          monitorId: selectedMonitorId || null,
+          roi: roi ? { x: roi.x, y: roi.y, width: roi.width, height: roi.height } : null,
+        });
         setPlaying(false);
         setRecording(true);
         setRecSecs(0);
+        const areaDesc = roi
+          ? `${Math.round(roi.width * selectedMonitor.width)}×${Math.round(roi.height * selectedMonitor.height)} area`
+          : "Full screen";
         setStatus({
-          text: "Đang ghi màn hình và theo dõi thao tác chuột theo thời gian thực.",
+          text: `Recording ${selectedMonitor.name} (${areaDesc}) and tracking cursor/clicks in real time.`,
           tone: "idle",
         });
       } catch (e) {
         setStatus({
-          text: "Không thể bắt đầu quay: " + String(e),
+          text: "Could not start recording: " + String(e),
           tone: "err",
         });
       } finally {
         setBusy("");
       }
     } else {
-      setBusy("Đang hoàn tất tệp ghi hình…");
+      setBusy("Finalizing recording…");
       try {
         const r = await invoke<RecordResult>("stop_recording");
         setRecording(false);
@@ -723,12 +1025,12 @@ export default function App() {
         setTime(0);
         const nClick = r.events.filter((e) => e.kind === "click").length;
         setStatus({
-          text: `Đã lưu bản ghi (${nClick} cú click, ${r.events.length} mẫu chuột) — ${r.video_path}`,
+          text: `Saved recording (${nClick} clicks, ${r.events.length} cursor samples) — ${r.video_path}`,
           tone: "ok",
         });
       } catch (e) {
         setRecording(false);
-        setStatus({ text: "Lỗi khi dừng quay: " + String(e), tone: "err" });
+        setStatus({ text: "Error stopping recording: " + String(e), tone: "err" });
       } finally {
         setBusy("");
       }
@@ -780,14 +1082,19 @@ export default function App() {
   async function exportVideo() {
     if (!videoPath) {
       setStatus({
-        text: "Hãy quay màn hình trước khi xuất (video nạp từ trình chọn tệp trình duyệt không có đường dẫn gốc).",
+        text: "Please record a screen or create a sample clip before exporting (browser-picked files have no native path).",
         tone: "err",
       });
       return;
     }
-    const fmtLabel = exportFormat === "gif" ? "GIF (15fps, palette tối ưu)" : "MP4 60fps";
-    const ratioLabel = exportAspect === "original" ? "tỉ lệ gốc" : exportAspect;
-    setBusy(`Đang kết xuất ${fmtLabel} · ${ratioLabel}…`);
+    const effectiveFps = exportFormat === "gif" ? 15 : exportFps;
+    const fmtLabel =
+      exportFormat === "gif"
+        ? "GIF (15fps)"
+        : `MP4 ${effectiveFps}fps (${exportQuality})`;
+    const ratioLabel = exportAspect === "original" ? "Original" : exportAspect;
+    setBusy(`Exporting ${fmtLabel} · ${ratioLabel}…`);
+    setExportProgress({ percent: 0, frame: 0, total_frames: 0 });
     try {
       const out = await invoke<string>("export_video", {
         inputPath: videoPath,
@@ -806,12 +1113,20 @@ export default function App() {
         format: exportFormat,
         trimStart: isTrimmed ? activeTrimStart : null,
         trimEnd: isTrimmed ? activeTrimEnd : null,
+        fps: effectiveFps,
+        quality: exportQuality,
+        cursorStyle,
+        cursorSize,
+        highlightColor,
+        cursorVisibility,
+        textOverlays,
       });
-      setStatus({ text: `Xuất ${exportFormat.toUpperCase()} hoàn tất: ` + out, tone: "ok" });
+      setStatus({ text: `Exported ${exportFormat.toUpperCase()}: ` + out, tone: "ok" });
     } catch (e) {
-      setStatus({ text: "Xuất tệp thất bại: " + String(e), tone: "err" });
+      setStatus({ text: "Export failed: " + String(e), tone: "err" });
     } finally {
       setBusy("");
+      setExportProgress(null);
     }
   }
 
@@ -865,7 +1180,7 @@ export default function App() {
               <path d="M8.5 20.5h7" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
             </svg>
           </div>
-          <span className="brand-title">Quay Màn Hình Thông Minh</span>
+          <span className="brand-title">Smart Screen Recorder</span>
           <span className="sys-pill">
             <span className="dot ok" />
             {backendLabel}
@@ -873,19 +1188,69 @@ export default function App() {
           {platform && (
             <span className="sys-pill">
               <span className={"dot " + (platform.ffmpeg ? "ok" : "warn")} />
-              {platform.ffmpeg ? "FFmpeg" : "Thiếu FFmpeg"}
+              {platform.ffmpeg ? "FFmpeg" : "No FFmpeg"}
             </span>
           )}
         </div>
 
         <div className="tb-center">
+          {monitors.length > 0 && (
+            <select
+              className="monitor-select"
+              title="Select display to record"
+              value={selectedMonitorId}
+              disabled={recording || !!busy}
+              onChange={(e) => {
+                setSelectedMonitorId(e.target.value);
+                setRoi(null);
+              }}
+            >
+              {monitors.map((m, i) => (
+                <option key={m.id} value={m.id}>
+                  {m.name || `Monitor ${i + 1}`} · {m.width}×{m.height}
+                  {m.primary ? " (Primary)" : ""}
+                </option>
+              ))}
+            </select>
+          )}
+          <button
+            className={"tb-btn" + (roi ? " area-active" : "")}
+            onClick={openRoiModal}
+            disabled={recording || !!busy}
+            title="Select a screen region (ROI) to record"
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M6 2v4H2" />
+              <path d="M18 2v4h4" />
+              <path d="M6 22v-4H2" />
+              <path d="M18 22v-4h4" />
+              <rect x="6" y="6" width="12" height="12" rx="1" strokeDasharray="3 2" />
+            </svg>
+            <span>Select area</span>
+          </button>
+          {roi && (
+            <span className="roi-chip" title="Active capture area">
+              <span>
+                {Math.round(roi.width * selectedMonitor.width)}×
+                {Math.round(roi.height * selectedMonitor.height)}
+              </span>
+              <button
+                className="roi-chip-clear"
+                title="Reset to Full screen"
+                disabled={recording}
+                onClick={() => setRoi(null)}
+              >
+                ×
+              </button>
+            </span>
+          )}
           <button
             className={"rec-pill" + (recording ? " live" : "")}
             onClick={toggleRecord}
             disabled={!!busy}
           >
             <span className={"rec-led" + (recording ? " live" : "")} />
-            <span>{recording ? `Dừng quay · ${fmtClock(recSecs)}` : "Quay màn hình"}</span>
+            <span>{recording ? `Stop · ${fmtClock(recSecs)}` : "Record"}</span>
           </button>
         </div>
 
@@ -896,7 +1261,7 @@ export default function App() {
               <polyline points="17 8 12 3 7 8" />
               <line x1="12" y1="3" x2="12" y2="15" />
             </svg>
-            <span>Nạp video</span>
+            <span>Import</span>
             <input
               type="file"
               accept="video/*"
@@ -907,17 +1272,17 @@ export default function App() {
 
           <button
             className="tb-btn"
-            title="Mở thư mục chứa video đã quay và xuất"
+            title="Open recordings & exports folder"
             onClick={() =>
               invoke<string>("open_recordings_folder")
-                .then((d) => setStatus({ text: "Thư mục lưu trữ: " + d, tone: "idle" }))
+                .then((d) => setStatus({ text: "Folder: " + d, tone: "idle" }))
                 .catch((e) => setStatus({ text: String(e), tone: "err" }))
             }
           >
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
             </svg>
-            <span>Thư mục</span>
+            <span>Folder</span>
           </button>
 
           <button
@@ -934,7 +1299,7 @@ export default function App() {
                 <line x1="12" y1="15" x2="12" y2="3" />
               </svg>
             )}
-            <span>{exportFormat === "gif" ? "Xuất GIF" : "Xuất MP4"}</span>
+            <span>{exportFormat === "gif" ? "Export GIF" : "Export MP4"}</span>
           </button>
         </div>
       </header>
@@ -985,40 +1350,43 @@ export default function App() {
                             }
                           }}
                         />
-                    {activeRipples.map((rp) => (
-                      <div
-                        key={rp.key}
-                        className="ripple"
-                        style={{
-                          left: `${rp.x * 100}%`,
-                          top: `${rp.y * 100}%`,
-                          width: rp.size,
-                          height: rp.size,
-                          opacity: rp.opacity,
-                        }}
-                      />
-                    ))}
-                    {sortedEvents.length > 0 && (
+                    {activeRipples.map((rp) => {
+                      const [rr, rg, rb] = highlightRgb;
+                      return (
+                        <div
+                          key={rp.key}
+                          className="ripple"
+                          style={{
+                            left: `${rp.x * 100}%`,
+                            top: `${rp.y * 100}%`,
+                            width: rp.size,
+                            height: rp.size,
+                            opacity: rp.opacity,
+                            borderColor: highlightColor,
+                            background: `radial-gradient(circle, rgba(${rr},${rg},${rb},0.28) 0%, rgba(${rr},${rg},${rb},0.08) 55%, rgba(${rr},${rg},${rb},0) 100%)`,
+                            boxShadow: `0 0 0 3px rgba(${rr},${rg},${rb},0.22)`,
+                          }}
+                        />
+                      );
+                    })}
+                    {sortedEvents.length > 0 && cursorOpacity > 0.004 && (
                       <div
                         className="cursor"
                         style={{
                           left: `${cur.x * 100}%`,
                           top: `${cur.y * 100}%`,
-                          transform: `translate(-12.5%, -7.8125%) scale(${pressScale / scale})`,
-                          transformOrigin: "12.5% 7.8125%",
+                          opacity: cursorOpacity,
+                          transform: isCenteredCursor
+                            ? `translate(-50%, -50%) scale(${(cursorSize * pressScale) / scale})`
+                            : `translate(-12.5%, -7.8125%) scale(${(cursorSize * pressScale) / scale})`,
+                          transformOrigin: isCenteredCursor ? "50% 50%" : "12.5% 7.8125%",
                         }}
                       >
-                        <svg width="24" height="24" viewBox="0 0 32 32" aria-hidden="true">
-                          <path
-                            d="M4 2.5 L4 25 L9.3 19.9 L12.9 27.6 L15.9 26.2 L12.3 18.6 L19.8 18.6 Z"
-                            fill="#0e0f12"
-                            stroke="#ffffff"
-                            strokeWidth="2.35"
-                            strokeLinejoin="round"
-                            strokeLinecap="round"
-                            paintOrder="stroke fill"
-                          />
-                        </svg>
+                        <CursorGraphic
+                          style={cursorStyle}
+                          highlightColor={highlightColor}
+                          sizePx={24}
+                        />
                       </div>
                     )}
                   </div>
@@ -1070,6 +1438,24 @@ export default function App() {
                     )}
                   </div>
                 )}
+                    {videoUrl && activeTextOverlays.length > 0 && (
+                      <div className="screen-overlays">
+                        {activeTextOverlays.map((ov) => (
+                          <div
+                            key={ov.id}
+                            className={"stage-text-item " + (ov.bg ? "with-bg" : "no-bg")}
+                            style={{
+                              left: `${ov.x * 100}%`,
+                              top: `${ov.y * 100}%`,
+                              color: ov.color,
+                              fontSize: `${(ov.font_size / 1280) * 100}cqw`,
+                            }}
+                          >
+                            {ov.text}
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -1171,11 +1557,19 @@ export default function App() {
                   disabled={!videoUrl}
                   onClick={addZoomPoint}
                 >
-                  + Mốc zoom
+                  + Zoom
+                </button>
+                <button
+                  className="mini-btn"
+                  disabled={!videoUrl}
+                  onClick={addTextOverlay}
+                  title="Add text overlay at current playhead (3s default)"
+                >
+                  + Add text
                 </button>
                 {selectedClick && (
                   <button className="mini-btn danger" onClick={deleteSelectedClick}>
-                    Xóa ({fmtTimecode(selectedClick.t / 1000)})
+                    Delete ({fmtTimecode(selectedClick.t / 1000)})
                   </button>
                 )}
               </div>
@@ -1310,7 +1704,7 @@ export default function App() {
                         <button
                           key={`${c.t}-${i}`}
                           className={"tl-keyframe" + (isSel ? " active" : "")}
-                          title={`Click tại ${fmtTimecode(c.t / 1000)} — chọn để xem hoặc bấm Delete để xóa`}
+                          title={`Click at ${fmtTimecode(c.t / 1000)} — select to inspect or press Delete`}
                           style={{ left: `${(c.t / 1000 / duration) * 100}%` }}
                           onPointerDown={(e) => e.stopPropagation()}
                           onClick={(e) => {
@@ -1324,6 +1718,40 @@ export default function App() {
                 </div>
               </div>
 
+              {/* Lane 3: Text overlays */}
+              {textOverlays.length > 0 && (
+                <div className="tl-lane compact" style={{ marginTop: 4 }}>
+                  <span className="lane-label">Text</span>
+                  <div className="lane-track">
+                    {duration > 0 &&
+                      textOverlays.map((ov) => {
+                        const leftPct = Math.min(100, Math.max(0, (ov.start / duration) * 100));
+                        const widthPct = Math.max(
+                          2,
+                          ((Math.min(duration, ov.end) - Math.max(0, ov.start)) / duration) * 100
+                        );
+                        const isSel = selectedTextId === ov.id;
+                        return (
+                          <div
+                            key={ov.id}
+                            className={"tl-text-bar" + (isSel ? " active" : "")}
+                            title={`${ov.text} (${fmtTimecode(ov.start)} – ${fmtTimecode(ov.end)})`}
+                            style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                            onPointerDown={(e) => e.stopPropagation()}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelectedTextId(ov.id);
+                              seekTo(ov.start);
+                            }}
+                          >
+                            <span>{ov.text || "(empty)"}</span>
+                          </div>
+                        );
+                      })}
+                  </div>
+                </div>
+              )}
+
               {/* Playhead */}
               {duration > 0 && (
                 <div
@@ -1336,6 +1764,25 @@ export default function App() {
                 </div>
               )}
             </div>
+
+            {exportProgress !== null && (
+              <div className="export-progress-strip" role="progressbar" aria-valuenow={exportProgress.percent} aria-valuemin={0} aria-valuemax={100}>
+                <div className="export-progress-head">
+                  <span>Exporting… {exportProgress.percent}%</span>
+                  {exportProgress.total_frames > 0 && (
+                    <span className="export-progress-sub">
+                      Frame {exportProgress.frame} / {exportProgress.total_frames}
+                    </span>
+                  )}
+                </div>
+                <div className="export-progress-track">
+                  <div
+                    className="export-progress-fill"
+                    style={{ width: `${Math.min(100, Math.max(0, exportProgress.percent))}%` }}
+                  />
+                </div>
+              </div>
+            )}
 
             <div className="status-bar">
               <span className={"status-dot " + (busy ? "busy" : status.tone)} />
@@ -1396,9 +1843,37 @@ export default function App() {
           </div>
 
           <div className="insp-section">
-            <div className="insp-title">Con trỏ & Highlight</div>
+            <div className="insp-title">Cursor & Highlight</div>
+            <div className="ctrl-row">
+              <div className="ctrl-head">
+                <span>Cursor style</span>
+                <span className="ctrl-val">
+                  {CURSOR_STYLE_OPTIONS.find((o) => o.id === cursorStyle)?.label}
+                </span>
+              </div>
+              <div className="seg-grid cols-4">
+                {CURSOR_STYLE_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.id}
+                    className={"seg-btn" + (cursorStyle === opt.id ? " on" : "")}
+                    onClick={() => setCursorStyle(opt.id)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
             <SliderRow
-              label="Làm mượt quỹ đạo chuột"
+              label="Cursor size"
+              valueText={`${cursorSize.toFixed(2)}×`}
+              min={0.75}
+              max={2.0}
+              step={0.05}
+              value={cursorSize}
+              onChange={setCursorSize}
+            />
+            <SliderRow
+              label="Cursor smoothing"
               valueText={`${Math.round(smoothing * 100)}%`}
               min={0}
               max={1}
@@ -1407,23 +1882,235 @@ export default function App() {
               onChange={setSmoothing}
             />
             <SliderRow
-              label="Vòng highlight click"
-              valueText={highlight === 0 ? "Tắt" : `${highlight}px`}
+              label="Click ripple size"
+              valueText={highlight === 0 ? "Off" : `${highlight}px`}
               min={0}
               max={110}
               step={2}
               value={highlight}
               onChange={setHighlight}
             />
+            <div className="ctrl-row">
+              <div className="ctrl-head">
+                <span>Highlight color</span>
+                <span className="ctrl-val">{highlightColor.toUpperCase()}</span>
+              </div>
+              <div className="color-row">
+                <input
+                  type="color"
+                  className="color-picker"
+                  value={highlightColor}
+                  onChange={(e) => setHighlightColor(e.target.value)}
+                />
+                <div className="color-presets">
+                  {HIGHLIGHT_PRESETS.map((hex) => (
+                    <button
+                      key={hex}
+                      className={"color-dot" + (highlightColor.toLowerCase() === hex ? " on" : "")}
+                      style={{ background: hex }}
+                      title={hex}
+                      onClick={() => setHighlightColor(hex)}
+                    />
+                  ))}
+                </div>
+              </div>
+            </div>
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={cursorVisibility === "click-only"}
+                onChange={(e) =>
+                  setCursorVisibility(e.target.checked ? "click-only" : "always")
+                }
+              />
+              <span>Show cursor only on click</span>
+            </label>
           </div>
 
           <div className="insp-section">
-            <div className="insp-title">Khung hình & Xuất tệp</div>
+            <div className="insp-title-row">
+              <div className="insp-title">Text Overlays</div>
+              <button
+                className="mini-btn"
+                disabled={!videoUrl}
+                onClick={addTextOverlay}
+              >
+                + Add text
+              </button>
+            </div>
+            {textOverlays.length === 0 ? (
+              <div className="empty-text-hint">
+                Add captions timed to the playhead. They appear in both preview and export.
+              </div>
+            ) : (
+              <div className="text-list">
+                {textOverlays.map((ov) => (
+                  <div
+                    key={ov.id}
+                    className={"text-item-row" + (selectedTextId === ov.id ? " on" : "")}
+                    onClick={() => {
+                      setSelectedTextId(ov.id);
+                      seekTo(ov.start);
+                    }}
+                  >
+                    <div className="text-item-meta">
+                      <b>{ov.text || "(empty text)"}</b>
+                      <span>
+                        {fmtTimecode(ov.start)} – {fmtTimecode(ov.end)} · {ov.font_size}px
+                      </span>
+                    </div>
+                    <button
+                      className="roi-chip-clear"
+                      title="Delete text overlay"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        deleteTextOverlay(ov.id);
+                      }}
+                    >
+                      ×
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+            {selectedTextOverlay && (
+              <div className="text-editor-card">
+                <input
+                  className="text-input"
+                  type="text"
+                  value={selectedTextOverlay.text}
+                  placeholder="Enter overlay text…"
+                  onChange={(e) =>
+                    updateTextOverlay(selectedTextOverlay.id, { text: e.target.value })
+                  }
+                />
+                <div className="time-pair">
+                  <label className="time-field">
+                    <span>Start (s)</span>
+                    <input
+                      className="text-input"
+                      type="number"
+                      min={0}
+                      max={duration > 0 ? duration : 9999}
+                      step={0.1}
+                      value={selectedTextOverlay.start}
+                      onChange={(e) =>
+                        updateTextOverlay(selectedTextOverlay.id, {
+                          start: Math.max(0, Number(e.target.value) || 0),
+                        })
+                      }
+                    />
+                  </label>
+                  <label className="time-field">
+                    <span>End (s)</span>
+                    <input
+                      className="text-input"
+                      type="number"
+                      min={0.1}
+                      max={duration > 0 ? duration : 9999}
+                      step={0.1}
+                      value={selectedTextOverlay.end}
+                      onChange={(e) =>
+                        updateTextOverlay(selectedTextOverlay.id, {
+                          end: Math.max(0.1, Number(e.target.value) || 0.1),
+                        })
+                      }
+                    />
+                  </label>
+                </div>
+                <div className="ctrl-row" style={{ marginBottom: 0 }}>
+                  <div className="ctrl-head">
+                    <span>Position</span>
+                    <span className="ctrl-val">
+                      {Math.round(selectedTextOverlay.x * 100)}%, {Math.round(selectedTextOverlay.y * 100)}%
+                    </span>
+                  </div>
+                  <div className="pos-grid">
+                    {TEXT_POS_PRESETS.map((p) => {
+                      const active =
+                        Math.abs(selectedTextOverlay.x - p.x) < 0.03 &&
+                        Math.abs(selectedTextOverlay.y - p.y) < 0.03;
+                      return (
+                        <button
+                          key={p.label}
+                          className={"pos-btn" + (active ? " on" : "")}
+                          onClick={() =>
+                            updateTextOverlay(selectedTextOverlay.id, { x: p.x, y: p.y })
+                          }
+                        >
+                          {p.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                <SliderRow
+                  label="Position X"
+                  valueText={`${Math.round(selectedTextOverlay.x * 100)}%`}
+                  min={0.05}
+                  max={0.95}
+                  step={0.01}
+                  value={selectedTextOverlay.x}
+                  onChange={(v) => updateTextOverlay(selectedTextOverlay.id, { x: v })}
+                />
+                <SliderRow
+                  label="Position Y"
+                  valueText={`${Math.round(selectedTextOverlay.y * 100)}%`}
+                  min={0.05}
+                  max={0.95}
+                  step={0.01}
+                  value={selectedTextOverlay.y}
+                  onChange={(v) => updateTextOverlay(selectedTextOverlay.id, { y: v })}
+                />
+                <SliderRow
+                  label="Font size"
+                  valueText={`${selectedTextOverlay.font_size}px`}
+                  min={18}
+                  max={72}
+                  step={2}
+                  value={selectedTextOverlay.font_size}
+                  onChange={(v) => updateTextOverlay(selectedTextOverlay.id, { font_size: v })}
+                />
+                <div className="color-row" style={{ justifyContent: "space-between" }}>
+                  <div className="color-row">
+                    <input
+                      type="color"
+                      className="color-picker"
+                      value={selectedTextOverlay.color}
+                      onChange={(e) =>
+                        updateTextOverlay(selectedTextOverlay.id, { color: e.target.value })
+                      }
+                    />
+                    <span className="ctrl-val">{selectedTextOverlay.color.toUpperCase()}</span>
+                  </div>
+                  <label className="check-row" style={{ marginTop: 0 }}>
+                    <input
+                      type="checkbox"
+                      checked={selectedTextOverlay.bg}
+                      onChange={(e) =>
+                        updateTextOverlay(selectedTextOverlay.id, { bg: e.target.checked })
+                      }
+                    />
+                    <span>Backdrop</span>
+                  </label>
+                </div>
+                <button
+                  className="mini-btn danger"
+                  onClick={() => deleteTextOverlay(selectedTextOverlay.id)}
+                >
+                  Delete text
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="insp-section">
+            <div className="insp-title">Frame & Export</div>
             <div className="ctrl-row">
               <div className="ctrl-head">
-                <span>Tỉ lệ khung xuất</span>
+                <span>Aspect ratio</span>
                 <span className="ctrl-val">
-                  {exportAspect === "original" ? "Gốc" : exportAspect}
+                  {exportAspect === "original" ? "Original" : exportAspect}
                 </span>
               </div>
               <div className="seg-grid cols-4">
@@ -1440,9 +2127,9 @@ export default function App() {
             </div>
             <div className="ctrl-row">
               <div className="ctrl-head">
-                <span>Định dạng xuất</span>
+                <span>Format</span>
                 <span className="ctrl-val">
-                  {exportFormat === "gif" ? "GIF · 15fps" : "MP4 · 60fps"}
+                  {exportFormat === "gif" ? "GIF · 15fps" : `MP4 · ${exportFps}fps`}
                 </span>
               </div>
               <div className="seg-grid cols-2">
@@ -1456,10 +2143,53 @@ export default function App() {
                   className={"seg-btn" + (exportFormat === "gif" ? " on" : "")}
                   onClick={() => setExportFormat("gif")}
                 >
-                  GIF (Ảnh động)
+                  GIF (Animated)
                 </button>
               </div>
             </div>
+            {exportFormat === "mp4" && (
+              <>
+                <div className="ctrl-row">
+                  <div className="ctrl-head">
+                    <span>FPS</span>
+                    <span className="ctrl-val">{exportFps} fps</span>
+                  </div>
+                  <div className="seg-grid cols-3">
+                    {FPS_OPTIONS.map((fpsVal) => (
+                      <button
+                        key={fpsVal}
+                        className={"seg-btn" + (exportFps === fpsVal ? " on" : "")}
+                        onClick={() => setExportFps(fpsVal)}
+                      >
+                        {fpsVal} fps
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="ctrl-row">
+                  <div className="ctrl-head">
+                    <span>Quality</span>
+                    <span className="ctrl-val">
+                      {QUALITY_OPTIONS.find((q) => q.id === exportQuality)?.label}
+                    </span>
+                  </div>
+                  <div className="seg-grid cols-3">
+                    {QUALITY_OPTIONS.map((q) => (
+                      <button
+                        key={q.id}
+                        className={"seg-btn" + (exportQuality === q.id ? " on" : "")}
+                        onClick={() => setExportQuality(q.id)}
+                      >
+                        {q.label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="ctrl-hint">
+                    {QUALITY_OPTIONS.find((q) => q.id === exportQuality)?.hint}
+                  </div>
+                </div>
+              </>
+            )}
             <div className="swatch-grid">
               {BG_PRESETS.map((preset) => (
                 <button
@@ -1472,7 +2202,7 @@ export default function App() {
               ))}
             </div>
             <SliderRow
-              label="Lề khung"
+              label="Frame padding"
               valueText={`${paddingPct.toFixed(1)}%`}
               min={0}
               max={10}
@@ -1481,7 +2211,7 @@ export default function App() {
               onChange={setPaddingPct}
             />
             <SliderRow
-              label="Bo góc màn hình"
+              label="Corner radius"
               valueText={`${borderRadius}px`}
               min={0}
               max={28}
@@ -1493,33 +2223,148 @@ export default function App() {
 
           <div className="insp-section specs-card">
             <div className="spec-row">
-              <span>Ổn định pan</span>
+              <span>Pan stabilization</span>
               <b>Dead zone · Hysteresis</b>
             </div>
             <div className="spec-row">
-              <span>Định dạng & tỉ lệ</span>
+              <span>Output</span>
               <b>
-                {exportFormat.toUpperCase()} {exportFormat === "gif" ? "15fps" : "60fps"} ·{" "}
-                {exportAspect === "original" ? "Gốc" : exportAspect}
+                {exportFormat.toUpperCase()} {exportFormat === "gif" ? "15fps" : `${exportFps}fps · ${exportQuality}`} ·{" "}
+                {exportAspect === "original" ? "Original" : exportAspect}
               </b>
             </div>
             <div className="spec-row">
-              <span>Đoạn xuất</span>
+              <span>Clip range</span>
               <b>
                 {duration > 0
                   ? isTrimmed
-                    ? `Đã cắt (${trimmedDuration.toFixed(1)}s)`
-                    : `Toàn bộ (${duration.toFixed(1)}s)`
-                  : "Chưa nạp video"}
+                    ? `Trimmed (${trimmedDuration.toFixed(1)}s)`
+                    : `Full (${duration.toFixed(1)}s)`
+                  : "No video loaded"}
               </b>
             </div>
             <div className="spec-row">
-              <span>Âm thanh</span>
-              <b>{exportFormat === "gif" ? "Không (GIF)" : "Giữ nguyên (AAC)"}</b>
+              <span>Text overlays</span>
+              <b>{textOverlays.length}</b>
+            </div>
+            <div className="spec-row">
+              <span>Audio</span>
+              <b>{exportFormat === "gif" ? "None (GIF)" : "Original (AAC)"}</b>
             </div>
           </div>
         </aside>
       </div>
+
+      {/* ROI SELECTION OVERLAY */}
+      {roiModalOpen && (
+        <div className="roi-overlay">
+          <div className="roi-header">
+            <div className="roi-header-left">
+              <h3>Select capture area</h3>
+              <span className="sys-pill">
+                {selectedMonitor.name} · {selectedMonitor.width}×{selectedMonitor.height}
+                {selectedMonitor.primary ? " (Primary)" : ""}
+              </span>
+              {draftRoi && (
+                <span className="roi-chip">
+                  {Math.round(draftRoi.width * selectedMonitor.width)} ×{" "}
+                  {Math.round(draftRoi.height * selectedMonitor.height)} px
+                </span>
+              )}
+            </div>
+            <div className="roi-header-actions">
+              <button
+                className="tb-btn"
+                onClick={() => {
+                  setDraftRoi(null);
+                  setRoi(null);
+                  setRoiModalOpen(false);
+                }}
+              >
+                Full screen
+              </button>
+              <button className="tb-btn" onClick={() => setRoiModalOpen(false)}>
+                Cancel
+              </button>
+              <button
+                className="tb-btn primary"
+                onClick={() => {
+                  setRoi(draftRoi);
+                  setRoiModalOpen(false);
+                }}
+              >
+                {draftRoi ? "Apply area" : "Use full screen"}
+              </button>
+            </div>
+          </div>
+
+          <div className="roi-stage-wrap">
+            <div
+              ref={roiSurfaceRef}
+              className="roi-monitor-surface"
+              style={{
+                ["--mon-ar" as string]: String(
+                  selectedMonitor.width / Math.max(1, selectedMonitor.height)
+                ),
+              }}
+              onPointerDown={(e) => {
+                const rect = e.currentTarget.getBoundingClientRect();
+                const sx = Math.min(1, Math.max(0, (e.clientX - rect.left) / Math.max(1, rect.width)));
+                const sy = Math.min(1, Math.max(0, (e.clientY - rect.top) / Math.max(1, rect.height)));
+                roiDragStartRef.current = { x: sx, y: sy };
+                e.currentTarget.setPointerCapture(e.pointerId);
+              }}
+              onPointerMove={(e) => {
+                if (!roiDragStartRef.current) return;
+                updateRoiFromPointer(e.clientX, e.clientY);
+              }}
+              onPointerUp={(e) => {
+                if (!roiDragStartRef.current) return;
+                updateRoiFromPointer(e.clientX, e.clientY);
+                roiDragStartRef.current = null;
+              }}
+            >
+              {!draftRoi && (
+                <div className="roi-surface-hint">
+                  <b>Click and drag to select capture area</b>
+                  <span>
+                    Simulated {selectedMonitor.name} ({selectedMonitor.width}×{selectedMonitor.height})
+                  </span>
+                </div>
+              )}
+              {draftRoi && (
+                <div
+                  className="roi-selection-box"
+                  style={{
+                    left: `${draftRoi.x * 100}%`,
+                    top: `${draftRoi.y * 100}%`,
+                    width: `${draftRoi.width * 100}%`,
+                    height: `${draftRoi.height * 100}%`,
+                  }}
+                >
+                  <div className="roi-selection-badge">
+                    <span>
+                      {Math.round(draftRoi.width * selectedMonitor.width)} ×{" "}
+                      {Math.round(draftRoi.height * selectedMonitor.height)} px
+                    </span>
+                    <button
+                      className="roi-chip-clear"
+                      title="Clear area"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setDraftRoi(null);
+                      }}
+                    >
+                      ×
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* FLOATING RECORDING HUD */}
       {recording && (

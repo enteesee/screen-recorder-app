@@ -11,6 +11,82 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tauri::Emitter;
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct MonitorInfo {
+    pub id: String,
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+    pub scale: f64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug)]
+pub struct RoiRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl RoiRect {
+    pub fn sanitized(&self) -> Self {
+        let x = self.x.clamp(0.0, 0.95);
+        let y = self.y.clamp(0.0, 0.95);
+        let width = self.width.clamp(0.05, (1.0 - x).max(0.05));
+        let height = self.height.clamp(0.05, (1.0 - y).max(0.05));
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CaptureRegion {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+impl CaptureRegion {
+    fn from_monitor_and_roi(mon: &MonitorInfo, roi: Option<RoiRect>) -> Self {
+        let mw = (mon.width as f64).max(1.0);
+        let mh = (mon.height as f64).max(1.0);
+        if let Some(r) = roi {
+            let r = r.sanitized();
+            Self {
+                x: mon.x as f64 + r.x * mw,
+                y: mon.y as f64 + r.y * mh,
+                w: (r.width * mw).max(1.0),
+                h: (r.height * mh).max(1.0),
+            }
+        } else {
+            Self {
+                x: mon.x as f64,
+                y: mon.y as f64,
+                w: mw,
+                h: mh,
+            }
+        }
+    }
+
+    /// Chuẩn hóa tọa độ màn hình `(px, py)` về `(0..1, 0..1)` trong vùng quay.
+    /// Trả về `(x_clamped, y_clamped, is_inside_roi)`.
+    fn normalize_point(&self, px: f64, py: f64) -> (f64, f64, bool) {
+        let nx = (px - self.x) / self.w.max(1.0);
+        let ny = (py - self.y) / self.h.max(1.0);
+        let inside = (0.0..=1.0).contains(&nx) && (0.0..=1.0).contains(&ny);
+        (nx.clamp(0.0, 1.0), ny.clamp(0.0, 1.0), inside)
+    }
+}
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct CursorEvent {
@@ -157,6 +233,12 @@ mod cg {
         pub fn CGEventSourceButtonState(state_id: i32, button: u32) -> bool;
         pub fn CGMainDisplayID() -> u32;
         pub fn CGDisplayBounds(display: u32) -> CGRect;
+        pub fn CGGetActiveDisplayList(
+            max_displays: u32,
+            active_displays: *mut u32,
+            display_count: *mut u32,
+        ) -> i32;
+        pub fn CGDisplayPixelsWide(display: u32) -> usize;
     }
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
@@ -209,6 +291,67 @@ fn screen_size() -> (u32, u32) {
     (1920, 1080)
 }
 
+fn list_monitors_impl() -> Vec<MonitorInfo> {
+    #[cfg(target_os = "windows")]
+    {
+        let mons = capture::windows::list_monitors();
+        if !mons.is_empty() {
+            return mons;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let mut ids = [0u32; 16];
+        let mut count: u32 = 0;
+        if cg::CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) == 0
+            && count > 0
+        {
+            let main_id = cg::CGMainDisplayID();
+            let mut out = Vec::with_capacity(count as usize);
+            for (i, &did) in ids[..(count as usize).min(ids.len())].iter().enumerate() {
+                let b = cg::CGDisplayBounds(did);
+                let pw = cg::CGDisplayPixelsWide(did) as f64;
+                let w = b.size.width.max(1.0);
+                let h = b.size.height.max(1.0);
+                let scale = if pw > 0.0 {
+                    (pw / w).clamp(1.0, 4.0)
+                } else {
+                    1.0
+                };
+                out.push(MonitorInfo {
+                    id: did.to_string(),
+                    name: format!("Monitor {}", i + 1),
+                    x: b.origin.x.round() as i32,
+                    y: b.origin.y.round() as i32,
+                    width: w.round() as u32,
+                    height: h.round() as u32,
+                    primary: did == main_id,
+                    scale,
+                });
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+    }
+    let (w, h) = screen_size();
+    vec![MonitorInfo {
+        id: "0".into(),
+        name: "Monitor 1".into(),
+        x: 0,
+        y: 0,
+        width: w,
+        height: h,
+        primary: true,
+        scale: 1.0,
+    }]
+}
+
+#[tauri::command]
+fn list_monitors() -> Vec<MonitorInfo> {
+    list_monitors_impl()
+}
+
 #[tauri::command]
 fn platform_info() -> PlatformInfo {
     let (w, h) = screen_size();
@@ -231,7 +374,7 @@ fn spawn_cursor_logger(
     stop_flag: Arc<AtomicBool>,
     events: Arc<Mutex<Vec<CursorEvent>>>,
     started: Instant,
-    screen: (f64, f64),
+    region: CaptureRegion,
 ) {
     std::thread::spawn(move || {
         let mut was_down = false;
@@ -240,17 +383,25 @@ fn spawn_cursor_logger(
         while !stop_flag.load(Ordering::Relaxed) {
             if let Some((px, py, down)) = mouse_state() {
                 let t = started.elapsed().as_millis() as u64;
-                let x = (px / screen.0).clamp(0.0, 1.0);
-                let y = (py / screen.1).clamp(0.0, 1.0);
+                let (x, y, inside) = region.normalize_point(px, py);
                 if down && !was_down {
-                    events.lock().unwrap().push(CursorEvent { t, x, y, kind: "click".into() });
-                    last_pos = (px, py);
-                    last_push = Instant::now();
+                    // Bỏ qua click nằm ngoài vùng ROI để camera không zoom vào ngoài khung quay.
+                    if inside {
+                        events
+                            .lock()
+                            .unwrap()
+                            .push(CursorEvent { t, x, y, kind: "click".into() });
+                        last_pos = (px, py);
+                        last_push = Instant::now();
+                    }
                 } else if (px - last_pos.0).abs() + (py - last_pos.1).abs() > 1.0
                     || last_push.elapsed() >= Duration::from_millis(100)
                 {
-                    // Mẫu đường chuột thật ~60Hz khi di chuyển, heartbeat 10Hz khi đứng yên.
-                    events.lock().unwrap().push(CursorEvent { t, x, y, kind: "move".into() });
+                    // Mẫu đường chuột thật ~60Hz khi di chuyển (clamp vào biên ROI), heartbeat 10Hz khi đứng yên.
+                    events
+                        .lock()
+                        .unwrap()
+                        .push(CursorEvent { t, x, y, kind: "move".into() });
                     last_pos = (px, py);
                     last_push = Instant::now();
                 }
@@ -262,13 +413,39 @@ fn spawn_cursor_logger(
 }
 
 #[tauri::command]
-fn start_recording() -> Result<String, String> {
+fn start_recording(
+    monitor_id: Option<String>,
+    roi: Option<RoiRect>,
+) -> Result<String, String> {
     let mut slot = RECORDING.lock().map_err(|_| "Lỗi khóa trạng thái quay".to_string())?;
     if slot.is_some() {
         return Err("Đang quay rồi".into());
     }
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
     let video_path = work_dir().join(format!("quay-{stamp}.mp4"));
+
+    let monitors = list_monitors_impl();
+    let selected_mon = monitor_id
+        .as_deref()
+        .and_then(|wanted| monitors.iter().find(|m| m.id == wanted))
+        .or_else(|| monitors.iter().find(|m| m.primary))
+        .or_else(|| monitors.first())
+        .cloned()
+        .unwrap_or_else(|| {
+            let (w, h) = screen_size();
+            MonitorInfo {
+                id: "0".into(),
+                name: "Monitor 1".into(),
+                x: 0,
+                y: 0,
+                width: w,
+                height: h,
+                primary: true,
+                scale: 1.0,
+            }
+        });
+    let sanitized_roi = roi.map(|r| r.sanitized());
+    let region = CaptureRegion::from_monitor_and_roi(&selected_mon, sanitized_roi);
 
     #[cfg(target_os = "macos")]
     let (backend, started) = {
@@ -285,8 +462,16 @@ fn start_recording() -> Result<String, String> {
         ];
         let helper = candidates.iter().find(|c| c.exists()).cloned()
             .ok_or("Chưa có helper quay ScreenCaptureKit (sck-record)")?;
-        let mut child = Command::new(&helper)
-            .arg(&video_path)
+        let mut cmd = Command::new(&helper);
+        cmd.arg(&video_path);
+        if !selected_mon.id.is_empty() && selected_mon.id != "0" {
+            cmd.arg("--display").arg(&selected_mon.id);
+        }
+        if let Some(r) = sanitized_roi {
+            cmd.arg("--roi")
+                .arg(format!("{:.6},{:.6},{:.6},{:.6}", r.x, r.y, r.width, r.height));
+        }
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(std::fs::File::create(work_dir().join("sck-record.log")).map(Stdio::from).unwrap_or_else(|_| Stdio::null()))
@@ -321,26 +506,30 @@ fn start_recording() -> Result<String, String> {
         if mouse_state().is_none() {
             return Err("Không đọc được vị trí chuột thật trên Windows.".into());
         }
-        let (rec, started) = capture::windows::WindowsRecorder::start(video_path.clone())?;
+        let (rec, started) = capture::windows::WindowsRecorder::start(
+            video_path.clone(),
+            Some(selected_mon.id.clone()),
+            sanitized_roi,
+        )?;
         (CaptureBackend::Windows(rec), started)
     };
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let (backend, started): (CaptureBackend, Instant) = {
+        let _ = (&selected_mon, &sanitized_roi, &region);
         return Err("Hệ điều hành này chưa được hỗ trợ quay màn hình.".into());
     };
 
-    let (w, h) = screen_size();
     let stop_flag = Arc::new(AtomicBool::new(false));
     let events = Arc::new(Mutex::new(Vec::new()));
-    spawn_cursor_logger(stop_flag.clone(), events.clone(), started, (w as f64, h as f64));
+    spawn_cursor_logger(stop_flag.clone(), events.clone(), started, region);
     *slot = Some(Recording {
         backend,
         stop_flag,
         events,
         started,
         video_path: video_path.clone(),
-        screen: (w as f64, h as f64),
+        screen: (region.w, region.h),
     });
     Ok(video_path.to_string_lossy().to_string())
 }
@@ -445,6 +634,7 @@ fn create_sample_video() -> Result<String, String> {
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn export_video(
+    app: tauri::AppHandle,
     input_path: String,
     events: Vec<CursorEvent>,
     zoom: f64,
@@ -461,6 +651,13 @@ async fn export_video(
     format: Option<String>,
     trim_start: Option<f64>,
     trim_end: Option<f64>,
+    fps: Option<u32>,
+    quality: Option<String>,
+    cursor_style: Option<String>,
+    cursor_size: Option<f64>,
+    highlight_color: Option<String>,
+    cursor_visibility: Option<String>,
+    text_overlays: Option<Vec<export::TextOverlay>>,
 ) -> Result<String, String> {
     let ffmpeg = ffmpeg_path().ok_or("Chưa có FFmpeg trên máy")?;
     let opts = export::ExportOptions {
@@ -480,10 +677,20 @@ async fn export_video(
         format: export::ExportFormat::from_str_opt(format.as_deref()),
         trim_start,
         trim_end,
+        fps,
+        quality: export::ExportQuality::from_str_opt(quality.as_deref()),
+        cursor_style: export::CursorStyle::from_str_opt(cursor_style.as_deref()),
+        cursor_size: cursor_size.unwrap_or(1.0),
+        highlight_color: highlight_color.unwrap_or_else(|| "#facc15".into()),
+        cursor_visibility: export::CursorVisibility::from_str_opt(cursor_visibility.as_deref()),
+        text_overlays: text_overlays.unwrap_or_default(),
     };
     let dir = work_dir();
     tauri::async_runtime::spawn_blocking(move || {
-        export::run_export(&ffmpeg, &dir, input_path, events, opts)
+        let on_progress: Box<dyn FnMut(export::ExportProgress) + Send> = Box::new(move |prog| {
+            let _ = app.emit("export-progress", prog);
+        });
+        export::run_export(&ffmpeg, &dir, input_path, events, opts, Some(on_progress))
     })
     .await
     .map_err(|e| format!("Luồng xuất video bị gián đoạn: {e}"))?
@@ -493,6 +700,7 @@ pub fn run() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             platform_info,
+            list_monitors,
             cursor_position,
             start_recording,
             stop_recording,
@@ -770,7 +978,15 @@ mod tests {
                 format: export::ExportFormat::Mp4,
                 trim_start: None,
                 trim_end: None,
+                fps: Some(60),
+                quality: export::ExportQuality::Balanced,
+                cursor_style: export::CursorStyle::Mac,
+                cursor_size: 1.0,
+                highlight_color: "#facc15".into(),
+                cursor_visibility: export::CursorVisibility::Always,
+                text_overlays: Vec::new(),
             },
+            None,
         )
         .expect("export phải chạy được");
         let elapsed = t0.elapsed().as_secs_f64();
@@ -840,7 +1056,15 @@ mod tests {
                     format: fmt,
                     trim_start: ts,
                     trim_end: te,
+                    fps: Some(60),
+                    quality: export::ExportQuality::Balanced,
+                    cursor_style: export::CursorStyle::Mac,
+                    cursor_size: 1.0,
+                    highlight_color: "#facc15".into(),
+                    cursor_visibility: export::CursorVisibility::Always,
+                    text_overlays: Vec::new(),
                 },
+                None,
             )
             .unwrap_or_else(|e| panic!("export {label} lỗi: {e}"));
             let meta_f = std::fs::metadata(&out).expect("file metadata");
@@ -851,5 +1075,103 @@ mod tests {
             );
             assert!(meta_f.len() > 20_000, "{label} quá nhỏ: {}B", meta_f.len());
         }
+    }
+
+    #[test]
+    fn roi_normalization_ignores_outside_clicks_and_clamps_cursor() {
+        let mon = MonitorInfo {
+            id: "mon-2".into(),
+            name: "Monitor 2".into(),
+            x: 1920,
+            y: 0,
+            width: 1000,
+            height: 800,
+            primary: false,
+            scale: 1.0,
+        };
+        let roi = RoiRect {
+            x: 0.2,
+            y: 0.25,
+            width: 0.5,
+            height: 0.5,
+        };
+        let region = CaptureRegion::from_monitor_and_roi(&mon, Some(roi));
+        // ROI covers x=[2120, 2620], y=[200, 600]
+        let (cx, cy, inside) = region.normalize_point(2370.0, 400.0);
+        assert!(inside);
+        assert!((cx - 0.5).abs() < 1e-6);
+        assert!((cy - 0.5).abs() < 1e-6);
+
+        let (ox, oy, outside) = region.normalize_point(1950.0, 750.0);
+        assert!(!outside);
+        assert_eq!(ox, 0.0);
+        assert_eq!(oy, 1.0);
+    }
+
+    #[test]
+    fn cursor_visibility_click_only_fade_window() {
+        let ev = CursorEvent {
+            t: 5000,
+            x: 0.5,
+            y: 0.5,
+            kind: "click".into(),
+        };
+        let clicks = vec![&ev];
+        assert_eq!(
+            export::cursor_opacity_at(&clicks, 4.0, export::CursorVisibility::ClickOnly),
+            0.0
+        );
+        assert_eq!(
+            export::cursor_opacity_at(&clicks, 5.0, export::CursorVisibility::ClickOnly),
+            1.0
+        );
+        let mid_fade = export::cursor_opacity_at(&clicks, 5.68, export::CursorVisibility::ClickOnly);
+        assert!(mid_fade > 0.0 && mid_fade < 1.0, "fade={mid_fade}");
+        assert_eq!(
+            export::cursor_opacity_at(&clicks, 6.0, export::CursorVisibility::ClickOnly),
+            0.0
+        );
+        assert_eq!(
+            export::cursor_opacity_at(&clicks, 4.0, export::CursorVisibility::Always),
+            1.0
+        );
+    }
+
+    #[test]
+    fn drawtext_filter_escapes_and_applies_trim() {
+        let overlays = vec![export::TextOverlay {
+            id: "1".into(),
+            text: "Step 1: 50% done".into(),
+            start: 4.0,
+            end: 7.5,
+            x: 0.5,
+            y: 0.85,
+            font_size: 36.0,
+            color: "#ffffff".into(),
+            bg: true,
+        }];
+        let f = export::build_drawtext_filter(&overlays, 2.0, Some(6.0), 40, 20, 1280, 720, 1.0)
+            .expect("filter should be built");
+        assert!(f.contains("expansion=none"));
+        assert!(f.contains("Step 1\\: 50% done"));
+        assert!(f.contains("between(t,2.000,5.500)"));
+        assert!(f.contains("box=1"));
+    }
+
+    #[test]
+    fn small_quality_limits_canvas_width_to_1280() {
+        let (cw, ch, _px, _py, iw, ih) = export::compute_layout_for_quality(
+            2560,
+            1440,
+            5.0,
+            export::AspectRatio::Original,
+            export::ExportFormat::Mp4,
+            export::ExportQuality::Small,
+        );
+        assert!(cw <= 1280, "cw={cw}");
+        assert_eq!(cw % 2, 0);
+        assert_eq!(ch % 2, 0);
+        assert_eq!(iw % 2, 0);
+        assert_eq!(ih % 2, 0);
     }
 }

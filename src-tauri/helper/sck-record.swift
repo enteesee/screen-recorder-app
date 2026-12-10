@@ -1,13 +1,23 @@
 // Quay màn hình macOS bằng ScreenCaptureKit, ghi MP4 H.264.
-// Dùng: sck-record <file.mp4>  — dừng bằng SIGINT/SIGTERM hoặc gửi "q" qua stdin.
+// Dùng: sck-record <file.mp4> [--display <display_id>] [--roi <x>,<y>,<w>,<h>]
+// (roi là tọa độ chuẩn hóa 0..1 trong màn hình đã chọn; dừng bằng SIGINT/SIGTERM hoặc gửi "q" qua stdin.)
 import AVFoundation
 import CoreMedia
 import Foundation
 import ScreenCaptureKit
 import CoreGraphics
 
+struct NormalizedRoi {
+    let x: Double
+    let y: Double
+    let width: Double
+    let height: Double
+}
+
 final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     let outputURL: URL
+    let targetDisplayID: CGDirectDisplayID?
+    let roi: NormalizedRoi?
     var stream: SCStream?
     var writer: AVAssetWriter?
     var input: AVAssetWriterInput?
@@ -16,20 +26,53 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     var stopping = false
     let queue = DispatchQueue(label: "sck.record")
 
-    init(url: URL) { outputURL = url }
+    init(url: URL, displayID: CGDirectDisplayID?, roi: NormalizedRoi?) {
+        outputURL = url
+        targetDisplayID = displayID
+        self.roi = roi
+    }
 
     func start() async throws {
         if !CGPreflightScreenCaptureAccess() {
             _ = CGRequestScreenCaptureAccess()
         }
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        guard let display = content.displays.first else {
-            throw NSError(domain: "sck", code: 1, userInfo: [NSLocalizedDescriptionKey: "Không thấy màn hình"])
+        let display: SCDisplay?
+        if let wanted = targetDisplayID {
+            display = content.displays.first(where: { $0.displayID == wanted }) ?? content.displays.first
+        } else {
+            display = content.displays.first
         }
+        guard let display else {
+            throw NSError(domain: "sck", code: 1, userInfo: [NSLocalizedDescriptionKey: "No active display found"])
+        }
+
         let filter = SCContentFilter(display: display, excludingWindows: [])
         let config = SCStreamConfiguration()
-        config.width = display.width * 2
-        config.height = display.height * 2
+        let pixelW = CGDisplayPixelsWide(display.displayID)
+        let scale: Double = (pixelW > 0 && display.width > 0)
+            ? max(1.0, Double(pixelW) / Double(display.width))
+            : 2.0
+
+        if let roi = roi {
+            let dw = Double(display.width)
+            let dh = Double(display.height)
+            let nx = max(0.0, min(0.95, roi.x))
+            let ny = max(0.0, min(0.95, roi.y))
+            let nw = max(0.05, min(1.0 - nx, roi.width))
+            let nh = max(0.05, min(1.0 - ny, roi.height))
+            let rx = nx * dw
+            let ry = ny * dh
+            let rw = max(16.0, nw * dw)
+            let rh = max(16.0, nh * dh)
+            // SCStreamConfiguration.sourceRect dùng tọa độ points trong màn hình được chọn.
+            config.sourceRect = CGRect(x: rx, y: ry, width: rw, height: rh)
+            config.width = max(16, Int((rw * scale).rounded()) & ~1)
+            config.height = max(16, Int((rh * scale).rounded()) & ~1)
+        } else {
+            config.width = max(16, Int((Double(display.width) * scale).rounded()) & ~1)
+            config.height = max(16, Int((Double(display.height) * scale).rounded()) & ~1)
+        }
         config.minimumFrameInterval = CMTime(value: 1, timescale: 30)
         config.showsCursor = false
         config.pixelFormat = kCVPixelFormatType_32BGRA
@@ -92,12 +135,31 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
 
 let args = CommandLine.arguments
 guard args.count > 1 else {
-    FileHandle.standardError.write("usage: sck-record <file.mp4>\n".data(using: .utf8)!)
+    FileHandle.standardError.write("usage: sck-record <file.mp4> [--display <id>] [--roi <x>,<y>,<w>,<h>]\n".data(using: .utf8)!)
     exit(2)
 }
 let url = URL(fileURLWithPath: args[1])
+var parsedDisplayID: CGDirectDisplayID? = nil
+var parsedRoi: NormalizedRoi? = nil
+var idx = 2
+while idx < args.count {
+    if args[idx] == "--display", idx + 1 < args.count {
+        if let v = UInt32(args[idx + 1]) {
+            parsedDisplayID = CGDirectDisplayID(v)
+        }
+        idx += 2
+    } else if args[idx] == "--roi", idx + 1 < args.count {
+        let parts = args[idx + 1].split(separator: ",").compactMap { Double($0) }
+        if parts.count == 4 {
+            parsedRoi = NormalizedRoi(x: parts[0], y: parts[1], width: parts[2], height: parts[3])
+        }
+        idx += 2
+    } else {
+        idx += 1
+    }
+}
 try? FileManager.default.removeItem(at: url)
-let recorder = Recorder(url: url)
+let recorder = Recorder(url: url, displayID: parsedDisplayID, roi: parsedRoi)
 
 signal(SIGINT, SIG_IGN)
 signal(SIGTERM, SIG_IGN)

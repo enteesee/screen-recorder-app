@@ -2,13 +2,18 @@
 //! Media Foundation H.264 SinkWriter + Win32 cursor/click polling.
 //!
 //! Thiết kế:
-//! - Quay màn hình chính (primary monitor) qua `IGraphicsCaptureItemInterop::CreateForMonitor`.
+//! - Liệt kê màn hình qua `EnumDisplayMonitors` + `GetMonitorInfoW` (`list_monitors`),
+//!   chọn đúng màn hình theo `monitor_id` qua `IGraphicsCaptureItemInterop::CreateForMonitor`.
+//! - Hỗ trợ quay vùng ROI (`roi: Option<RoiRect>`): WGC luôn capture toàn bộ texture của màn đã chọn
+//!   vào staging texture CPU BGRA; trước khi ghi vào `IMFSinkWriter`, ta cắt trực tiếp lát hàng/cột
+//!   `(crop_x, crop_y, crop_w, crop_h)` ngay trong vòng lặp `copy_nonoverlapping` của `write_bgra_sample`
+//!   và khởi tạo `IMFSinkWriter` đúng kích thước chẵn `(crop_w, crop_h)`. Cách này đơn giản nhất,
+//!   không tốn thêm pass GPU/texture trung gian mà vẫn cho video MP4 đúng vùng ROI từng pixel.
 //! - Tắt cursor gốc trong video (`SetIsCursorCaptureEnabled(false)`) để editor/export vẽ lại cursor sắc nét.
 //! - Dùng `Direct3D11CaptureFramePool::CreateFreeThreaded` trên worker thread riêng (MTA),
 //!   copy texture GPU -> staging CPU BGRA -> ghi H.264 MP4 bằng `IMFSinkWriter` kèm timestamp đồng bộ
 //!   từ `Direct3D11CaptureFrame::SystemRelativeTime`.
-//! - Bắt vị trí chuột & nút trái toàn cục bằng `GetCursorPos` / `GetAsyncKeyState` (~60Hz ở cursor logger chung),
-//!   chuẩn hóa theo `GetSystemMetrics(SM_CXSCREEN/SM_CYSCREEN)`.
+//! - Bắt vị trí chuột & nút trái toàn cục bằng `GetCursorPos` / `GetAsyncKeyState` (~60Hz ở cursor logger chung).
 //! - TODO(wasapi-loopback): Thu âm hệ thống (WASAPI loopback) + mic thành track audio thứ 2 vào
 //!   `IMFSinkWriter` (chưa bật ở bản này để tránh rủi ro lỗi đồng bộ/compile khi chưa có máy Windows test audio).
 
@@ -20,12 +25,12 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use windows::core::{Interface, PCWSTR};
+use windows::core::{Interface, BOOL, PCWSTR};
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
-use windows::Win32::Foundation::{HMODULE, POINT};
+use windows::Win32::Foundation::{HMODULE, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
 };
@@ -36,7 +41,10 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice};
-use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromPoint, DEVMODEW,
+    ENUM_CURRENT_SETTINGS, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTOPRIMARY,
+};
 use windows::Win32::Media::MediaFoundation::{
     MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
     MFCreateSinkWriterFromURL, MFMediaType_Video, MFShutdown, MFStartup, MFVideoFormat_H264,
@@ -57,6 +65,118 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 pub const BACKEND: &str = "windows-graphics-capture";
+const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
+
+struct EnumeratedMonitor {
+    hmonitor: HMONITOR,
+    info: crate::MonitorInfo,
+}
+
+unsafe extern "system" fn enum_monitor_cb(
+    hmonitor: HMONITOR,
+    _hdc: HDC,
+    _lprect: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    let list = &mut *(lparam.0 as *mut Vec<(HMONITOR, MONITORINFOEXW)>);
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    if GetMonitorInfoW(hmonitor, &mut info.monitorInfo as *mut MONITORINFO).as_bool() {
+        list.push((hmonitor, info));
+    }
+    BOOL(1)
+}
+
+fn enumerate_monitors() -> Vec<EnumeratedMonitor> {
+    let mut raw: Vec<(HMONITOR, MONITORINFOEXW)> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(enum_monitor_cb),
+            LPARAM(&mut raw as *mut Vec<(HMONITOR, MONITORINFOEXW)> as isize),
+        );
+    }
+
+    raw.into_iter()
+        .enumerate()
+        .map(|(idx, (hmonitor, mi))| {
+            let rc = mi.monitorInfo.rcMonitor;
+            let width = (rc.right - rc.left).max(1) as u32;
+            let height = (rc.bottom - rc.top).max(1) as u32;
+            let primary = (mi.monitorInfo.dwFlags & MONITORINFOF_PRIMARY_FLAG) != 0;
+
+            let nul = mi
+                .szDevice
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(mi.szDevice.len());
+            let dev_name = String::from_utf16_lossy(&mi.szDevice[..nul]);
+
+            let mut scale = 1.0f64;
+            unsafe {
+                let mut dm = DEVMODEW::default();
+                dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+                if EnumDisplaySettingsW(
+                    PCWSTR(mi.szDevice.as_ptr()),
+                    ENUM_CURRENT_SETTINGS,
+                    &mut dm,
+                )
+                .as_bool()
+                    && dm.dmPelsWidth > 0
+                    && width > 0
+                {
+                    scale = (dm.dmPelsWidth as f64 / width as f64).clamp(1.0, 4.0);
+                }
+            }
+
+            let id = if dev_name.is_empty() {
+                idx.to_string()
+            } else {
+                dev_name
+            };
+            let name = format!("Monitor {}", idx + 1);
+            EnumeratedMonitor {
+                hmonitor,
+                info: crate::MonitorInfo {
+                    id,
+                    name,
+                    x: rc.left,
+                    y: rc.top,
+                    width,
+                    height,
+                    primary,
+                    scale,
+                },
+            }
+        })
+        .collect()
+}
+
+pub fn list_monitors() -> Vec<crate::MonitorInfo> {
+    enumerate_monitors().into_iter().map(|m| m.info).collect()
+}
+
+fn resolve_hmonitor(monitor_id: Option<&str>) -> HMONITOR {
+    let mons = enumerate_monitors();
+    if let Some(wanted) = monitor_id {
+        if let Some(m) = mons.iter().find(|m| m.info.id == wanted) {
+            return m.hmonitor;
+        }
+        if let Ok(idx) = wanted.parse::<usize>() {
+            if let Some(m) = mons.get(idx) {
+                return m.hmonitor;
+            }
+        }
+    }
+    if let Some(primary) = mons.iter().find(|m| m.info.primary) {
+        return primary.hmonitor;
+    }
+    if let Some(first) = mons.first() {
+        return first.hmonitor;
+    }
+    unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) }
+}
 
 /// Trả về (x, y, left_button_down) trong hệ tọa độ màn hình chính của Windows.
 pub fn mouse_state() -> Option<(f64, f64, bool)> {
@@ -90,9 +210,13 @@ pub struct WindowsRecorder {
 }
 
 impl WindowsRecorder {
-    /// Khởi động quay màn hình chính ra file MP4 H.264 bằng WGC + Media Foundation SinkWriter.
+    /// Khởi động quay màn hình đã chọn (và cắt ROI nếu có) ra file MP4 H.264 bằng WGC + Media Foundation SinkWriter.
     /// Trả về `(recorder, started_instant)` ngay sau khi phiên capture sẵn sàng.
-    pub fn start(video_path: PathBuf) -> Result<(Self, Instant), String> {
+    pub fn start(
+        video_path: PathBuf,
+        monitor_id: Option<String>,
+        roi: Option<crate::RoiRect>,
+    ) -> Result<(Self, Instant), String> {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let frame_signal = Arc::new((Mutex::new(false), Condvar::new()));
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<Instant, String>>(1);
@@ -102,7 +226,9 @@ impl WindowsRecorder {
 
         let worker = std::thread::Builder::new()
             .name("wgc-recorder".into())
-            .spawn(move || capture_thread_main(video_path, stop_bg, signal_bg, ready_tx))
+            .spawn(move || {
+                capture_thread_main(video_path, monitor_id, roi, stop_bg, signal_bg, ready_tx)
+            })
             .map_err(|e| format!("Không tạo được luồng quay WGC: {e}"))?;
 
         match ready_rx.recv_timeout(Duration::from_secs(8)) {
@@ -270,11 +396,14 @@ fn create_sink_writer(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_bgra_sample(
     writer: &IMFSinkWriter,
     stream_idx: u32,
     src_ptr: *const u8,
     src_pitch: usize,
+    crop_x: u32,
+    crop_y: u32,
     width: u32,
     height: u32,
     pts_100ns: i64,
@@ -282,6 +411,7 @@ fn write_bgra_sample(
 ) -> Result<(), String> {
     let row_bytes = (width as usize) * 4;
     let total_bytes = row_bytes * (height as usize);
+    let x_byte_off = (crop_x as usize) * 4;
     unsafe {
         let buffer = MFCreateMemoryBuffer(total_bytes as u32)
             .map_err(|e| format!("MFCreateMemoryBuffer lỗi: {e}"))?;
@@ -291,7 +421,7 @@ fn write_bgra_sample(
             .map_err(|e| format!("IMFMediaBuffer::Lock lỗi: {e}"))?;
 
         for row in 0..(height as usize) {
-            let s = src_ptr.add(row * src_pitch);
+            let s = src_ptr.add((crop_y as usize + row) * src_pitch + x_byte_off);
             let d = dst_ptr.add(row * row_bytes);
             std::ptr::copy_nonoverlapping(s, d, row_bytes);
         }
@@ -321,6 +451,8 @@ fn write_bgra_sample(
 
 fn capture_thread_main(
     video_path: PathBuf,
+    monitor_id: Option<String>,
+    roi: Option<crate::RoiRect>,
     stop_flag: Arc<AtomicBool>,
     frame_signal: Arc<(Mutex<bool>, Condvar)>,
     ready_tx: mpsc::SyncSender<Result<Instant, String>>,
@@ -336,7 +468,7 @@ fn capture_thread_main(
         return Err(msg);
     }
 
-    let result = capture_loop(video_path, stop_flag, frame_signal, ready_tx);
+    let result = capture_loop(video_path, monitor_id, roi, stop_flag, frame_signal, ready_tx);
 
     unsafe {
         let _ = MFShutdown();
@@ -349,14 +481,16 @@ fn capture_thread_main(
 
 fn capture_loop(
     video_path: PathBuf,
+    monitor_id: Option<String>,
+    roi: Option<crate::RoiRect>,
     stop_flag: Arc<AtomicBool>,
     frame_signal: Arc<(Mutex<bool>, Condvar)>,
     ready_tx: mpsc::SyncSender<Result<Instant, String>>,
 ) -> Result<(), String> {
     let setup = (|| -> Result<_, String> {
-        let hmonitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+        let hmonitor = resolve_hmonitor(monitor_id.as_deref());
         if hmonitor.is_invalid() {
-            return Err("Không tìm thấy màn hình chính (HMONITOR).".into());
+            return Err("Không tìm thấy màn hình cần quay (HMONITOR).".into());
         }
 
         let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
@@ -367,12 +501,24 @@ fn capture_loop(
         let size = item
             .Size()
             .map_err(|e| format!("Không đọc được kích thước màn hình WGC: {e}"))?;
-        if size.Width < 2 || size.Height < 2 {
+        if size.Width < 16 || size.Height < 16 {
             return Err("Kích thước màn hình WGC không hợp lệ.".into());
         }
-        // H.264 yêu cầu kích thước chẵn. Quay 60fps để xuất video mượt.
-        let enc_w = (size.Width as u32) & !1;
-        let enc_h = (size.Height as u32) & !1;
+        let full_w = size.Width as u32;
+        let full_h = size.Height as u32;
+        // Tính vùng cắt ROI theo pixel vật lý của texture WGC (kích thước chẵn cho H.264).
+        let (crop_x, crop_y, enc_w, enc_h) = if let Some(r) = roi {
+            let r = r.sanitized();
+            let cx = ((r.x * full_w as f64).round() as u32).min(full_w.saturating_sub(16));
+            let cy = ((r.y * full_h as f64).round() as u32).min(full_h.saturating_sub(16));
+            let max_w = (full_w - cx) & !1;
+            let max_h = (full_h - cy) & !1;
+            let cw = (((r.width * full_w as f64).round() as u32) & !1).clamp(16, max_w.max(16));
+            let ch = (((r.height * full_h as f64).round() as u32) & !1).clamp(16, max_h.max(16));
+            (cx, cy, cw, ch)
+        } else {
+            (0, 0, full_w & !1, full_h & !1)
+        };
         let target_fps: u32 = 60;
 
         let (d3d_device, d3d_context) = create_d3d11_device()?;
@@ -453,6 +599,8 @@ fn capture_loop(
             frame_pool,
             session,
             token,
+            crop_x,
+            crop_y,
             enc_w,
             enc_h,
             target_fps,
@@ -469,6 +617,8 @@ fn capture_loop(
         frame_pool,
         session,
         token,
+        crop_x,
+        crop_y,
         enc_w,
         enc_h,
         target_fps,
@@ -538,6 +688,8 @@ fn capture_loop(
                                     stream_idx,
                                     mapped.pData as *const u8,
                                     mapped.RowPitch as usize,
+                                    crop_x,
+                                    crop_y,
                                     enc_w,
                                     enc_h,
                                     pts_100ns,
