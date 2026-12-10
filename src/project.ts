@@ -21,6 +21,30 @@ export type ProjectTextOverlay = {
   italic: boolean;
 };
 
+export type ProjectMediaOverlay = {
+  id: number;
+  kind: "image" | "video";
+  path: string;
+  name: string;
+  start: number;
+  end: number;
+  // x/y/w/h chuẩn hóa 0–1 theo góc trên-trái của canvas (khung xuất).
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  radius: number; // px ở thang canvas rộng 1280 (như cỡ chữ)
+  opacity: number; // 0–1
+  shadow: boolean;
+  volume: number; // 0–1 (video)
+  muted: boolean;
+  loop: boolean;
+  trimStart: number; // giây trong file nguồn (video)
+  naturalW: number;
+  naturalH: number;
+  sourceDuration: number; // giây, 0 với ảnh
+};
+
 export type ProjectEditorState = {
   // Camera & zoom
   zoom: number;
@@ -37,6 +61,7 @@ export type ProjectEditorState = {
   cursorSize: number;
   highlightColor: string;
   cursorVisibility: string;
+  cursorHideIdle: boolean;
   // Khung hình & xuất
   bg: string;
   paddingPct: number;
@@ -50,9 +75,8 @@ export type ProjectEditorState = {
   trimEnd: number;
   // Chữ theo thời điểm
   textOverlays: ProjectTextOverlay[];
-  // Ảnh/video overlay chèn lên video chính — tính năng đợt sau;
-  // để sẵn trường rỗng để file cũ không vỡ khi mở bằng bản mới.
-  mediaOverlays: unknown[];
+  // Ảnh/video chèn lên canvas theo thời điểm.
+  mediaOverlays: ProjectMediaOverlay[];
   // Cài đặt quay (màn hình + ROI)
   monitorIndex: number;
   roiEnabled: boolean;
@@ -121,6 +145,40 @@ export function normalizeProject(raw: unknown): ProjectFile {
       italic: bool(x.italic, false),
     }));
 
+  const mediaRaw = Array.isArray(e.mediaOverlays) ? e.mediaOverlays : [];
+  const mediaOverlays: ProjectMediaOverlay[] = mediaRaw
+    .filter(
+      (x): x is Record<string, unknown> =>
+        !!x && typeof x === "object" && typeof x.path === "string" && x.path.length > 0
+    )
+    .map((x, i) => {
+      const path = x.path as string;
+      const start = Math.max(0, num(x.start, 0));
+      const endRaw = num(x.end, start + 3);
+      return {
+        id: num(x.id, i + 1),
+        kind: x.kind === "video" ? ("video" as const) : ("image" as const),
+        path,
+        name: str(x.name, path.split(/[\\/]/).pop() ?? path),
+        start,
+        end: endRaw > start ? endRaw : start + 0.1,
+        x: clamp(num(x.x, 0.325), 0, 1),
+        y: clamp(num(x.y, 0.325), 0, 1),
+        w: clamp(num(x.w, 0.35), 0.01, 1),
+        h: clamp(num(x.h, 0.35), 0.01, 1),
+        radius: clamp(num(x.radius, 16), 0, 256),
+        opacity: clamp(num(x.opacity, 1), 0, 1),
+        shadow: bool(x.shadow, true),
+        volume: clamp(num(x.volume, 0.8), 0, 1),
+        muted: bool(x.muted, true),
+        loop: bool(x.loop, false),
+        trimStart: Math.max(0, num(x.trimStart, 0)),
+        naturalW: clamp(Math.round(num(x.naturalW, 0)), 0, 100000),
+        naturalH: clamp(Math.round(num(x.naturalH, 0)), 0, 100000),
+        sourceDuration: Math.max(0, num(x.sourceDuration, 0)),
+      };
+    });
+
   return {
     version: 1,
     app: "Smart Screen Recorder",
@@ -143,6 +201,7 @@ export function normalizeProject(raw: unknown): ProjectFile {
       cursorSize: clamp(num(e.cursorSize, 1), 0.3, 3),
       highlightColor: str(e.highlightColor, "#facc15"),
       cursorVisibility: str(e.cursorVisibility, "always"),
+      cursorHideIdle: bool(e.cursorHideIdle, false),
       bg: str(e.bg, "linear-gradient(135deg,#1e1b4b,#4338ca 52%,#7e22ce)"),
       paddingPct: clamp(num(e.paddingPct, 5), 0, 30),
       borderRadius: clamp(num(e.borderRadius, 16), 0, 64),
@@ -153,7 +212,7 @@ export function normalizeProject(raw: unknown): ProjectFile {
       trimStart: Math.max(0, num(e.trimStart, 0)),
       trimEnd: Math.max(0, num(e.trimEnd, 0)),
       textOverlays,
-      mediaOverlays: Array.isArray(e.mediaOverlays) ? e.mediaOverlays : [],
+      mediaOverlays,
       monitorIndex: Math.max(0, Math.round(num(e.monitorIndex, 0))),
       roiEnabled: bool(e.roiEnabled, false),
       roi: {

@@ -31,7 +31,7 @@ const original = {
     zoom: 2.1, stability: 0.6, zoomIn: 0.8, zoomOut: 1.6, hold: 2.4,
     anticipate: true, zoomLead: 1.1, smoothing: 0.7, highlight: 80,
     cursorStyle: "accent", cursorSize: 1.4, highlightColor: "#10b981",
-    cursorVisibility: "click",
+    cursorVisibility: "click", cursorHideIdle: true,
     bg: "linear-gradient(135deg,#064e3b,#0d9488 55%,#0284c7)",
     paddingPct: 7.5, borderRadius: 22, exportAspect: "16:9",
     exportFormat: "gif", exportFps: 24, compression: "quality",
@@ -40,7 +40,10 @@ const original = {
       { id: 111, text: "Xin chào", start: 3, end: 6.5, x: 0.5, y: 0.85, size: 44, color: "#facc15", bgEnabled: true, bgColor: "#1e3a8a", bgRadius: 0.5, bold: true, italic: true },
       { id: 222, text: "Bước 2", start: 10, end: 14, x: 0.2, y: 0.15, size: 30, color: "#ffffff", bgEnabled: false, bgColor: "#000000", bgRadius: 0, bold: false, italic: false },
     ],
-    mediaOverlays: [],
+    mediaOverlays: [
+      { id: 333, kind: "image", path: "C:\\Users\\anh\\Pictures\\logo.png", name: "logo.png", start: 1.5, end: 4.5, x: 0.6, y: 0.08, w: 0.35, h: 0.2, radius: 16, opacity: 0.9, shadow: true, volume: 0.8, muted: true, loop: false, trimStart: 0, naturalW: 800, naturalH: 450, sourceDuration: 0 },
+      { id: 444, kind: "video", path: "/Users/anh/Movies/b-roll.mp4", name: "b-roll.mp4", start: 8, end: 13.25, x: 0.05, y: 0.55, w: 0.4, h: 0.36, radius: 24, opacity: 1, shadow: false, volume: 0.5, muted: false, loop: true, trimStart: 2.5, naturalW: 1920, naturalH: 1080, sourceDuration: 12.5 },
+    ],
     monitorIndex: 1, roiEnabled: true,
     roi: { x: 0.1, y: 0.05, width: 0.8, height: 0.9 },
   },
@@ -55,6 +58,7 @@ const legacy = JSON.parse(serializeProject(original));
 delete legacy.editor.mediaOverlays;
 delete legacy.editor.anticipate;
 delete legacy.editor.zoomLead;
+delete legacy.editor.cursorHideIdle;
 for (const o of legacy.editor.textOverlays) {
   delete o.bgEnabled; delete o.bgColor; delete o.bgRadius; delete o.bold; delete o.italic;
 }
@@ -62,14 +66,33 @@ const legacyLoaded = parseProject(JSON.stringify(legacy));
 assert.deepStrictEqual(legacyLoaded.editor.mediaOverlays, []);
 assert.strictEqual(legacyLoaded.editor.anticipate, true);
 assert.strictEqual(legacyLoaded.editor.zoomLead, 0.7);
+assert.strictEqual(legacyLoaded.editor.cursorHideIdle, false);
 assert.strictEqual(legacyLoaded.editor.textOverlays[0].bgEnabled, true);
 assert.strictEqual(legacyLoaded.editor.textOverlays[0].bgColor, "#000000");
 assert.strictEqual(legacyLoaded.editor.textOverlays[0].bgRadius, 0.3);
 assert.strictEqual(legacyLoaded.editor.textOverlays[0].bold, true);
 assert.strictEqual(legacyLoaded.editor.textOverlays[0].italic, false);
 
+// Media overlay hỏng/thiếu trường: bỏ mục không có path, điền mặc định + kẹp giá trị.
+const mediaMessy = JSON.parse(serializeProject(original));
+mediaMessy.editor.mediaOverlays = [
+  { kind: "video", path: "/tmp/clip.mov", start: -2, end: -1, x: 2, y: -1, w: 5, h: 0, opacity: 3, volume: -1, radius: 9999 },
+  { kind: "image", name: "thiếu path" },
+  "rác",
+  null,
+];
+const mediaLoaded = parseProject(JSON.stringify(mediaMessy));
+assert.strictEqual(mediaLoaded.editor.mediaOverlays.length, 1);
+const mo = mediaLoaded.editor.mediaOverlays[0];
+assert.strictEqual(mo.kind, "video");
+assert.strictEqual(mo.name, "clip.mov");
+assert.strictEqual(mo.start, 0);
+assert.ok(mo.end > mo.start);
+assert.deepStrictEqual([mo.x, mo.y, mo.w, mo.h, mo.opacity, mo.volume, mo.radius], [1, 0, 1, 0.01, 1, 0, 256]);
+assert.deepStrictEqual([mo.shadow, mo.muted, mo.loop, mo.trimStart], [true, true, false, 0]);
+
 // Project version tương lai bị chặn rõ ràng; JSON hỏng báo lỗi rõ.
 assert.throws(() => normalizeProject({ version: 99 }), /phiên bản mới hơn/);
 assert.throws(() => parseProject("{hỏng"), /bị hỏng/);
 
-console.log("test-project: PASS (round-trip khớp, file cũ mở được, version/hỏng chặn đúng)");
+console.log("test-project: PASS (round-trip khớp gồm media overlay, file cũ mở được, media hỏng bị lọc/kẹp, version/hỏng chặn đúng)");

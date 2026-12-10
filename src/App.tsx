@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as openDialog, save as saveDialog, ask as askDialog } from "@tauri-apps/plugin-dialog";
 import {
   canonicalProject,
@@ -8,7 +9,9 @@ import {
   parseProject,
   projectNameFromPath,
   serializeProject,
+  type ProjectEditorState,
   type ProjectFile,
+  type ProjectMediaOverlay,
 } from "./project";
 
 type CursorEvent = { t: number; x: number; y: number; kind: string };
@@ -64,6 +67,7 @@ type TextOverlay = {
   bold: boolean;
   italic: boolean;
 };
+type MediaOverlay = ProjectMediaOverlay;
 const CURSOR_STYLES: { id: CursorStyle; label: string; fill: string; stroke: string }[] = [
   { id: "classic", label: "Cổ điển", fill: "#0e0f12", stroke: "#ffffff" },
   { id: "white", label: "Trắng", fill: "#ffffff", stroke: "#0e0f12" },
@@ -177,6 +181,96 @@ const BG_PRESETS = [
   { name: "Solid Black", css: "#000000" },
   { name: "Solid White", css: "#ffffff" },
 ];
+
+type LookPreset = {
+  name: string;
+  bg: string;
+  paddingPct: number;
+  borderRadius: number;
+  zoom: number;
+  cursorStyle: CursorStyle;
+  cursorSize: number;
+  highlightColor: string;
+};
+const bgCss = (name: string) => BG_PRESETS.find((p) => p.name === name)?.css ?? BG_PRESETS[0].css;
+/** 6 phong cách một chạm: nền (gồm gradient kiểu macOS) + lề/bo góc/zoom/con trỏ. */
+const LOOK_PRESETS: LookPreset[] = [
+  { name: "Hoàng hôn", bg: bgCss("Hoàng hôn tím"), paddingPct: 5, borderRadius: 16, zoom: 1.65, cursorStyle: "classic", cursorSize: 1, highlightColor: "#facc15" },
+  { name: "Biển sâu", bg: bgCss("Biển sâu"), paddingPct: 6, borderRadius: 20, zoom: 1.8, cursorStyle: "white", cursorSize: 1.1, highlightColor: "#38bdf8" },
+  { name: "Rừng sương", bg: bgCss("Rừng sương"), paddingPct: 4, borderRadius: 14, zoom: 1.5, cursorStyle: "classic", cursorSize: 1, highlightColor: "#10b981" },
+  { name: "Đêm sao", bg: bgCss("Đêm sao"), paddingPct: 7, borderRadius: 24, zoom: 2.0, cursorStyle: "accent", cursorSize: 1.2, highlightColor: "#6366f1" },
+  { name: "Bình minh", bg: bgCss("Bình minh hồng"), paddingPct: 5, borderRadius: 18, zoom: 1.65, cursorStyle: "white", cursorSize: 1, highlightColor: "#ef4444" },
+  { name: "Tối giản", bg: bgCss("Obsidian"), paddingPct: 3, borderRadius: 10, zoom: 1.35, cursorStyle: "dot", cursorSize: 0.9, highlightColor: "#ffffff" },
+];
+
+type ExportPreset = {
+  id: string;
+  name: string;
+  aspect: ExportAspect;
+  format: ExportFormat;
+  fps: number;
+  compression: Compression;
+};
+/** Preset xuất một chạm (quick-win từ nghiên cứu tool mạnh). */
+const EXPORT_PRESETS: ExportPreset[] = [
+  { id: "noi-bo-nhe", name: "Nội bộ nhẹ", aspect: "original", format: "mp4", fps: 24, compression: "light" },
+  { id: "noi-bo-net", name: "Nội bộ nét", aspect: "original", format: "mp4", fps: 30, compression: "quality" },
+  { id: "gif", name: "GIF nhẹ", aspect: "original", format: "gif", fps: 15, compression: "light" },
+];
+function storedExportPreset(): ExportPreset | null {
+  try {
+    const id = localStorage.getItem("ssr.exportPreset");
+    return EXPORT_PRESETS.find((p) => p.id === id) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+const MEDIA_IMAGE_EXTS = ["png", "jpg", "jpeg", "webp", "gif"];
+const MEDIA_VIDEO_EXTS = ["mp4", "mov"];
+const clampNum = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+function extOf(path: string): string {
+  const m = /\.([a-z0-9]+)$/i.exec(path.trim());
+  return m ? m[1].toLowerCase() : "";
+}
+function baseName(path: string): string {
+  return path.split(/[\\/]/).pop() ?? path;
+}
+
+/** Đo kích thước gốc (+ thời lượng video) bằng phần tử HTML qua convertFileSrc. */
+function probeMedia(
+  path: string,
+  kind: "image" | "video"
+): Promise<{ naturalW: number; naturalH: number; sourceDuration: number }> {
+  return new Promise((resolve) => {
+    const fallback = { naturalW: 1280, naturalH: 720, sourceDuration: 0 };
+    const timer = setTimeout(() => resolve(fallback), 8000);
+    const done = (v: typeof fallback) => {
+      clearTimeout(timer);
+      resolve(v);
+    };
+    const src = convertFileSrc(path);
+    if (kind === "image") {
+      const img = new Image();
+      img.onload = () =>
+        done({ naturalW: img.naturalWidth || 1280, naturalH: img.naturalHeight || 720, sourceDuration: 0 });
+      img.onerror = () => done(fallback);
+      img.src = src;
+    } else {
+      const v = document.createElement("video");
+      v.muted = true;
+      v.preload = "metadata";
+      v.onloadedmetadata = () =>
+        done({
+          naturalW: v.videoWidth || 1280,
+          naturalH: v.videoHeight || 720,
+          sourceDuration: Number.isFinite(v.duration) ? v.duration : 0,
+        });
+      v.onerror = () => done(fallback);
+      v.src = src;
+    }
+  });
+}
 
 function sampleEvents(): CursorEvent[] {
   const pts: [number, number, number][] = [
@@ -591,6 +685,31 @@ export default function App() {
     tone: "idle",
   });
   const [platform, setPlatform] = useState<PlatformInfo | null>(null);
+  // Giao diện sáng/tối: mặc định theo hệ thống, nhớ lựa chọn qua localStorage.
+  const [themePref, setThemePref] = useState<"system" | "light" | "dark">(() => {
+    try {
+      const v = localStorage.getItem("ssr.theme");
+      return v === "light" || v === "dark" || v === "system" ? v : "system";
+    } catch {
+      return "system";
+    }
+  });
+  const [systemDark, setSystemDark] = useState<boolean>(
+    () => window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? true
+  );
+  useEffect(() => {
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = (e: MediaQueryListEvent) => setSystemDark(e.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+  const resolvedTheme = themePref === "system" ? (systemDark ? "dark" : "light") : themePref;
+  useEffect(() => {
+    document.documentElement.dataset.theme = resolvedTheme;
+    try {
+      localStorage.setItem("ssr.theme", themePref);
+    } catch { /* bỏ qua */ }
+  }, [themePref, resolvedTheme]);
 
   // Cấu hình camera mặc định: zoom vừa phải (1.65x), ổn định pan cao (75%), vào chậm 1.0s, ra chậm 1.35s, giữ 1.8s.
   const [zoom, setZoom] = useState(1.65);
@@ -605,8 +724,15 @@ export default function App() {
   const [paddingPct, setPaddingPct] = useState(5.0);
   const [borderRadius, setBorderRadius] = useState(16);
   const [sourceAspect, setSourceAspect] = useState(16 / 10);
-  const [exportAspect, setExportAspect] = useState<ExportAspect>("original");
-  const [exportFormat, setExportFormat] = useState<ExportFormat>("mp4");
+  const [exportPresetId, setExportPresetId] = useState<string | null>(
+    () => storedExportPreset()?.id ?? null
+  );
+  const [exportAspect, setExportAspect] = useState<ExportAspect>(
+    () => storedExportPreset()?.aspect ?? "original"
+  );
+  const [exportFormat, setExportFormat] = useState<ExportFormat>(
+    () => storedExportPreset()?.format ?? "mp4"
+  );
   const [trimStart, setTrimStart] = useState(0);
   const [trimEnd, setTrimEnd] = useState(0);
   const [bg, setBg] = useState(BG_PRESETS[0].css);
@@ -616,12 +742,18 @@ export default function App() {
   const [monitorIndex, setMonitorIndex] = useState(0);
   const [roiEnabled, setRoiEnabled] = useState(false);
   const [roi, setRoi] = useState<Roi>({ x: 0.1, y: 0.1, width: 0.8, height: 0.8 });
-  const [exportFps, setExportFps] = useState(30);
-  const [compression, setCompression] = useState<Compression>("balanced");
+  const [exportFps, setExportFps] = useState(() => storedExportPreset()?.fps ?? 30);
+  const [compression, setCompression] = useState<Compression>(
+    () => storedExportPreset()?.compression ?? "balanced"
+  );
+  const [lastExportPath, setLastExportPath] = useState("");
   const [cursorStyle, setCursorStyle] = useState<CursorStyle>("classic");
   const [cursorSize, setCursorSize] = useState(1);
   const [highlightColor, setHighlightColor] = useState("#facc15");
   const [cursorVisibility, setCursorVisibility] = useState<"always" | "click">("always");
+  const [cursorHideIdle, setCursorHideIdle] = useState(false);
+  const [tlZoom, setTlZoom] = useState(1);
+  const [showShortcuts, setShowShortcuts] = useState(false);
   const [textOverlays, setTextOverlays] = useState<TextOverlay[]>([]);
   const [selectedTextId, setSelectedTextId] = useState<number | null>(null);
   const [exportProgress, setExportProgress] = useState<number | null>(null);
@@ -629,8 +761,31 @@ export default function App() {
   const [lastSavedCanonical, setLastSavedCanonical] = useState("");
   const [recentProjects, setRecentProjects] = useState<string[]>([]);
   const [showRecent, setShowRecent] = useState(false);
-  // Ảnh/video overlay: chưa có UI (đợt sau), giữ nguyên qua lưu/mở để không mất dữ liệu.
-  const [mediaOverlays, setMediaOverlays] = useState<unknown[]>([]);
+  const [mediaOverlays, setMediaOverlays] = useState<MediaOverlay[]>([]);
+  const [selectedMediaId, setSelectedMediaId] = useState<number | null>(null);
+  const [missingMediaIds, setMissingMediaIds] = useState<number[]>([]);
+  const [dragOver, setDragOver] = useState(false);
+  const [snapGuides, setSnapGuides] = useState<{ v: number | null; h: number | null }>({
+    v: null,
+    h: null,
+  });
+  // Kích thước panel kéo giãn được, nhớ qua localStorage.
+  const [timelineH, setTimelineH] = useState<number>(() => {
+    try {
+      const v = Number(localStorage.getItem("ssr.timelineH"));
+      return Number.isFinite(v) && v > 0 ? v : 218;
+    } catch {
+      return 218;
+    }
+  });
+  const [inspectorW, setInspectorW] = useState<number>(() => {
+    try {
+      const v = Number(localStorage.getItem("ssr.inspectorW"));
+      return Number.isFinite(v) && v > 0 ? v : 324;
+    } catch {
+      return 324;
+    }
+  });
   const draftReadyRef = useRef(false);
   const preserveTrimRef = useRef(false);
   const saveProjectRef = useRef<(saveAs: boolean) => Promise<void>>(async () => {});
@@ -644,10 +799,26 @@ export default function App() {
     rect: DOMRect;
   } | null>(null);
 
+  const mediaVideoRefs = useRef(new Map<number, HTMLVideoElement>());
+  const mediaDragRef = useRef<{
+    id: number;
+    mode: "move" | "resize";
+    startX: number;
+    startY: number;
+    orig: MediaOverlay;
+    rect: DOMRect;
+  } | null>(null);
+  const dividerDragRef = useRef<{
+    kind: "timeline" | "inspector";
+    startPos: number;
+    startSize: number;
+  } | null>(null);
+  const dropHandlerRef = useRef<(paths: string[]) => void>(() => {});
   const videoRef = useRef<HTMLVideoElement>(null);
   const rafRef = useRef(0);
   const objectUrlRef = useRef<string | null>(null);
   const trackRef = useRef<HTMLDivElement>(null);
+  const tlBodyRef = useRef<HTMLDivElement>(null);
   const dragModeRef = useRef<"none" | "scrub" | "trim-start" | "trim-end">("none");
 
   const activeTrimEnd =
@@ -708,6 +879,7 @@ export default function App() {
         cursorSize,
         highlightColor,
         cursorVisibility,
+        cursorHideIdle,
         bg,
         paddingPct,
         borderRadius,
@@ -727,19 +899,202 @@ export default function App() {
     [
       videoPath, duration, sourceAspect, sortedEvents, zoom, stability, zoomIn, zoomOut,
       hold, anticipate, zoomLead, smoothing, highlight, cursorStyle, cursorSize,
-      highlightColor, cursorVisibility, bg, paddingPct, borderRadius, exportAspect,
+      highlightColor, cursorVisibility, cursorHideIdle, bg, paddingPct, borderRadius, exportAspect,
       exportFormat, exportFps, compression, trimStart, trimEnd, textOverlays,
       mediaOverlays, monitorIndex, roiEnabled, roi,
     ]
   );
   const currentCanonical = useMemo(() => canonicalProject(currentProject), [currentProject]);
-  const hasProjectContent = !!videoPath || events.length > 0 || textOverlays.length > 0;
+  const hasProjectContent =
+    !!videoPath || events.length > 0 || textOverlays.length > 0 || mediaOverlays.length > 0;
   const projectDirty = hasProjectContent && currentCanonical !== lastSavedCanonical;
   const projectName = projectPath ? projectNameFromPath(projectPath) : "Project mới";
 
   useEffect(() => {
     document.title = `${projectDirty ? "● " : ""}${projectName} — Smart Screen Recorder`;
   }, [projectDirty, projectName]);
+
+  // ── Undo/redo: snapshot toàn bộ editor (cài đặt + chữ + ảnh/video + trim) ──
+  const editorJson = useMemo(() => JSON.stringify(currentProject.editor), [currentProject]);
+  const editorJsonRef = useRef(editorJson);
+  editorJsonRef.current = editorJson;
+  const historyRef = useRef<{
+    past: string[];
+    future: string[];
+    last: string | null;
+    baselineNext: boolean;
+    timer: ReturnType<typeof setTimeout> | null;
+  }>({ past: [], future: [], last: null, baselineNext: true, timer: null });
+
+  function resetHistoryBaseline() {
+    const h = historyRef.current;
+    if (h.timer) clearTimeout(h.timer);
+    h.timer = null;
+    h.past = [];
+    h.future = [];
+    h.last = null;
+    h.baselineNext = true;
+  }
+  function flushHistory() {
+    const h = historyRef.current;
+    if (h.timer) {
+      clearTimeout(h.timer);
+      h.timer = null;
+    }
+    const cur = editorJsonRef.current;
+    if (h.baselineNext || h.last === null) {
+      h.last = cur;
+      h.baselineNext = false;
+      return;
+    }
+    if (cur !== h.last) {
+      h.past.push(h.last);
+      if (h.past.length > 50) h.past.splice(0, h.past.length - 50);
+      h.last = cur;
+      h.future = [];
+    }
+  }
+  useEffect(() => {
+    const h = historyRef.current;
+    if (h.baselineNext || h.last === null) {
+      h.last = editorJson;
+      h.baselineNext = false;
+      return;
+    }
+    if (editorJson === h.last) return;
+    if (h.timer) clearTimeout(h.timer);
+    // Gộp các thay đổi liên tục (kéo slider/chữ) thành 1 bước undo sau 400ms yên.
+    h.timer = setTimeout(() => flushHistory(), 400);
+    return () => {
+      if (h.timer) clearTimeout(h.timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editorJson]);
+
+  function applyEditorSnapshot(e: ProjectEditorState) {
+    setZoom(e.zoom);
+    setStability(e.stability);
+    setZoomIn(e.zoomIn);
+    setZoomOut(e.zoomOut);
+    setHold(e.hold);
+    setAnticipate(e.anticipate);
+    setZoomLead(e.zoomLead);
+    setSmoothing(e.smoothing);
+    setHighlight(e.highlight);
+    setCursorStyle(
+      (["classic", "white", "accent", "dot"].includes(e.cursorStyle)
+        ? e.cursorStyle
+        : "classic") as CursorStyle
+    );
+    setCursorSize(e.cursorSize);
+    setHighlightColor(e.highlightColor);
+    setCursorVisibility(e.cursorVisibility === "click" ? "click" : "always");
+    setCursorHideIdle(e.cursorHideIdle);
+    setBg(e.bg);
+    setPaddingPct(e.paddingPct);
+    setBorderRadius(e.borderRadius);
+    setExportAspect(
+      (["original", "16:9", "9:16", "1:1"].includes(e.exportAspect)
+        ? e.exportAspect
+        : "original") as ExportAspect
+    );
+    setExportFormat(e.exportFormat === "gif" ? "gif" : "mp4");
+    setExportFps(e.exportFps);
+    setCompression(
+      (["light", "balanced", "quality"].includes(e.compression)
+        ? e.compression
+        : "balanced") as Compression
+    );
+    setTrimStart(e.trimStart);
+    setTrimEnd(e.trimEnd);
+    setTextOverlays(e.textOverlays);
+    setMediaOverlays(e.mediaOverlays);
+    setMonitorIndex(e.monitorIndex);
+    setRoiEnabled(e.roiEnabled);
+    setRoi(e.roi);
+  }
+  function undoEditor() {
+    flushHistory();
+    const h = historyRef.current;
+    const prev = h.past.pop();
+    if (prev === undefined || h.last === null) return;
+    h.future.push(h.last);
+    h.last = prev;
+    applyEditorSnapshot(JSON.parse(prev) as ProjectEditorState);
+  }
+  function redoEditor() {
+    flushHistory();
+    const h = historyRef.current;
+    const next = h.future.pop();
+    if (next === undefined || h.last === null) return;
+    h.past.push(h.last);
+    h.last = next;
+    applyEditorSnapshot(JSON.parse(next) as ProjectEditorState);
+  }
+  const undoRef = useRef(undoEditor);
+  undoRef.current = undoEditor;
+  const redoRef = useRef(redoEditor);
+  redoRef.current = redoEditor;
+
+  // ── Panel kéo giãn: kẹp theo cửa sổ + nhớ localStorage ───────────────────
+  const clampTimelineH = (v: number) =>
+    clampNum(v, 90, Math.max(90, Math.floor(window.innerHeight * 0.45)));
+  const clampInspectorW = (v: number) =>
+    clampNum(v, 240, Math.max(240, Math.min(560, window.innerWidth - 480)));
+  useEffect(() => {
+    try {
+      localStorage.setItem("ssr.timelineH", String(Math.round(timelineH)));
+    } catch { /* bỏ qua */ }
+  }, [timelineH]);
+  useEffect(() => {
+    try {
+      localStorage.setItem("ssr.inspectorW", String(Math.round(inspectorW)));
+    } catch { /* bỏ qua */ }
+  }, [inspectorW]);
+  useEffect(() => {
+    const onResize = () => {
+      setTimelineH((v) => clampTimelineH(v));
+      setInspectorW((v) => clampInspectorW(v));
+    };
+    onResize();
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  function dividerHandlers(kind: "timeline" | "inspector") {
+    return {
+      onPointerDown: (e: ReactPointerEvent<HTMLDivElement>) => {
+        e.preventDefault();
+        dividerDragRef.current = {
+          kind,
+          startPos: kind === "timeline" ? e.clientY : e.clientX,
+          startSize: kind === "timeline" ? timelineH : inspectorW,
+        };
+        e.currentTarget.setPointerCapture(e.pointerId);
+      },
+      onPointerMove: (e: ReactPointerEvent<HTMLDivElement>) => {
+        const d = dividerDragRef.current;
+        if (!d || d.kind !== kind) return;
+        if (kind === "timeline") {
+          // Kéo lên = timeline cao hơn.
+          setTimelineH(clampTimelineH(d.startSize - (e.clientY - d.startPos)));
+        } else {
+          // Kéo sang trái = inspector rộng hơn.
+          setInspectorW(clampInspectorW(d.startSize - (e.clientX - d.startPos)));
+        }
+      },
+      onPointerUp: () => {
+        dividerDragRef.current = null;
+      },
+      onPointerCancel: () => {
+        dividerDragRef.current = null;
+      },
+      onDoubleClick: () => {
+        if (kind === "timeline") setTimelineH(clampTimelineH(218));
+        else setInspectorW(clampInspectorW(324));
+      },
+    };
+  }
 
   function applyProject(p: ProjectFile, path: string | null, markSaved: boolean) {
     const e = p.editor;
@@ -770,6 +1125,7 @@ export default function App() {
     setCursorSize(e.cursorSize);
     setHighlightColor(e.highlightColor);
     setCursorVisibility(e.cursorVisibility === "click" ? "click" : "always");
+    setCursorHideIdle(e.cursorHideIdle);
     setBg(e.bg);
     setPaddingPct(e.paddingPct);
     setBorderRadius(e.borderRadius);
@@ -794,6 +1150,9 @@ export default function App() {
     setRoi(e.roi);
     setSelectedClick(null);
     setSelectedTextId(null);
+    setSelectedMediaId(null);
+    resetHistoryBaseline();
+    void checkMediaFiles(e.mediaOverlays);
     setTime(0);
     setPlaying(false);
     setProjectPath(path);
@@ -907,6 +1266,13 @@ export default function App() {
         e.preventDefault();
         e.stopPropagation();
         void openProjectRef.current();
+      } else if (key === "z" || key === "y") {
+        const t = e.target as HTMLElement | null;
+        if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (key === "y" || e.shiftKey) redoRef.current();
+        else undoRef.current();
       }
     };
     window.addEventListener("keydown", onKey, true);
@@ -982,18 +1348,24 @@ export default function App() {
         if (primary) setMonitorIndex(primary.index);
       })
       .catch(() => setMonitors([]));
-    const unlisten = listen<number>("export-progress", (e) => {
-      setExportProgress(Math.min(100, Math.max(0, e.payload)));
-    });
-    const unlistenRoi = listen<{ monitor_index: number; roi: Roi }>("roi-selected", (e) => {
-      setMonitorIndex(e.payload.monitor_index);
-      setRoi(e.payload.roi);
-      setRoiEnabled(true);
-      setStatus({ text: "Đã khoanh vùng quay trên màn hình. Bấm quay để ghi đúng vùng này.", tone: "ok" });
-    });
+    let unlisten: Promise<() => void> | null = null;
+    let unlistenRoi: Promise<() => void> | null = null;
+    try {
+      unlisten = listen<number>("export-progress", (e) => {
+        setExportProgress(Math.min(100, Math.max(0, e.payload)));
+      });
+      unlistenRoi = listen<{ monitor_index: number; roi: Roi }>("roi-selected", (e) => {
+        setMonitorIndex(e.payload.monitor_index);
+        setRoi(e.payload.roi);
+        setRoiEnabled(true);
+        setStatus({ text: "Đã khoanh vùng quay trên màn hình. Bấm quay để ghi đúng vùng này.", tone: "ok" });
+      });
+    } catch {
+      /* Ngoài Tauri (dev trình duyệt): không có event backend. */
+    }
     return () => {
-      unlisten.then((fn) => fn()).catch(() => {});
-      unlistenRoi.then((fn) => fn()).catch(() => {});
+      unlisten?.then((fn) => fn()).catch(() => {});
+      unlistenRoi?.then((fn) => fn()).catch(() => {});
     };
   }, []);
 
@@ -1003,20 +1375,58 @@ export default function App() {
     };
   }, []);
 
-  // Phím tắt chuyên nghiệp: Space để phát/tạm dừng, Backspace/Delete để xóa mốc click đang chọn.
+  // Phím tắt pro: Space/K phát-dừng, J/L tua ∓2s (giữ lặp nhanh dần),
+  // ←/→ 1s, Shift+←/→ 5s, T thêm chữ, ? bảng phím tắt, Esc đóng.
+  const seekRepeatRef = useRef<{ key: string; count: number; last: number }>({
+    key: "",
+    count: 0,
+    last: 0,
+  });
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA") return;
-      if (e.code === "Space" && videoUrl) {
-        e.preventDefault();
+      const t = e.target as HTMLElement | null;
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
+      if (e.ctrlKey || e.metaKey) return;
+      if (e.altKey && e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+      const key = e.key.toLowerCase();
+      const togglePlay = () => {
         setPlaying((p) => {
           if (!p && duration > 0 && (time < activeTrimStart || time >= activeTrimEnd - 0.03)) {
             seekTo(activeTrimStart);
           }
           return !p;
         });
-      } else if ((e.key === "t" || e.key === "T") && videoUrl) {
+      };
+      if (e.key === "?") {
+        e.preventDefault();
+        setShowShortcuts((v) => !v);
+      } else if (e.key === "Escape") {
+        setShowShortcuts(false);
+      } else if ((e.code === "Space" || key === "k") && videoUrl) {
+        e.preventDefault();
+        if (!e.repeat) togglePlay();
+      } else if ((key === "j" || key === "l") && videoUrl && duration > 0) {
+        e.preventDefault();
+        const now = performance.now();
+        const r = seekRepeatRef.current;
+        if (r.key === key && now - r.last < 450) r.count += 1;
+        else r.count = 0;
+        r.key = key;
+        r.last = now;
+        const step = 2 * Math.min(4, 1 + r.count * 0.5);
+        seekTo(time + (key === "l" ? step : -step));
+      } else if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && videoUrl && duration > 0) {
+        e.preventDefault();
+        // ←/→ từng frame (1/30s), Shift 1s, Alt 5s.
+        const step = e.altKey ? 5 : e.shiftKey ? 1 : 1 / 30;
+        seekTo(time + (e.key === "ArrowRight" ? step : -step));
+      } else if (key === "i" && videoUrl && duration > 0) {
+        e.preventDefault();
+        setTrimStart(Math.min(activeTrimEnd - 0.3, Math.max(0, time)));
+      } else if (key === "o" && videoUrl && duration > 0) {
+        e.preventDefault();
+        setTrimEnd(Math.max(activeTrimStart + 0.3, Math.min(duration, time)));
+      } else if (key === "t" && videoUrl) {
         e.preventDefault();
         addTextOverlay();
       } else if ((e.key === "Backspace" || e.key === "Delete") && selectedClick) {
@@ -1027,7 +1437,21 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [videoUrl, time, duration, selectedClick, activeTrimStart, activeTrimEnd]);
+
+  // Ctrl+scroll trên timeline: zoom trục thời gian (cuộn ngang khi phóng to).
+  useEffect(() => {
+    const el = tlBodyRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      setTlZoom((z) => clampNum(z * Math.exp(-e.deltaY * 0.0015), 1, 10));
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, []);
 
   // Đồng bộ playhead trực tiếp từ video.currentTime ở 60fps (tôn trọng trim in/out).
   useEffect(() => {
@@ -1147,6 +1571,26 @@ export default function App() {
     }
   }
 
+  const cursorIdle = (() => {
+    if (!cursorHideIdle || time <= 1.2) return false;
+    if (activeClicks.some((c) => Math.abs(time - c.t / 1000) <= 1.2)) return false;
+    // Lần cuối chuột còn di chuyển (vị trí khác hiện tại) cách đây bao lâu?
+    let lo = 0;
+    let hi = sortedEvents.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (sortedEvents[mid].t / 1000 <= time) lo = mid + 1;
+      else hi = mid;
+    }
+    let steps = 0;
+    for (let i = lo - 1; i >= 0 && steps < 4000; i -= 1, steps += 1) {
+      const e = sortedEvents[i];
+      if (Math.hypot(e.x - cur.x, e.y - cur.y) > 0.0015) {
+        return time - e.t / 1000 > 1.2;
+      }
+    }
+    return true;
+  })();
   const cursorVisible =
     cursorVisibility === "always" ||
     activeClicks.some((c) => {
@@ -1179,6 +1623,305 @@ export default function App() {
   function patchText(id: number, patch: Partial<TextOverlay>) {
     setTextOverlays((prev) => prev.map((o) => (o.id === id ? { ...o, ...patch } : o)));
   }
+
+  // ── Ảnh/video chèn (media overlay) ────────────────────────────────────────
+  function patchMedia(id: number, patch: Partial<MediaOverlay>) {
+    setMediaOverlays((prev) => prev.map((o) => (o.id === id ? { ...o, ...patch } : o)));
+  }
+
+  /** Kiểm tra file overlay còn tồn tại sau khi mở project; thiếu thì báo + cho chọn lại. */
+  async function checkMediaFiles(overlays: MediaOverlay[]) {
+    if (!overlays.length) {
+      setMissingMediaIds([]);
+      return;
+    }
+    const missing: number[] = [];
+    for (const o of overlays) {
+      try {
+        if (!(await invoke<boolean>("file_exists", { path: o.path }))) missing.push(o.id);
+      } catch {
+        missing.push(o.id);
+      }
+    }
+    setMissingMediaIds(missing);
+    if (missing.length) {
+      setStatus({
+        text: `${missing.length} file ảnh/video chèn không còn ở đường dẫn cũ — mở mục "Ảnh/video chèn" và bấm "Chọn lại file".`,
+        tone: "err",
+      });
+    }
+  }
+
+  async function addMediaOverlayFromPath(path: string): Promise<boolean> {
+    const ext = extOf(path);
+    const kind = MEDIA_VIDEO_EXTS.includes(ext)
+      ? "video"
+      : MEDIA_IMAGE_EXTS.includes(ext)
+      ? "image"
+      : null;
+    if (!kind) return false;
+    if (!videoUrl) {
+      setStatus({ text: "Hãy quay hoặc nạp video chính trước khi chèn ảnh/video.", tone: "err" });
+      return false;
+    }
+    const probe = await probeMedia(path, kind);
+    const aspect = probe.naturalW > 0 && probe.naturalH > 0 ? probe.naturalW / probe.naturalH : 16 / 9;
+    let w = 0.35;
+    let h = (w * stageAspect) / aspect;
+    if (h > 0.9) {
+      h = 0.9;
+      w = (h * aspect) / stageAspect;
+    }
+    const start = duration > 0 ? clampNum(time, 0, Math.max(0, duration - 0.1)) : Math.max(0, time);
+    const span = kind === "video" && probe.sourceDuration > 0 ? probe.sourceDuration : 3;
+    const end = duration > 0 ? Math.min(duration, start + span) : start + span;
+    const item: MediaOverlay = {
+      id: Date.now() + Math.floor(Math.random() * 1000),
+      kind,
+      path,
+      name: baseName(path),
+      start,
+      end: Math.max(start + 0.1, end),
+      x: (1 - w) / 2,
+      y: (1 - h) / 2,
+      w,
+      h,
+      radius: 16,
+      opacity: 1,
+      shadow: true,
+      volume: 0.8,
+      muted: true,
+      loop: false,
+      trimStart: 0,
+      naturalW: probe.naturalW,
+      naturalH: probe.naturalH,
+      sourceDuration: probe.sourceDuration,
+    };
+    setMediaOverlays((prev) => [...prev, item]);
+    setSelectedMediaId(item.id);
+    setStatus({ text: `Đã chèn ${kind === "video" ? "video" : "ảnh"} "${item.name}" tại ${fmtTimecode(start)}.`, tone: "ok" });
+    return true;
+  }
+
+  async function addMediaOverlay() {
+    try {
+      const picked = await openDialog({
+        title: "Chèn ảnh/video",
+        multiple: true,
+        filters: [
+          { name: "Ảnh/video", extensions: [...MEDIA_IMAGE_EXTS, ...MEDIA_VIDEO_EXTS] },
+        ],
+      });
+      if (!picked) return;
+      const paths = Array.isArray(picked) ? picked : [picked];
+      for (const path of paths) await addMediaOverlayFromPath(path);
+    } catch (e) {
+      setStatus({ text: "Không chèn được file: " + String(e), tone: "err" });
+    }
+  }
+
+  async function relocateMedia(o: MediaOverlay) {
+    try {
+      const picked = await openDialog({
+        title: `Chọn lại file cho "${o.name}"`,
+        multiple: false,
+        filters: [
+          {
+            name: o.kind === "video" ? "Video" : "Ảnh",
+            extensions: o.kind === "video" ? MEDIA_VIDEO_EXTS : MEDIA_IMAGE_EXTS,
+          },
+        ],
+      });
+      if (!picked || Array.isArray(picked)) return;
+      const probe = await probeMedia(picked, o.kind);
+      patchMedia(o.id, {
+        path: picked,
+        name: baseName(picked),
+        naturalW: probe.naturalW,
+        naturalH: probe.naturalH,
+        sourceDuration: probe.sourceDuration,
+      });
+      setMissingMediaIds((prev) => prev.filter((id) => id !== o.id));
+      setStatus({ text: `Đã gắn lại file "${baseName(picked)}".`, tone: "ok" });
+    } catch (e) {
+      setStatus({ text: "Không chọn lại được file: " + String(e), tone: "err" });
+    }
+  }
+
+  function duplicateMedia(o: MediaOverlay) {
+    const copy: MediaOverlay = {
+      ...o,
+      id: Date.now() + Math.floor(Math.random() * 1000),
+      x: clampNum(o.x + 0.03, 0, Math.max(0, 1 - o.w)),
+      y: clampNum(o.y + 0.03, 0, Math.max(0, 1 - o.h)),
+    };
+    setMediaOverlays((prev) => {
+      const idx = prev.findIndex((x) => x.id === o.id);
+      const next = [...prev];
+      next.splice(idx + 1, 0, copy);
+      return next;
+    });
+    setSelectedMediaId(copy.id);
+  }
+
+  /** Lớp trên = đứng sau trong mảng (vẽ sau). dir=+1 đưa lên, -1 đưa xuống. */
+  function moveMediaLayer(id: number, dir: 1 | -1) {
+    setMediaOverlays((prev) => {
+      const idx = prev.findIndex((x) => x.id === id);
+      const swap = idx + dir;
+      if (idx < 0 || swap < 0 || swap >= prev.length) return prev;
+      const next = [...prev];
+      [next[idx], next[swap]] = [next[swap], next[idx]];
+      return next;
+    });
+  }
+
+  function applyLookPreset(preset: LookPreset) {
+    setBg(preset.bg);
+    setPaddingPct(preset.paddingPct);
+    setBorderRadius(preset.borderRadius);
+    setZoom(preset.zoom);
+    setCursorStyle(preset.cursorStyle);
+    setCursorSize(preset.cursorSize);
+    setHighlightColor(preset.highlightColor);
+    setStatus({ text: `Đã áp phong cách "${preset.name}".`, tone: "ok" });
+  }
+
+  function applyExportPreset(preset: ExportPreset) {
+    setExportPresetId(preset.id);
+    setExportAspect(preset.aspect);
+    setExportFormat(preset.format);
+    setExportFps(preset.fps);
+    setCompression(preset.compression);
+    try {
+      localStorage.setItem("ssr.exportPreset", preset.id);
+    } catch { /* bỏ qua */ }
+    setStatus({ text: `Đã chọn preset xuất "${preset.name}".`, tone: "ok" });
+  }
+
+  async function loadMainVideoPath(path: string) {
+    if (!(await confirmDiscardUnsaved())) return;
+    if (objectUrlRef.current) {
+      URL.revokeObjectURL(objectUrlRef.current);
+      objectUrlRef.current = null;
+    }
+    preserveTrimRef.current = false;
+    resetHistoryBaseline();
+    setProjectPath(null);
+    setLastSavedCanonical("");
+    setVideoPath(path);
+    setVideoUrl(convertFileSrc(path));
+    setEvents([]);
+    setTextOverlays([]);
+    setMediaOverlays([]);
+    setMissingMediaIds([]);
+    setSelectedClick(null);
+    setSelectedTextId(null);
+    setSelectedMediaId(null);
+    setTrimStart(0);
+    setTrimEnd(0);
+    setTime(0);
+    setPlaying(false);
+    setStatus({ text: `Đã nạp video "${baseName(path)}".`, tone: "ok" });
+  }
+
+  /** Kéo-thả file vào cửa sổ: .ssrproj mở project, ảnh chèn overlay,
+   *  video chèn overlay nếu đã có video chính, chưa có thì làm video chính. */
+  async function handleDroppedPaths(paths: string[]) {
+    let hasMain = !!videoUrl;
+    for (const path of paths) {
+      const ext = extOf(path);
+      try {
+        if (ext === "ssrproj" || ext === "json") {
+          if (!(await confirmDiscardUnsaved())) return;
+          await openProjectFromPath(path);
+          hasMain = true;
+        } else if (MEDIA_IMAGE_EXTS.includes(ext)) {
+          await addMediaOverlayFromPath(path);
+        } else if (MEDIA_VIDEO_EXTS.includes(ext) || ["mkv", "webm", "avi"].includes(ext)) {
+          if (hasMain && MEDIA_VIDEO_EXTS.includes(ext)) {
+            await addMediaOverlayFromPath(path);
+          } else if (!hasMain) {
+            await loadMainVideoPath(path);
+            hasMain = true;
+          } else {
+            setStatus({ text: `Định dạng .${ext} chưa chèn overlay được (chỉ mp4/mov).`, tone: "err" });
+          }
+        } else {
+          setStatus({ text: `Không hỗ trợ file "${baseName(path)}".`, tone: "err" });
+        }
+      } catch (e) {
+        setStatus({ text: "Không mở được file kéo thả: " + String(e), tone: "err" });
+      }
+    }
+  }
+  dropHandlerRef.current = (paths) => void handleDroppedPaths(paths);
+
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    let cancelled = false;
+    try {
+      getCurrentWindow()
+      .onDragDropEvent((event) => {
+        const payload = event.payload;
+        if (payload.type === "enter" || payload.type === "over") {
+          setDragOver(true);
+        } else if (payload.type === "leave") {
+          setDragOver(false);
+        } else if (payload.type === "drop") {
+          setDragOver(false);
+          dropHandlerRef.current(payload.paths);
+        }
+      })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+        .catch(() => {
+          /* Ngoài Tauri (dev trình duyệt): không có kéo-thả đường dẫn thật. */
+        });
+    } catch {
+      /* Ngoài Tauri: getCurrentWindow ném đồng bộ. */
+    }
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+
+  // Đồng bộ video overlay với playhead chính (phát/tua/lặp/âm lượng).
+  useEffect(() => {
+    for (const o of mediaOverlays) {
+      if (o.kind !== "video") continue;
+      const el = mediaVideoRefs.current.get(o.id);
+      if (!el) continue;
+      el.muted = o.muted;
+      el.volume = clampNum(o.volume, 0, 1);
+      const visible = time >= o.start && time <= o.end;
+      if (!visible) {
+        if (!el.paused) el.pause();
+        continue;
+      }
+      let target = o.trimStart + (time - o.start);
+      if (o.loop && o.sourceDuration > o.trimStart) {
+        const span = o.sourceDuration - o.trimStart;
+        target = o.trimStart + ((time - o.start) % span);
+      } else if (o.sourceDuration > 0) {
+        target = Math.min(target, Math.max(0, o.sourceDuration - 0.05));
+      }
+      const drift = Math.abs(el.currentTime - target);
+      if (drift > (playing ? 0.35 : 0.04)) {
+        try {
+          el.currentTime = target;
+        } catch { /* metadata chưa sẵn */ }
+      }
+      if (playing) {
+        if (el.paused) el.play().catch(() => {});
+      } else if (!el.paused) {
+        el.pause();
+      }
+    }
+  }, [time, playing, mediaOverlays]);
 
   async function toggleRecord() {
     if (!recording) {
@@ -1213,6 +1956,7 @@ export default function App() {
           URL.revokeObjectURL(objectUrlRef.current);
           objectUrlRef.current = null;
         }
+        resetHistoryBaseline();
         setProjectPath(null);
         setLastSavedCanonical("");
         setVideoPath(r.video_path);
@@ -1242,11 +1986,16 @@ export default function App() {
     if (objectUrlRef.current) URL.revokeObjectURL(objectUrlRef.current);
     const url = URL.createObjectURL(f);
     objectUrlRef.current = url;
+    resetHistoryBaseline();
     setProjectPath(null);
     setLastSavedCanonical("");
     setVideoUrl(url);
     setVideoPath("");
     setEvents([]);
+    setTextOverlays([]);
+    setMediaOverlays([]);
+    setMissingMediaIds([]);
+    setSelectedMediaId(null);
     setSelectedClick(null);
     setTrimStart(0);
     setTrimEnd(0);
@@ -1267,6 +2016,7 @@ export default function App() {
         URL.revokeObjectURL(objectUrlRef.current);
         objectUrlRef.current = null;
       }
+      resetHistoryBaseline();
       setProjectPath(null);
       setLastSavedCanonical("");
       setVideoPath(p);
@@ -1323,8 +2073,11 @@ export default function App() {
         cursorSize,
         highlightColor,
         cursorVisibility,
+        cursorHideIdle,
         textOverlays: textOverlays.map(({ id: _id, ...rest }) => rest),
+        mediaOverlays,
       });
+      setLastExportPath(out);
       setStatus({ text: `Xuất ${exportFormat.toUpperCase()} hoàn tất: ` + out, tone: "ok" });
     } catch (e) {
       setStatus({ text: String(e).includes("Đã hủy") ? "Đã hủy xuất video." : "Xuất tệp thất bại: " + String(e), tone: "err" });
@@ -1426,6 +2179,27 @@ export default function App() {
         </div>
 
         <div className="tb-right">
+          <button
+            className="tb-btn"
+            title={`Giao diện: ${
+              themePref === "system" ? "theo hệ thống" : themePref === "light" ? "sáng" : "tối"
+            } — bấm để chuyển Hệ thống → Sáng → Tối`}
+            onClick={() =>
+              setThemePref((v) => (v === "system" ? "light" : v === "light" ? "dark" : "system"))
+            }
+          >
+            {resolvedTheme === "dark" ? (
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+              </svg>
+            ) : (
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <circle cx="12" cy="12" r="4" />
+                <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+              </svg>
+            )}
+            <span>{themePref === "system" ? "Hệ thống" : themePref === "light" ? "Sáng" : "Tối"}</span>
+          </button>
           <button
             className="tb-btn"
             title="Mở project đã lưu (Ctrl+O)"
@@ -1535,7 +2309,10 @@ export default function App() {
       </header>
 
       {/* WORKSPACE */}
-      <div className="workspace">
+      <div
+        className="workspace"
+        style={{ gridTemplateColumns: `minmax(0, 1fr) 6px ${inspectorW}px` }}
+      >
         {/* LEFT COLUMN: STAGE + TIMELINE */}
         <section className="editor-col">
           <div className="canvas-area">
@@ -1609,6 +2386,7 @@ export default function App() {
                           top: `${cur.y * 100}%`,
                           transform: `translate(-12.5%, -7.8125%) scale(${(pressScale * cursorSize) / scale})`,
                           transformOrigin: "12.5% 7.8125%",
+                          opacity: cursorIdle ? 0 : 1,
                         }}
                       >
                         <svg width="24" height="24" viewBox="0 0 32 32" aria-hidden="true">
@@ -1656,20 +2434,52 @@ export default function App() {
                           Ghi màn hình nguyên gốc độ nét cao, tự động phóng to và lia máy mượt mà theo từng cú click.
                         </p>
                         <div className="empty-actions">
-                          <button className="hero-btn rec" onClick={toggleRecord} disabled={!!busy}>
+                          <button className="hero-btn rec big" onClick={toggleRecord} disabled={!!busy}>
                             <span className="rec-led" />
-                            Bắt đầu quay màn hình
+                            Quay màn hình
                           </button>
-                          <label className="hero-btn ghost">
-                            Mở video có sẵn
-                            <input
-                              type="file"
-                              accept="video/*"
-                              hidden
-                              onChange={(e) => e.target.files?.[0] && importVideo(e.target.files[0])}
-                            />
-                          </label>
+                          <button
+                            className="hero-btn ghost big"
+                            onClick={() => void openProject()}
+                            disabled={!!busy}
+                          >
+                            Mở project
+                          </button>
                         </div>
+                        <label className="subtle-link">
+                          hoặc mở video có sẵn
+                          <input
+                            type="file"
+                            accept="video/*"
+                            hidden
+                            onChange={(e) => e.target.files?.[0] && importVideo(e.target.files[0])}
+                          />
+                        </label>
+                        {recentProjects.length > 0 && (
+                          <div className="empty-recent">
+                            <span>Project gần đây</span>
+                            {recentProjects.slice(0, 3).map((path) => (
+                              <button
+                                key={path}
+                                className="empty-recent-item"
+                                title={path}
+                                onClick={async () => {
+                                  try {
+                                    if (!(await confirmDiscardUnsaved())) return;
+                                    await openProjectFromPath(path);
+                                  } catch (e) {
+                                    setStatus({
+                                      text: "Mở project thất bại: " + String(e),
+                                      tone: "err",
+                                    });
+                                  }
+                                }}
+                              >
+                                {projectNameFromPath(path)}
+                              </button>
+                            ))}
+                          </div>
+                        )}
                         <button className="subtle-link" onClick={makeSample} disabled={!!busy}>
                           Hoặc tạo nhanh clip kiểm thử 14 giây bằng FFmpeg
                         </button>
@@ -1679,6 +2489,154 @@ export default function App() {
                 )}
                   </div>
                 </div>
+                {videoUrl && (
+                  <div className="media-layer">
+                    {mediaOverlays
+                      .filter((o) => time >= o.start && time <= o.end)
+                      .map((o) => {
+                        const missing = missingMediaIds.includes(o.id);
+                        const radiusCqw = `${(o.radius / 12.8).toFixed(3)}cqw`;
+                        return (
+                          <div
+                            key={o.id}
+                            className={"media-overlay" + (selectedMediaId === o.id ? " selected" : "")}
+                            title={`${o.name} — kéo để di chuyển, kéo góc dưới-phải để đổi cỡ (Shift: tự do)`}
+                            style={{
+                              left: `${o.x * 100}%`,
+                              top: `${o.y * 100}%`,
+                              width: `${o.w * 100}%`,
+                              height: `${o.h * 100}%`,
+                              borderRadius: radiusCqw,
+                              opacity: o.opacity,
+                              boxShadow: o.shadow
+                                ? "0 1.4cqw 3.2cqw rgba(0,0,0,0.5)"
+                                : "none",
+                            }}
+                            onPointerDown={(e) => {
+                              e.preventDefault();
+                              setSelectedMediaId(o.id);
+                              const layer = e.currentTarget.parentElement!.getBoundingClientRect();
+                              mediaDragRef.current = {
+                                id: o.id,
+                                mode: "move",
+                                startX: e.clientX,
+                                startY: e.clientY,
+                                orig: o,
+                                rect: layer,
+                              };
+                              e.currentTarget.setPointerCapture(e.pointerId);
+                            }}
+                            onPointerMove={(e) => {
+                              const d = mediaDragRef.current;
+                              if (!d || d.id !== o.id) return;
+                              const dx = (e.clientX - d.startX) / Math.max(1, d.rect.width);
+                              const dy = (e.clientY - d.startY) / Math.max(1, d.rect.height);
+                              if (d.mode === "resize") {
+                                let w = clampNum(d.orig.w + dx, 0.05, Math.max(0.05, 1 - d.orig.x));
+                                let h: number;
+                                if (e.shiftKey) {
+                                  h = clampNum(d.orig.h + dy, 0.03, Math.max(0.03, 1 - d.orig.y));
+                                } else {
+                                  h = (w * d.orig.h) / Math.max(0.001, d.orig.w);
+                                  const maxH = Math.max(0.03, 1 - d.orig.y);
+                                  if (h > maxH) {
+                                    h = maxH;
+                                    w = (h * d.orig.w) / Math.max(0.001, d.orig.h);
+                                  }
+                                }
+                                patchMedia(o.id, { w, h });
+                                return;
+                              }
+                              let x = clampNum(d.orig.x + dx, 0, Math.max(0, 1 - d.orig.w));
+                              let y = clampNum(d.orig.y + dy, 0, Math.max(0, 1 - d.orig.h));
+                              let guideV: number | null = null;
+                              let guideH: number | null = null;
+                              const snap = 0.015;
+                              for (const cand of [0, (1 - d.orig.w) / 2, 1 - d.orig.w]) {
+                                if (Math.abs(x - cand) <= snap) {
+                                  x = cand;
+                                  guideV = cand === 0 ? 0 : cand >= 1 - d.orig.w - 1e-9 ? 1 : 0.5;
+                                  break;
+                                }
+                              }
+                              for (const cand of [0, (1 - d.orig.h) / 2, 1 - d.orig.h]) {
+                                if (Math.abs(y - cand) <= snap) {
+                                  y = cand;
+                                  guideH = cand === 0 ? 0 : cand >= 1 - d.orig.h - 1e-9 ? 1 : 0.5;
+                                  break;
+                                }
+                              }
+                              setSnapGuides({ v: guideV, h: guideH });
+                              patchMedia(o.id, { x, y });
+                            }}
+                            onPointerUp={() => {
+                              mediaDragRef.current = null;
+                              setSnapGuides({ v: null, h: null });
+                            }}
+                            onPointerCancel={() => {
+                              mediaDragRef.current = null;
+                              setSnapGuides({ v: null, h: null });
+                            }}
+                          >
+                            {missing ? (
+                              <div className="media-missing">
+                                <span>Thiếu file</span>
+                                <b>{o.name}</b>
+                              </div>
+                            ) : o.kind === "video" ? (
+                              <video
+                                ref={(el) => {
+                                  if (el) mediaVideoRefs.current.set(o.id, el);
+                                  else mediaVideoRefs.current.delete(o.id);
+                                }}
+                                src={convertFileSrc(o.path)}
+                                muted={o.muted}
+                                playsInline
+                                preload="auto"
+                                draggable={false}
+                                style={{ borderRadius: radiusCqw }}
+                              />
+                            ) : (
+                              <img
+                                src={convertFileSrc(o.path)}
+                                alt={o.name}
+                                draggable={false}
+                                style={{ borderRadius: radiusCqw }}
+                              />
+                            )}
+                            {selectedMediaId === o.id && (
+                              <div
+                                className="media-resize-handle"
+                                title="Kéo để đổi cỡ (Shift: tự do)"
+                                onPointerDown={(e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  const layer =
+                                    e.currentTarget.parentElement!.parentElement!.getBoundingClientRect();
+                                  mediaDragRef.current = {
+                                    id: o.id,
+                                    mode: "resize",
+                                    startX: e.clientX,
+                                    startY: e.clientY,
+                                    orig: o,
+                                    rect: layer,
+                                  };
+                                  // Capture trên overlay cha để dùng chung onPointerMove của nó.
+                                  e.currentTarget.parentElement!.setPointerCapture(e.pointerId);
+                                }}
+                              />
+                            )}
+                          </div>
+                        );
+                      })}
+                    {snapGuides.v !== null && (
+                      <div className="snap-guide v" style={{ left: `${snapGuides.v * 100}%` }} />
+                    )}
+                    {snapGuides.h !== null && (
+                      <div className="snap-guide h" style={{ top: `${snapGuides.h * 100}%` }} />
+                    )}
+                  </div>
+                )}
                 {videoUrl && (
                   <div className="text-layer">
                     {textOverlays
@@ -1749,8 +2707,13 @@ export default function App() {
             </div>
           </div>
 
+          <div
+            className="split-divider horizontal"
+            title="Kéo để chỉnh chiều cao timeline · Nhấn đúp để về mặc định"
+            {...dividerHandlers("timeline")}
+          />
           {/* TIMELINE DOCK */}
-          <div className="timeline-dock">
+          <div className="timeline-dock" style={{ height: timelineH }}>
             <div className="tl-toolbar">
               <div className="tl-transport">
                 <button
@@ -1799,6 +2762,11 @@ export default function App() {
               </div>
 
               <div className="tl-meta">
+                {tlZoom > 1.01 && (
+                  <button className="mini-btn" title="Về zoom timeline mặc định" onClick={() => setTlZoom(1)}>
+                    Timeline {tlZoom.toFixed(1)}×
+                  </button>
+                )}
                 <span className="meta-chip">{activeClicks.length} click</span>
                 <span className="meta-chip">{clusters.length} cụm</span>
                 <button
@@ -1848,8 +2816,9 @@ export default function App() {
             </div>
 
             <div
-              ref={trackRef}
+              ref={tlBodyRef}
               className={"tl-body" + (!videoUrl ? " empty" : "")}
+              title="Ctrl+scroll để zoom timeline"
               onPointerDown={(e) => {
                 if (!videoUrl || duration <= 0) return;
                 dragModeRef.current = "scrub";
@@ -1864,6 +2833,11 @@ export default function App() {
                 dragModeRef.current = "none";
               }}
             >
+              <div
+                ref={trackRef}
+                className="tl-inner"
+                style={{ width: `${tlZoom * 100}%` }}
+              >
               {/* Ruler */}
               <div className="tl-ruler">
                 {duration > 0 &&
@@ -2017,6 +2991,33 @@ export default function App() {
                 </div>
               </div>
 
+              {/* Lane 4: Media overlays */}
+              <div className="tl-lane compact">
+                <span className="lane-label">Ảnh/video</span>
+                <div className="lane-track">
+                  {duration > 0 &&
+                    mediaOverlays.map((o) => (
+                      <button
+                        key={o.id}
+                        className={"tl-media-block" + (selectedMediaId === o.id ? " active" : "")}
+                        title={`${o.name} · ${fmtTimecode(o.start)} – ${fmtTimecode(o.end)}`}
+                        style={{
+                          left: `${(o.start / duration) * 100}%`,
+                          width: `${Math.max(2, ((o.end - o.start) / duration) * 100)}%`,
+                        }}
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSelectedMediaId(o.id);
+                          seekTo(o.start);
+                        }}
+                      >
+                        {o.name}
+                      </button>
+                    ))}
+                </div>
+              </div>
+
               {/* Playhead */}
               {duration > 0 && (
                 <div
@@ -2028,6 +3029,7 @@ export default function App() {
                   <div className="tl-playhead-cap" />
                 </div>
               )}
+              </div>
             </div>
 
             <div className="status-bar">
@@ -2047,12 +3049,73 @@ export default function App() {
                   Hủy xuất
                 </button>
               )}
+              {lastExportPath && !busy && (
+                <>
+                  <button
+                    className="mini-btn"
+                    onClick={() =>
+                      invoke<string>("open_recordings_folder").catch((e) =>
+                        setStatus({ text: String(e), tone: "err" })
+                      )
+                    }
+                  >
+                    Mở thư mục
+                  </button>
+                  <button
+                    className="mini-btn"
+                    title={lastExportPath}
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(lastExportPath);
+                        setStatus({ text: "Đã copy đường dẫn file xuất.", tone: "ok" });
+                      } catch {
+                        setStatus({ text: "Đường dẫn file xuất: " + lastExportPath, tone: "idle" });
+                      }
+                    }}
+                  >
+                    Copy đường dẫn
+                  </button>
+                </>
+              )}
             </div>
           </div>
         </section>
 
+        <div
+          className="split-divider vertical"
+          title="Kéo để chỉnh bề ngang panel · Nhấn đúp để về mặc định"
+          {...dividerHandlers("inspector")}
+        />
         {/* RIGHT INSPECTOR PANEL */}
         <aside className="inspector">
+          <div className="insp-section">
+            <div className="insp-title">Phong cách</div>
+            <div className="look-grid">
+              {LOOK_PRESETS.map((preset) => {
+                const active =
+                  bg === preset.bg &&
+                  paddingPct === preset.paddingPct &&
+                  borderRadius === preset.borderRadius &&
+                  zoom === preset.zoom &&
+                  cursorStyle === preset.cursorStyle &&
+                  cursorSize === preset.cursorSize &&
+                  highlightColor === preset.highlightColor;
+                return (
+                  <button
+                    key={preset.name}
+                    className={"look-swatch" + (active ? " on" : "")}
+                    style={{ background: preset.bg }}
+                    title={`${preset.name} — áp ngay nền, lề, bo góc, zoom và con trỏ`}
+                    onClick={() => applyLookPreset(preset)}
+                  >
+                    <span>{preset.name}</span>
+                  </button>
+                );
+              })}
+            </div>
+            <p className="hint-text">Một chạm áp cả nền, lề khung, bo góc, zoom và con trỏ. Ctrl+Z để hoàn tác.</p>
+          </div>
+
           <div className="insp-section">
             <div className="insp-title">Màn hình & Vùng quay</div>
             <div className="ctrl-row">
@@ -2281,6 +3344,14 @@ export default function App() {
               />
               <span>Hiện chuột mọi lúc</span>
             </label>
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={cursorHideIdle}
+                onChange={(e) => setCursorHideIdle(e.target.checked)}
+              />
+              <span>Ẩn chuột khi đứng yên</span>
+            </label>
           </div>
 
           <div className="insp-section">
@@ -2435,7 +3506,250 @@ export default function App() {
           </div>
 
           <div className="insp-section">
+            <div className="insp-title">Ảnh/video chèn</div>
+            <button className="mini-btn" disabled={!videoUrl} onClick={() => void addMediaOverlay()}>
+              + Chèn ảnh/video tại {fmtTimecode(time)}
+            </button>
+            {mediaOverlays.length === 0 && (
+              <p className="hint-text">
+                Chưa có ảnh/video chèn nào. Chèn logo, ảnh minh họa hoặc video phụ, rồi kéo trực
+                tiếp trên khung hình để đặt vị trí, kéo góc để đổi cỡ.
+              </p>
+            )}
+            {missingMediaIds.length > 0 && (
+              <p className="hint-text media-missing-note">
+                {missingMediaIds.length} file không còn ở đường dẫn cũ — mở từng mục và bấm
+                "Chọn lại file".
+              </p>
+            )}
+            {mediaOverlays
+              .map((o, layerIdx) => ({ o, layerIdx }))
+              .sort((a, b) => a.o.start - b.o.start || a.layerIdx - b.layerIdx)
+              .map(({ o, layerIdx }) => {
+                const expanded = selectedMediaId === o.id;
+                const missing = missingMediaIds.includes(o.id);
+                return (
+                  <div key={o.id} className={"text-card" + (expanded ? " on" : "")}>
+                    <button
+                      className="text-row"
+                      title={expanded ? "Bấm để thu gọn" : "Bấm để sửa mục chèn này"}
+                      onClick={() => {
+                        if (expanded) {
+                          setSelectedMediaId(null);
+                        } else {
+                          setSelectedMediaId(o.id);
+                          seekTo(o.start);
+                        }
+                      }}
+                    >
+                      <span className="media-row-kind">{o.kind === "video" ? "VIDEO" : "ẢNH"}</span>
+                      <span className="text-row-pill media-row-name">
+                        {o.name}
+                        {missing ? " · thiếu file" : ""}
+                      </span>
+                      <span className="text-row-time">
+                        {fmtTimecode(o.start)}–{fmtTimecode(o.end)}
+                      </span>
+                      <svg
+                        className={"text-row-chev" + (expanded ? " open" : "")}
+                        width="12" height="12" viewBox="0 0 24 24" fill="none"
+                        stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"
+                      >
+                        <polyline points="6 9 12 15 18 9" />
+                      </svg>
+                    </button>
+                    {expanded && (
+                      <div className="text-detail">
+                        <div className="text-times">
+                          <label>
+                            Từ (s)
+                            <input
+                              type="number"
+                              className="pro-input small"
+                              min={0}
+                              step={0.1}
+                              value={Number(o.start.toFixed(1))}
+                              onChange={(e) =>
+                                patchMedia(o.id, { start: Math.max(0, Number(e.target.value) || 0) })
+                              }
+                            />
+                          </label>
+                          <label>
+                            Đến (s)
+                            <input
+                              type="number"
+                              className="pro-input small"
+                              min={0}
+                              step={0.1}
+                              value={Number(o.end.toFixed(1))}
+                              onChange={(e) =>
+                                patchMedia(o.id, {
+                                  end: Math.max(o.start + 0.1, Number(e.target.value) || 0),
+                                })
+                              }
+                            />
+                          </label>
+                        </div>
+                        <SliderRow
+                          label="Độ mờ"
+                          valueText={`${Math.round(o.opacity * 100)}%`}
+                          min={0.05}
+                          max={1}
+                          step={0.01}
+                          value={o.opacity}
+                          onChange={(v) => patchMedia(o.id, { opacity: v })}
+                        />
+                        <SliderRow
+                          label="Bo góc"
+                          valueText={`${Math.round(o.radius)}px`}
+                          min={0}
+                          max={64}
+                          step={1}
+                          value={o.radius}
+                          onChange={(v) => patchMedia(o.id, { radius: v })}
+                        />
+                        <div className="media-toggle-row">
+                          <label className="check-row compact">
+                            <input
+                              type="checkbox"
+                              checked={o.shadow}
+                              onChange={(e) => patchMedia(o.id, { shadow: e.target.checked })}
+                            />
+                            <span>Đổ bóng</span>
+                          </label>
+                          {o.kind === "video" && (
+                            <>
+                              <label className="check-row compact">
+                                <input
+                                  type="checkbox"
+                                  checked={o.muted}
+                                  onChange={(e) => patchMedia(o.id, { muted: e.target.checked })}
+                                />
+                                <span>Tắt tiếng</span>
+                              </label>
+                              <label className="check-row compact">
+                                <input
+                                  type="checkbox"
+                                  checked={o.loop}
+                                  onChange={(e) => patchMedia(o.id, { loop: e.target.checked })}
+                                />
+                                <span>Lặp</span>
+                              </label>
+                            </>
+                          )}
+                        </div>
+                        {o.kind === "video" && (
+                          <>
+                            <SliderRow
+                              label="Âm lượng"
+                              valueText={`${Math.round(o.volume * 100)}%`}
+                              min={0}
+                              max={1}
+                              step={0.01}
+                              value={o.volume}
+                              onChange={(v) => patchMedia(o.id, { volume: v })}
+                            />
+                            <div className="text-times">
+                              <label>
+                                Cắt đầu video phụ (s)
+                                <input
+                                  type="number"
+                                  className="pro-input small"
+                                  min={0}
+                                  step={0.1}
+                                  value={Number(o.trimStart.toFixed(1))}
+                                  onChange={(e) =>
+                                    patchMedia(o.id, {
+                                      trimStart: Math.max(0, Number(e.target.value) || 0),
+                                    })
+                                  }
+                                />
+                              </label>
+                            </div>
+                          </>
+                        )}
+                        <div className="media-actions">
+                          <button
+                            className="mini-btn"
+                            title="Đưa lên lớp trên"
+                            disabled={layerIdx >= mediaOverlays.length - 1}
+                            onClick={() => moveMediaLayer(o.id, 1)}
+                          >
+                            Lớp ↑
+                          </button>
+                          <button
+                            className="mini-btn"
+                            title="Đưa xuống lớp dưới"
+                            disabled={layerIdx <= 0}
+                            onClick={() => moveMediaLayer(o.id, -1)}
+                          >
+                            Lớp ↓
+                          </button>
+                          <button className="mini-btn" onClick={() => duplicateMedia(o)}>
+                            Nhân đôi
+                          </button>
+                          <button
+                            className="mini-btn"
+                            title={o.path}
+                            onClick={() => void relocateMedia(o)}
+                          >
+                            Chọn lại file
+                          </button>
+                          <button
+                            className="mini-btn danger"
+                            onClick={() => {
+                              setMediaOverlays((prev) => prev.filter((x) => x.id !== o.id));
+                              setMissingMediaIds((prev) => prev.filter((id) => id !== o.id));
+                              setSelectedMediaId(null);
+                            }}
+                          >
+                            Xóa
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+          </div>
+
+          <div className="insp-section">
             <div className="insp-title">Khung hình & Xuất tệp</div>
+            <div className="ctrl-row">
+              <div className="ctrl-head">
+                <span>Preset xuất</span>
+                <span className="ctrl-val">
+                  {EXPORT_PRESETS.find(
+                    (p) =>
+                      p.id === exportPresetId &&
+                      p.aspect === exportAspect &&
+                      p.format === exportFormat &&
+                      p.fps === exportFps &&
+                      p.compression === compression
+                  )?.name ?? "Tùy chỉnh"}
+                </span>
+              </div>
+              <div className="seg-grid cols-2">
+                {EXPORT_PRESETS.map((preset) => {
+                  const active =
+                    exportPresetId === preset.id &&
+                    exportAspect === preset.aspect &&
+                    exportFormat === preset.format &&
+                    exportFps === preset.fps &&
+                    compression === preset.compression;
+                  return (
+                    <button
+                      key={preset.id}
+                      className={"seg-btn" + (active ? " on" : "")}
+                      title={`${preset.aspect === "original" ? "Tỉ lệ gốc" : preset.aspect} · ${preset.format.toUpperCase()} · ${preset.fps}fps`}
+                      onClick={() => applyExportPreset(preset)}
+                    >
+                      {preset.name}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
             <div className="ctrl-row">
               <div className="ctrl-head">
                 <span>Tỉ lệ khung xuất</span>
@@ -2591,6 +3905,51 @@ export default function App() {
           </div>
         </aside>
       </div>
+
+      {showShortcuts && (
+        <div className="modal-backdrop" onClick={() => setShowShortcuts(false)}>
+          <div className="shortcuts-card" onClick={(e) => e.stopPropagation()}>
+            <div className="shortcuts-head">
+              <b>Phím tắt</b>
+              <button className="mini-btn" onClick={() => setShowShortcuts(false)}>
+                Đóng (Esc)
+              </button>
+            </div>
+            {[
+              ["Space / K", "Phát / tạm dừng"],
+              ["J / L", "Tua lùi / tiến 2s (giữ để tua nhanh dần)"],
+              ["← / →", "Từng frame (1/30s)"],
+              ["Shift + ← / →", "Nhảy 1s"],
+              ["Alt + ← / →", "Nhảy 5s"],
+              ["I / O", "Đặt điểm cắt đầu / cuối tại vị trí phát"],
+              ["Ctrl + scroll", "Zoom timeline"],
+              ["T", "Thêm chữ tại vị trí phát"],
+              ["Ctrl + Z / Ctrl + Shift + Z", "Hoàn tác / làm lại"],
+              ["Ctrl + S / Ctrl + Shift + S", "Lưu project / lưu thành"],
+              ["Ctrl + O", "Mở project"],
+              ["Delete", "Xóa mốc click đang chọn"],
+              ["?", "Mở / đóng bảng này"],
+            ].map(([keys, desc]) => (
+              <div key={keys} className="shortcut-row">
+                <kbd>{keys}</kbd>
+                <span>{desc}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {dragOver && (
+        <div className="drop-overlay">
+          <div className="drop-card">
+            <b>Thả file vào đây</b>
+            <span>
+              .ssrproj mở project · ảnh/video chèn lên khung hình · video làm video chính nếu
+              chưa có
+            </span>
+          </div>
+        </div>
+      )}
 
       {/* FLOATING RECORDING HUD */}
       {recording && (

@@ -4,6 +4,13 @@
 
 Chạy native trên **macOS và Windows**: giao diện editor dùng chung (**React / TypeScript / Vite**), lõi native viết bằng **Rust (Tauri 2)**, compositor đa luồng sub-pixel + **FFmpeg**.
 
+## Mới ở v0.2.5
+
+- **Chèn ảnh/video overlay** lên video chính: kéo-thả hoặc nút chèn, kéo vị trí/chỉnh cỡ trên canvas, bo góc/bóng/độ mờ, thứ tự lớp, hiện theo timeline; video overlay phát đồng bộ, lặp, bật tiếng tùy chọn; lưu vào project, thiếu file thì chọn lại. Preview và xuất khớp nhau.
+- **Phong cách 1 chạm** (6 preset nền kiểu macOS + padding + zoom + chuột), **preset xuất nội bộ** (Nội bộ nhẹ / Nội bộ nét / GIF nhẹ), **undo/redo** Ctrl+Z/Y, kéo-thả project/ảnh/video vào cửa sổ.
+- **Giao diện Sáng/Tối/Theo hệ thống**, tay kéo chỉnh chiều cao timeline và bề ngang panel (nhớ kích thước), empty state rõ.
+- **Phím tắt pro**: J/K/L, I/O đặt cắt, mũi tên từng frame, Ctrl+scroll zoom timeline, `?` bảng phím tắt; tùy chọn ẩn chuột khi đứng yên.
+
 ## Mới ở v0.2.0
 
 - Tên app tiếng Anh **Smart Screen Recorder** nhất quán ở cửa sổ, file cài và tài liệu.

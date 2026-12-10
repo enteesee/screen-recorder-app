@@ -10,7 +10,7 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -146,6 +146,115 @@ pub struct TextOverlay {
     pub italic: bool,
 }
 
+fn default_opacity() -> f64 {
+    1.0
+}
+fn default_volume() -> f64 {
+    1.0
+}
+
+/// Một lớp media chèn (ảnh/video) trên timeline: `x/y/w/h` chuẩn hóa 0..1 theo
+/// canvas xuất (gốc trên-trái), `radius` tính bằng px ở thang canvas rộng 1280.
+/// Mọi trường đều có mặc định để project cũ/thiếu trường vẫn parse được;
+/// `opacity`/`volume` thiếu thì coi như 1 (không phải 0 = tàng hình/mất tiếng).
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)] // id/natural_*/source_duration là trường schema phía frontend
+pub struct MediaOverlay {
+    #[serde(default)]
+    pub id: i64,
+    /// "image" | "video" (thiếu/lạ thì suy từ đuôi file).
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub start: f64,
+    #[serde(default)]
+    pub end: f64,
+    #[serde(default)]
+    pub x: f64,
+    #[serde(default)]
+    pub y: f64,
+    #[serde(default)]
+    pub w: f64,
+    #[serde(default)]
+    pub h: f64,
+    #[serde(default)]
+    pub radius: f64,
+    #[serde(default = "default_opacity")]
+    pub opacity: f64,
+    #[serde(default)]
+    pub shadow: bool,
+    #[serde(default = "default_volume")]
+    pub volume: f64,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default, rename = "loop")]
+    pub loop_: bool,
+    #[serde(default)]
+    pub trim_start: f64,
+    #[serde(default)]
+    pub natural_w: f64,
+    #[serde(default)]
+    pub natural_h: f64,
+    #[serde(default)]
+    pub source_duration: f64,
+}
+
+/// Hình chữ nhật pixel của một media overlay trên canvas xuất.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MediaOverlayRect {
+    pub x: i64,
+    pub y: i64,
+    pub w: usize,
+    pub h: usize,
+    /// Bán kính bo góc đã đổi thang: `radius * canvas_w / 1280`, kẹp nửa cạnh ngắn.
+    pub radius_px: f64,
+}
+
+/// Chuẩn hóa -> pixel: vị trí làm tròn, kích thước kẹp 1..=2x canvas để tránh
+/// cấp phát khổng lồ nếu dữ liệu hỏng; overlay tràn mép canvas vẫn giữ nguyên
+/// tọa độ (compositor tự cắt khi vẽ).
+pub fn media_overlay_rect(o: &MediaOverlay, canvas_w: usize, canvas_h: usize) -> MediaOverlayRect {
+    let cw = canvas_w.max(1) as f64;
+    let ch = canvas_h.max(1) as f64;
+    let w = (o.w.clamp(0.0, 2.0) * cw).round() as usize;
+    let h = (o.h.clamp(0.0, 2.0) * ch).round() as usize;
+    let w = w.clamp(1, canvas_w.max(1) * 2);
+    let h = h.clamp(1, canvas_h.max(1) * 2);
+    let radius_px = (o.radius.max(0.0) * cw / 1280.0).min((w.min(h) as f64) * 0.5);
+    MediaOverlayRect {
+        x: (o.x.clamp(-2.0, 2.0) * cw).round() as i64,
+        y: (o.y.clamp(-2.0, 2.0) * ch).round() as i64,
+        w,
+        h,
+        radius_px,
+    }
+}
+
+/// Overlay có hiện tại thời điểm `t` (timeline nguồn, đã gồm trim) không —
+/// cùng quy ước bao gồm hai đầu như chữ chèn.
+pub fn media_overlay_active(o: &MediaOverlay, t: f64) -> bool {
+    o.end > o.start && t >= o.start && t <= o.end
+}
+
+/// `kind` tường minh thắng; thiếu/lạ thì suy từ đuôi file.
+pub fn media_overlay_is_video(o: &MediaOverlay) -> bool {
+    match o.kind.trim().to_lowercase().as_str() {
+        "video" => true,
+        "image" => false,
+        _ => {
+            let p = o.path.to_lowercase();
+            [".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"]
+                .iter()
+                .any(|ext| p.ends_with(ext))
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ExportOptions {
     pub camera: CameraConfig,
@@ -170,7 +279,10 @@ pub struct ExportOptions {
     pub highlight_color: String,
     /// "always" | "click" (chỉ hiện chuột quanh thời điểm click).
     pub cursor_visibility: String,
+    /// Ẩn dần con trỏ vẽ lại khi chuột đứng yên quá 1.2s (fade 0.3s).
+    pub cursor_hide_idle: bool,
     pub text_overlays: Vec<TextOverlay>,
+    pub media_overlays: Vec<MediaOverlay>,
 }
 
 impl Default for ExportOptions {
@@ -192,7 +304,9 @@ impl Default for ExportOptions {
             cursor_size: 1.0,
             highlight_color: "#facc15".into(),
             cursor_visibility: "always".into(),
+            cursor_hide_idle: false,
             text_overlays: Vec::new(),
+            media_overlays: Vec::new(),
         }
     }
 }
@@ -221,6 +335,46 @@ pub fn cursor_visible_at(clicks: &[&CursorEvent], t: f64, visibility: &str) -> b
         let dt = t - (c.t as f64 / 1000.0);
         (-0.20..=0.90).contains(&dt)
     })
+}
+
+/// Các mốc chuột "có hoạt động": click, hoặc vị trí lệch khỏi mốc hoạt động
+/// trước quá ~0.2% canvas. Event move heartbeat 10Hz khi đứng yên (cùng vị
+/// trí) không tính là hoạt động. `events` phải đã sắp xếp theo thời gian.
+pub fn cursor_activity_times(events: &[CursorEvent]) -> Vec<f64> {
+    let mut times = Vec::new();
+    let mut anchor: Option<(f64, f64)> = None;
+    for e in events {
+        let moved = match anchor {
+            None => true,
+            Some((ax, ay)) => (e.x - ax).hypot(e.y - ay) > 0.002,
+        };
+        if e.kind == "click" || moved {
+            times.push(e.t as f64 / 1000.0);
+            anchor = Some((e.x, e.y));
+        }
+    }
+    times
+}
+
+/// Alpha con trỏ khi bật ẩn lúc đứng yên: rõ hoàn toàn tới 1.2s sau hoạt động
+/// cuối, fade tuyến tính 0.3s rồi ẩn hẳn; chuột động lại thì hiện ngay.
+/// Tắt option (hoặc chưa có hoạt động nào) luôn trả 1 — không đổi hành vi cũ.
+pub fn cursor_idle_alpha(activity: &[f64], t: f64, hide_idle: bool) -> f64 {
+    if !hide_idle {
+        return 1.0;
+    }
+    let idx = activity.partition_point(|&a| a <= t);
+    if idx == 0 {
+        return 1.0;
+    }
+    let idle = t - activity[idx - 1];
+    if idle <= 1.2 + 1e-9 {
+        1.0
+    } else if idle >= 1.5 - 1e-9 {
+        0.0
+    } else {
+        1.0 - (idle - 1.2) / 0.3
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1011,6 +1165,7 @@ fn draw_cursor_subpixel(
     tip_x: f64,
     tip_y: f64,
     draw_px: f64,
+    alpha: f64,
 ) {
     let top_left_x = tip_x - draw_px * 0.125;
     let top_left_y = tip_y - draw_px * 0.078125;
@@ -1062,23 +1217,28 @@ fn draw_cursor_subpixel(
                 + sprite[i10 + 3] as f64 * w10
                 + sprite[i01 + 3] as f64 * w01
                 + sprite[i11 + 3] as f64 * w11)
-                / 255.0;
+                / 255.0
+                * alpha;
             if a <= 0.004 {
                 continue;
             }
 
-            let r = sprite[i00] as f64 * w00
+            // Sprite premultiplied: nhân cả RGB với alpha fade như kênh A.
+            let r = (sprite[i00] as f64 * w00
                 + sprite[i10] as f64 * w10
                 + sprite[i01] as f64 * w01
-                + sprite[i11] as f64 * w11;
-            let g = sprite[i00 + 1] as f64 * w00
+                + sprite[i11] as f64 * w11)
+                * alpha;
+            let g = (sprite[i00 + 1] as f64 * w00
                 + sprite[i10 + 1] as f64 * w10
                 + sprite[i01 + 1] as f64 * w01
-                + sprite[i11 + 1] as f64 * w11;
-            let b = sprite[i00 + 2] as f64 * w00
+                + sprite[i11 + 1] as f64 * w11)
+                * alpha;
+            let b = (sprite[i00 + 2] as f64 * w00
                 + sprite[i10 + 2] as f64 * w10
                 + sprite[i01 + 2] as f64 * w01
-                + sprite[i11 + 2] as f64 * w11;
+                + sprite[i11 + 2] as f64 * w11)
+                * alpha;
 
             let inv = 1.0 - a;
             let idx = out_row + x * 3;
@@ -1547,6 +1707,465 @@ fn draw_text_pill(out: &mut [u8], canvas_w: usize, canvas_h: usize, pill: &TextP
     }
 }
 
+/// Trạng thái chạy của một media overlay trong lúc xuất.
+/// Ảnh: giải mã một lần thành RGBA đúng kích thước đích rồi cache.
+/// Video: decoder FFmpeg riêng, chỉ spawn khi overlay bắt đầu hiện (không đọc
+/// frame nào trước `start`), đọc tuần tự 1 frame / frame xuất qua luồng đọc
+/// riêng để hủy xuất + watchdog áp dụng được ở mọi điểm chờ.
+struct MediaOverlayRuntime {
+    overlay: MediaOverlay,
+    rect: MediaOverlayRect,
+    mask: Vec<u8>,
+    is_video: bool,
+    image_rgba: Option<Vec<u8>>,
+    child: Option<Child>,
+    rx: Option<mpsc::Receiver<Result<Vec<u8>, String>>>,
+    reader: Option<std::thread::JoinHandle<()>>,
+    stderr_thread: Option<std::thread::JoinHandle<String>>,
+    frame: Option<Vec<u8>>,
+    started: bool,
+    eof: bool,
+}
+
+impl MediaOverlayRuntime {
+    /// Giết decoder video (nếu có) và thu hồi các luồng đọc. Gọi ở mọi đường
+    /// kết thúc xuất (xong/hủy/lỗi) để không rò tiến trình FFmpeg.
+    fn shutdown(&mut self) {
+        // Bỏ receiver trước: luồng đọc đang chặn ở send sẽ thoát ngay.
+        drop(self.rx.take());
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(r) = self.reader.take() {
+            let _ = r.join();
+        }
+        if let Some(s) = self.stderr_thread.take() {
+            let _ = s.join();
+        }
+    }
+
+    fn label(&self) -> String {
+        if self.overlay.name.trim().is_empty() {
+            self.overlay.path.clone()
+        } else {
+            format!("{} ({})", self.overlay.name, self.overlay.path)
+        }
+    }
+}
+
+/// Kiểm tra file + giải mã sẵn ảnh; video chỉ kiểm tra tồn tại (decoder spawn
+/// lười khi tới `start`). File thiếu/hỏng -> lỗi nêu rõ tên file, không treo.
+fn prepare_media_overlays(
+    ffmpeg: &Path,
+    overlays: &[MediaOverlay],
+    canvas_w: usize,
+    canvas_h: usize,
+) -> Result<Vec<MediaOverlayRuntime>, String> {
+    // Cảnh báo nếu >3 video overlay chồng nhau cùng lúc (vẫn xuất tiếp).
+    let mut marks: Vec<(f64, i64)> = Vec::new();
+    for o in overlays
+        .iter()
+        .filter(|o| media_overlay_is_video(o) && o.end > o.start)
+    {
+        marks.push((o.start, 1));
+        marks.push((o.end, -1));
+    }
+    marks.sort_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
+    let (mut cur, mut peak) = (0i64, 0i64);
+    for (_, d) in &marks {
+        cur += d;
+        peak = peak.max(cur);
+    }
+    if peak > 3 {
+        eprintln!(
+            "[export] Cảnh báo: {peak} video chèn chồng nhau cùng lúc (>3) — xuất có thể chậm."
+        );
+    }
+
+    let mut out = Vec::new();
+    for o in overlays {
+        if o.end <= o.start || o.w <= 0.0 || o.h <= 0.0 || o.path.trim().is_empty() {
+            continue;
+        }
+        if !Path::new(&o.path).exists() {
+            let name = if o.name.trim().is_empty() {
+                o.path.clone()
+            } else {
+                format!("{} ({})", o.name, o.path)
+            };
+            return Err(format!("Không thấy file media chèn: {name}"));
+        }
+        let rect = media_overlay_rect(o, canvas_w, canvas_h);
+        let mask = build_rounded_mask(rect.w, rect.h, rect.radius_px);
+        let is_video = media_overlay_is_video(o);
+        let image_rgba = if is_video {
+            None
+        } else {
+            // Ảnh (kể cả GIF/WebP động: lấy frame đầu) -> RGBA đúng cỡ đích.
+            let vf = format!("scale={}:{}:flags=bilinear,format=rgba", rect.w, rect.h);
+            let output = Command::new(ffmpeg)
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    &o.path,
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    &vf,
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "rgba",
+                    "pipe:1",
+                ])
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| format!("Không đọc được ảnh chèn {}: {e}", o.path))?;
+            if !output.status.success() || output.stdout.len() != rect.w * rect.h * 4 {
+                return Err(format!(
+                    "Không đọc được ảnh chèn {}: {}",
+                    o.path,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+            Some(output.stdout)
+        };
+        out.push(MediaOverlayRuntime {
+            overlay: o.clone(),
+            rect,
+            mask,
+            is_video,
+            image_rgba,
+            child: None,
+            rx: None,
+            reader: None,
+            stderr_thread: None,
+            frame: None,
+            started: false,
+            eof: false,
+        });
+    }
+    Ok(out)
+}
+
+/// Spawn decoder cho một video overlay tại thời điểm xuất `t` (timeline nguồn):
+/// seek tới `trim_start + (t - start)` để overlay đã chạy dở khi trim vẫn khớp.
+/// `loop` dùng `-stream_loop -1`; `-t` chặn độ dài còn lại của cửa sổ hiện.
+fn spawn_media_video_decoder(
+    rt: &mut MediaOverlayRuntime,
+    ffmpeg: &Path,
+    t: f64,
+    export_fps: u32,
+) -> Result<(), String> {
+    let o = &rt.overlay;
+    let seek = o.trim_start.max(0.0) + (t - o.start).max(0.0);
+    let remain = (o.end - t).max(0.1) + 0.5;
+    let vf = format!(
+        "fps={export_fps},scale={}:{}:flags=bilinear,format=rgba",
+        rt.rect.w, rt.rect.h
+    );
+    let mut args: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
+    if o.loop_ {
+        args.push("-stream_loop".into());
+        args.push("-1".into());
+    }
+    if seek > 0.001 {
+        args.push("-ss".into());
+        args.push(format!("{seek:.4}"));
+    }
+    args.extend([
+        "-i".into(),
+        o.path.clone(),
+        "-an".into(),
+        "-t".into(),
+        format!("{remain:.4}"),
+        "-vf".into(),
+        vf,
+        "-f".into(),
+        "rawvideo".into(),
+        "-pix_fmt".into(),
+        "rgba".into(),
+        "pipe:1".into(),
+    ]);
+    let mut child = Command::new(ffmpeg)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Không chạy được FFmpeg cho video chèn {}: {e}", rt.label()))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("Không mở được stdout video chèn {}", rt.label()))?;
+    let stderr = child.stderr.take();
+    rt.stderr_thread = Some(std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(mut e) = stderr {
+            let _ = e.read_to_string(&mut s);
+        }
+        s
+    }));
+    let frame_bytes = rt.rect.w * rt.rect.h * 4;
+    let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>, String>>(2);
+    rt.reader = Some(std::thread::spawn(move || loop {
+        let mut buf = vec![0u8; frame_bytes];
+        match read_exact_or_eof(&mut stdout, &mut buf) {
+            Ok(true) => {
+                if tx.send(Ok(buf)).is_err() {
+                    break;
+                }
+            }
+            Ok(false) => break,
+            Err(e) => {
+                let _ = tx.send(Err(e));
+                break;
+            }
+        }
+    }));
+    rt.child = Some(child);
+    rt.rx = Some(rx);
+    rt.started = true;
+    Ok(())
+}
+
+/// Lấy frame hiện tại của overlay đang hiện. Trả `Ok(false)` khi video nguồn
+/// đã hết (không loop) — overlay ẩn đi thay vì đóng băng frame cuối.
+/// Chờ frame có kiểm tra hủy + watchdog 30s như decoder chính.
+fn media_overlay_fetch_frame(
+    rt: &mut MediaOverlayRuntime,
+    ffmpeg: &Path,
+    t: f64,
+    export_fps: u32,
+    last_progress: Instant,
+) -> Result<bool, String> {
+    if !rt.is_video {
+        return Ok(rt.image_rgba.is_some());
+    }
+    if rt.eof {
+        return Ok(false);
+    }
+    if !rt.started {
+        spawn_media_video_decoder(rt, ffmpeg, t, export_fps)?;
+    }
+    let rx = match rt.rx.as_ref() {
+        Some(rx) => rx,
+        None => return Ok(false),
+    };
+    loop {
+        match rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(Ok(buf)) => {
+                rt.frame = Some(buf);
+                return Ok(true);
+            }
+            Ok(Err(e)) => {
+                return Err(format!("Đọc video chèn {} lỗi: {e}", rt.label()));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                rt.eof = true;
+                rt.frame = None;
+                // Hết stream: nếu decoder chết vì lỗi (file hỏng) thì báo rõ,
+                // còn hết nguồn bình thường thì chỉ ẩn overlay.
+                let failed = match rt.child.as_mut() {
+                    Some(child) => match child.try_wait() {
+                        Ok(Some(st)) => !st.success(),
+                        _ => false,
+                    },
+                    None => false,
+                };
+                if failed {
+                    let err = rt
+                        .stderr_thread
+                        .take()
+                        .map(|h| h.join().unwrap_or_default())
+                        .unwrap_or_default();
+                    return Err(format!(
+                        "Không đọc được video chèn {}: {}",
+                        rt.label(),
+                        err.trim()
+                    ));
+                }
+                return Ok(false);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if export_cancelled() {
+                    return Err("Đã hủy xuất video.".into());
+                }
+                if last_progress.elapsed() > Duration::from_secs(30) {
+                    return Err(format!(
+                        "Xuất video bị treo quá 30 giây không tiến triển (video chèn {} không trả frame) nên đã dừng để tránh kẹt cứng.",
+                        rt.label()
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Vẽ một media overlay lên `out` (RGB24): bóng đổ rẻ (2 lớp mặt nạ bo góc
+/// lệch dần, alpha thấp) rồi alpha-blend RGBA với mặt nạ bo góc + opacity.
+fn draw_media_overlay(out: &mut [u8], canvas_w: usize, canvas_h: usize, rt: &MediaOverlayRuntime) {
+    let rgba: &[u8] = if rt.is_video {
+        match rt.frame.as_deref() {
+            Some(f) => f,
+            None => return,
+        }
+    } else {
+        match rt.image_rgba.as_deref() {
+            Some(f) => f,
+            None => return,
+        }
+    };
+    let opacity = rt.overlay.opacity.clamp(0.0, 1.0);
+    if opacity <= 0.0 {
+        return;
+    }
+    let (rx, ry, rw, rh) = (rt.rect.x, rt.rect.y, rt.rect.w, rt.rect.h);
+
+    if rt.overlay.shadow {
+        let off = ((6.0 * canvas_w as f64 / 1280.0).round() as i64).max(1);
+        // Hai lớp: lệch xa mờ nhạt + lệch gần đậm hơn (tổng alpha ~0.3).
+        for (mult, alpha_u) in [(2i64, 26u32), (1i64, 56u32)] {
+            let dx = off * mult;
+            let dy = off * mult;
+            let a_max = (alpha_u as f64 * opacity).round() as u32;
+            if a_max == 0 {
+                continue;
+            }
+            for sy in 0..rh {
+                let oy = ry + sy as i64 + dy;
+                if oy < 0 || oy >= canvas_h as i64 {
+                    continue;
+                }
+                let mask_row = sy * rw;
+                let out_row = oy as usize * canvas_w * 3;
+                for sx in 0..rw {
+                    let m = rt.mask[mask_row + sx] as u32;
+                    if m == 0 {
+                        continue;
+                    }
+                    let ox = rx + sx as i64 + dx;
+                    if ox < 0 || ox >= canvas_w as i64 {
+                        continue;
+                    }
+                    let a = (m * a_max + 127) / 255;
+                    if a == 0 {
+                        continue;
+                    }
+                    let inv = 255 - a;
+                    let idx = out_row + ox as usize * 3;
+                    out[idx] = ((out[idx] as u32 * inv + 127) / 255) as u8;
+                    out[idx + 1] = ((out[idx + 1] as u32 * inv + 127) / 255) as u8;
+                    out[idx + 2] = ((out[idx + 2] as u32 * inv + 127) / 255) as u8;
+                }
+            }
+        }
+    }
+
+    let opacity_u = (opacity * 255.0).round() as u32;
+    for sy in 0..rh {
+        let oy = ry + sy as i64;
+        if oy < 0 || oy >= canvas_h as i64 {
+            continue;
+        }
+        let mask_row = sy * rw;
+        let src_row = sy * rw * 4;
+        let out_row = oy as usize * canvas_w * 3;
+        for sx in 0..rw {
+            let m = rt.mask[mask_row + sx] as u32;
+            if m == 0 {
+                continue;
+            }
+            let ox = rx + sx as i64;
+            if ox < 0 || ox >= canvas_w as i64 {
+                continue;
+            }
+            let s = src_row + sx * 4;
+            let a = (rgba[s + 3] as u32 * m * opacity_u + 32512) / 65025;
+            if a == 0 {
+                continue;
+            }
+            let inv = 255 - a;
+            let idx = out_row + ox as usize * 3;
+            out[idx] = ((rgba[s] as u32 * a + out[idx] as u32 * inv + 127) / 255) as u8;
+            out[idx + 1] =
+                ((rgba[s + 1] as u32 * a + out[idx + 1] as u32 * inv + 127) / 255) as u8;
+            out[idx + 2] =
+                ((rgba[s + 2] as u32 * a + out[idx + 2] as u32 * inv + 127) / 255) as u8;
+        }
+    }
+}
+
+/// File có stream audio không (đọc stderr `ffmpeg -i` như `probe_video`).
+fn probe_has_audio(ffmpeg: &Path, input_path: &str) -> bool {
+    match Command::new(ffmpeg)
+        .args(["-hide_banner", "-i", input_path])
+        .output()
+    {
+        Ok(o) => String::from_utf8_lossy(&o.stderr)
+            .lines()
+            .any(|l| l.contains("Audio:")),
+        Err(_) => false,
+    }
+}
+
+/// Kế hoạch trộn tiếng của một video overlay vào encoder (MP4).
+struct OverlayAudioPlan {
+    path: String,
+    seek: f64,
+    dur: f64,
+    delay_ms: u64,
+    volume: f64,
+    loop_: bool,
+}
+
+/// Chỉ video overlay không mute, volume > 0, chồng đoạn xuất và thật sự có
+/// stream audio mới vào kế hoạch — thiếu audio thì bỏ qua lặng lẽ phần tiếng
+/// (hình vẫn ghép), không để encoder sập vì map stream không tồn tại.
+fn plan_overlay_audio(
+    ffmpeg: &Path,
+    overlays: &[MediaOverlay],
+    trim_start: f64,
+    total_dur: f64,
+) -> Vec<OverlayAudioPlan> {
+    let clip_end = trim_start + total_dur;
+    let mut plans = Vec::new();
+    for o in overlays {
+        if !media_overlay_is_video(o)
+            || o.muted
+            || o.volume <= 0.001
+            || o.end <= o.start
+            || o.path.trim().is_empty()
+        {
+            continue;
+        }
+        let audible_start = o.start.max(trim_start);
+        let audible_end = o.end.min(clip_end);
+        if audible_end <= audible_start {
+            continue;
+        }
+        if !probe_has_audio(ffmpeg, &o.path) {
+            eprintln!(
+                "[export] Video chèn {} không có tiếng — chỉ ghép hình.",
+                o.path
+            );
+            continue;
+        }
+        plans.push(OverlayAudioPlan {
+            path: o.path.clone(),
+            seek: o.trim_start.max(0.0) + (audible_start - o.start),
+            dur: audible_end - audible_start,
+            delay_ms: ((audible_start - trim_start) * 1000.0).round().max(0.0) as u64,
+            volume: o.volume.clamp(0.0, 2.0),
+            loop_: o.loop_,
+        });
+    }
+    plans
+}
+
 pub fn run_export(
     ffmpeg: &Path,
     work_dir: &Path,
@@ -1598,6 +2217,12 @@ pub fn run_export(
     let cam_cfg = opts.camera.sanitized();
     let clusters = build_clusters(&active_events, &cam_cfg);
     let smoothing = opts.smoothing.clamp(0.0, 1.0);
+    // Mốc hoạt động chuột cho ẩn-khi-đứng-yên (rỗng khi tắt option).
+    let cursor_activity = if opts.cursor_hide_idle {
+        cursor_activity_times(&moves)
+    } else {
+        Vec::new()
+    };
 
     let is_gif = opts.format == ExportFormat::Gif;
     // FPS do người dùng chọn; mặc định nhẹ hơn trước (30fps) vì file xuất bị chê nặng.
@@ -1675,6 +2300,18 @@ pub fn run_export(
         canvas_w,
         canvas_h,
     )?;
+
+    // Media chèn: kiểm tra file + giải mã sẵn ảnh trước khi spawn decoder/encoder
+    // chính để lỗi file thiếu/hỏng báo ngay, không để lại tiến trình treo.
+    let mut media_runtimes =
+        prepare_media_overlays(ffmpeg, &opts.media_overlays, canvas_w, canvas_h)?;
+    // Tiếng của video chèn (chỉ MP4): trộn bằng amix trong encoder.
+    let overlay_audio = if is_gif {
+        Vec::new()
+    } else {
+        plan_overlay_audio(ffmpeg, &opts.media_overlays, trim_start, total_dur)
+    };
+    let source_has_audio = !overlay_audio.is_empty() && probe_has_audio(ffmpeg, &input_path);
 
     // 1. FFmpeg decoder: giải mã đoạn video (có trim chính xác theo frame) -> RGB24.
     let vf_dec = format!("fps={export_fps},scale={dec_w}:{dec_h}:flags=bilinear");
@@ -1764,12 +2401,62 @@ pub fn run_export(
             enc_args.push(format!("{d:.4}"));
         }
         enc_args.extend(["-i".into(), input_path.clone()]);
-        enc_args.extend(["-vf".into(), "format=yuv420p".into()]);
+        if overlay_audio.is_empty() {
+            enc_args.extend(["-vf".into(), "format=yuv420p".into()]);
+            enc_args.extend([
+                "-map".into(),
+                "0:v:0".into(),
+                "-map".into(),
+                "1:a?".into(),
+            ]);
+        } else {
+            // Thêm từng video chèn có tiếng làm input phụ (seek/delay khớp
+            // timeline xuất), trộn với tiếng gốc bằng amix. duration=longest
+            // + `-t` ở cuối chặn độ dài — vẫn KHÔNG dùng -shortest (bài học
+            // v0.2.3: audio ngắn hơn video làm encoder thoát sớm, treo xuất).
+            for plan in &overlay_audio {
+                if plan.loop_ {
+                    enc_args.push("-stream_loop".into());
+                    enc_args.push("-1".into());
+                }
+                if plan.seek > 0.001 {
+                    enc_args.push("-ss".into());
+                    enc_args.push(format!("{:.4}", plan.seek));
+                }
+                enc_args.push("-t".into());
+                enc_args.push(format!("{:.4}", plan.dur));
+                enc_args.push("-i".into());
+                enc_args.push(plan.path.clone());
+            }
+            let mut parts: Vec<String> = vec!["[0:v]format=yuv420p[vout]".into()];
+            let mut labels: Vec<String> = Vec::new();
+            if source_has_audio {
+                parts.push("[1:a]anull[a0]".into());
+                labels.push("[a0]".into());
+            }
+            for (i, plan) in overlay_audio.iter().enumerate() {
+                let idx = i + 2;
+                parts.push(format!(
+                    "[{idx}:a]atrim=0:{:.4},asetpts=PTS-STARTPTS,volume={:.4},adelay={}:all=1[a{idx}]",
+                    plan.dur, plan.volume, plan.delay_ms
+                ));
+                labels.push(format!("[a{idx}]"));
+            }
+            parts.push(format!(
+                "{}amix=inputs={}:duration=longest:normalize=0[aout]",
+                labels.concat(),
+                labels.len()
+            ));
+            enc_args.extend([
+                "-filter_complex".into(),
+                parts.join(";"),
+                "-map".into(),
+                "[vout]".into(),
+                "-map".into(),
+                "[aout]".into(),
+            ]);
+        }
         enc_args.extend([
-            "-map".into(),
-            "0:v:0".into(),
-            "-map".into(),
-            "1:a?".into(),
             "-c:v".into(),
             "libx264".into(),
             "-preset".into(),
@@ -1986,9 +2673,27 @@ pub fn run_export(
             }
         }
 
-        // 3. Con trỏ sub-pixel + nhún nhẹ khi click (ẩn ngoài cửa sổ click nếu chọn).
+        // 3. Media chèn (ảnh/video) theo thứ tự mảng: trên màn hình + ripple,
+        //    dưới con trỏ + chữ. Chỉ đọc frame video khi overlay đang hiện.
+        for rt in media_runtimes.iter_mut() {
+            if !media_overlay_active(&rt.overlay, t) {
+                continue;
+            }
+            match media_overlay_fetch_frame(rt, ffmpeg, t, export_fps, last_progress) {
+                Ok(true) => draw_media_overlay(&mut out_buf, canvas_w, canvas_h, rt),
+                Ok(false) => {}
+                Err(e) => {
+                    abort = Some(e);
+                    break 'export_loop;
+                }
+            }
+        }
+
+        // 4. Con trỏ sub-pixel + nhún nhẹ khi click (ẩn ngoài cửa sổ click nếu
+        //    chọn; fade/ẩn khi đứng yên quá 1.2s nếu bật cursorHideIdle).
         if let Some(ref sprite) = cursor_sprite {
-            if cursor_visible_at(&clicks, t, &opts.cursor_visibility) {
+            let cursor_alpha = cursor_idle_alpha(&cursor_activity, t, opts.cursor_hide_idle);
+            if cursor_alpha > 0.004 && cursor_visible_at(&clicks, t, &opts.cursor_visibility) {
             let (cx_raw, cy_raw) = cursor_at(&moves, &clicks, t, smoothing);
             let fx = 0.5 + (cx_raw - cam.cx_eff) * cam.scale;
             let fy = 0.5 + (cy_raw - cam.cy_eff) * cam.scale;
@@ -2005,12 +2710,13 @@ pub fn run_export(
                     tip_x,
                     tip_y,
                     cur_base_px * ps,
+                    cursor_alpha,
                 );
             }
             }
         }
 
-        // 4. Chữ chèn theo thời điểm: nền pill bo góc + chữ, khớp preview.
+        // 5. Chữ chèn theo thời điểm: nền pill bo góc + chữ, khớp preview.
         for pill in &text_pills {
             if t >= pill.start && t <= pill.end {
                 draw_text_pill(&mut out_buf, canvas_w, canvas_h, pill);
@@ -2056,6 +2762,11 @@ pub fn run_export(
 
     drop(tx_full);
     drop(rx_src);
+    // Giết mọi decoder video chèn ở mọi đường kết thúc (xong/hủy/lỗi/watchdog):
+    // chúng có thể đang chặn ở pipe đầy nếu overlay đã hết cửa sổ hiện.
+    for rt in media_runtimes.iter_mut() {
+        rt.shutdown();
+    }
     if abort.is_some() {
         // Giết cả hai FFmpeg để writer/reader đang chặn pipe được giải phóng.
         let _ = decoder.kill();

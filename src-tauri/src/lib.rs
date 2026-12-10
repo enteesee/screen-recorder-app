@@ -600,6 +600,8 @@ async fn export_video(
     highlight_color: Option<String>,
     cursor_visibility: Option<String>,
     text_overlays: Option<Vec<export::TextOverlay>>,
+    media_overlays: Option<Vec<export::MediaOverlay>>,
+    cursor_hide_idle: Option<bool>,
 ) -> Result<String, String> {
     let ffmpeg = ffmpeg_path().ok_or("Chưa có FFmpeg trên máy")?;
     let opts = export::ExportOptions {
@@ -628,6 +630,8 @@ async fn export_video(
         highlight_color: highlight_color.unwrap_or_else(|| "#facc15".into()),
         cursor_visibility: cursor_visibility.unwrap_or_else(|| "always".into()),
         text_overlays: text_overlays.unwrap_or_default(),
+        media_overlays: media_overlays.unwrap_or_default(),
+        cursor_hide_idle: cursor_hide_idle.unwrap_or(false),
     };
     let dir = work_dir();
     tauri::async_runtime::spawn_blocking(move || {
@@ -1331,5 +1335,62 @@ mod tests {
             );
             assert!(meta_f.len() > 20_000, "{label} quá nhỏ: {}B", meta_f.len());
         }
+    }
+
+    #[test]
+    fn media_overlay_geometry_active_and_schema_defaults() {
+        // Schema camelCase + "loop" + trường thiếu vẫn parse, opacity/volume = 1.
+        let o: export::MediaOverlay = serde_json::from_value(serde_json::json!({
+            "id": 7, "kind": "video", "path": "C:\\clip.mp4", "name": "clip.mp4",
+            "start": 2.0, "end": 5.0, "x": 0.25, "y": 0.5, "w": 0.5, "h": 0.25,
+            "radius": 16.0, "loop": true, "trimStart": 1.5,
+            "naturalW": 640.0, "naturalH": 360.0, "sourceDuration": 9.0
+        }))
+        .expect("parse media overlay");
+        assert!(o.loop_ && o.trim_start == 1.5 && o.opacity == 1.0 && o.volume == 1.0);
+        assert!(export::media_overlay_is_video(&o));
+
+        // Chuẩn hóa -> pixel trên canvas 1280x720; radius giữ nguyên ở thang 1280.
+        let r = export::media_overlay_rect(&o, 1280, 720);
+        assert_eq!((r.x, r.y, r.w, r.h), (320, 360, 640, 180));
+        assert_eq!(r.radius_px, 16.0);
+        // Canvas hẹp một nửa -> radius co một nửa; radius quá lớn kẹp nửa cạnh ngắn.
+        assert_eq!(export::media_overlay_rect(&o, 640, 360).radius_px, 8.0);
+        let mut big = o.clone();
+        big.radius = 10_000.0;
+        assert_eq!(export::media_overlay_rect(&big, 1280, 720).radius_px, 90.0);
+
+        // Cửa sổ hiện bao gồm hai đầu, như chữ chèn.
+        assert!(!export::media_overlay_active(&o, 1.99));
+        assert!(export::media_overlay_active(&o, 2.0));
+        assert!(export::media_overlay_active(&o, 5.0));
+        assert!(!export::media_overlay_active(&o, 5.01));
+    }
+
+    #[test]
+    fn cursor_hide_idle_fades_after_1_2s_still() {
+        let ev = |t: u64, x: f64, kind: &str| CursorEvent {
+            t,
+            x,
+            y: 0.5,
+            kind: kind.into(),
+        };
+        // Di chuyển tới 1.0s, heartbeat đứng yên mỗi 100ms, click lúc 4.0s.
+        let mut events = vec![ev(0, 0.1, "move"), ev(1000, 0.5, "move")];
+        for i in 1..=20 {
+            events.push(ev(1000 + i * 100, 0.5, "move"));
+        }
+        events.push(ev(4000, 0.5, "click"));
+        let activity = export::cursor_activity_times(&events);
+        assert_eq!(activity, vec![0.0, 1.0, 4.0]);
+        // Tắt option: luôn rõ. Bật: rõ tới 2.2, fade giữa 2.2-2.5, ẩn sau đó,
+        // click lúc 4.0 hiện lại ngay.
+        assert_eq!(export::cursor_idle_alpha(&activity, 3.0, false), 1.0);
+        assert_eq!(export::cursor_idle_alpha(&activity, 2.2, true), 1.0);
+        let mid = export::cursor_idle_alpha(&activity, 2.35, true);
+        assert!((mid - 0.5).abs() < 1e-9, "mid={mid}");
+        assert_eq!(export::cursor_idle_alpha(&activity, 2.5, true), 0.0);
+        assert_eq!(export::cursor_idle_alpha(&activity, 3.9, true), 0.0);
+        assert_eq!(export::cursor_idle_alpha(&activity, 4.0, true), 1.0);
     }
 }
