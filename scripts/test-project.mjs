@@ -1,7 +1,7 @@
 // Round-trip test: serialize -> parse -> mọi trường editor phải khớp nguyên vẹn.
 // Chạy: node scripts/test-project.mjs (tự biên dịch src/project.ts bằng esbuild có sẵn)
 import { execFileSync } from "node:child_process";
-import { mkdtempSync } from "node:fs";
+import fs, { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import assert from "node:assert";
@@ -182,5 +182,16 @@ assert.deepStrictEqual([mo.shadow, mo.muted, mo.loop, mo.trimStart], [true, true
 // Project version tương lai bị chặn rõ ràng; JSON hỏng báo lỗi rõ.
 assert.throws(() => normalizeProject({ version: 99 }), /phiên bản mới hơn/);
 assert.throws(() => parseProject("{hỏng"), /bị hỏng/);
+
+// Hồi quy: nạp video phải qua hộp thoại native lấy path thật. Đường cũ dùng
+// <input type=file> trình duyệt -> videoPath="" -> nút Xuất disabled vĩnh viễn
+// (disabled={!!busy || !videoPath}).
+{
+  const app = fs.readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(!app.includes('setVideoPath("")'), "không được đặt videoPath rỗng khi nạp video");
+  assert.ok(app.includes("async function pickMainVideo()"), "thiếu pickMainVideo");
+  assert.ok(app.includes("await loadMainVideoPath(picked)"), "pickMainVideo phải nạp qua loadMainVideoPath");
+  assert.ok(!app.includes("importVideo"), "đường importVideo qua File trình duyệt phải bị gỡ");
+}
 
 console.log("test-project: PASS (round-trip gồm cắt/tốc độ/mờ/nổi bật+đóng băng/tắt zoom chuột/phím/độ phân giải, project cũ mở được với tốc độ 1x mặc định, media hỏng bị lọc/kẹp, ánh xạ ripple + tốc độ đúng)");

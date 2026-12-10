@@ -4,6 +4,10 @@
 
 Chạy native trên **macOS và Windows**: giao diện editor dùng chung (**React / TypeScript / Vite**), lõi native viết bằng **Rust (Tauri 2)**, compositor đa luồng sub-pixel + **FFmpeg**.
 
+## Mới ở v0.2.11 (bản test)
+
+- **Sửa nạp video không xuất được**: "Nạp video từ máy…" nay dùng hộp thoại native lấy đường dẫn thật (trước dùng trình chọn tệp trình duyệt nên không có path gốc, nút Xuất bị khóa). Vùng nổi bật + tick zoom chuột ở v0.2.10 bên dưới.
+
 ## Mới ở v0.2.10 (bản test)
 
 - **Vùng nổi bật**: khoanh vùng trên preview theo thời điểm — vùng chọn giữ nét, nền ngoài phủ tối (dim 55% mặc định, đổi màu/độ đậm) và/hoặc làm mờ (blur tuỳ chọn, mặc định tắt), viền màu #35A7FF dày 2px bo góc 6px (đổi màu/dày/bo góc, liền/nét đứt), fade vào 180ms/ra 150ms; video chạy tiếp mặc định, tuỳ chọn đóng băng hình theo từng vùng; nhiều vùng hợp nhất mask, dim không cộng dồn. Preview và xuất khớp.

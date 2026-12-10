@@ -946,7 +946,6 @@ export default function App() {
     }
   });
   const moreMenuRef = useRef<HTMLDivElement>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
   const draftReadyRef = useRef(false);
   const preserveTrimRef = useRef(false);
   const saveProjectRef = useRef<(saveAs: boolean) => Promise<void>>(async () => {});
@@ -2824,40 +2823,21 @@ export default function App() {
     }
   }
 
-  async function importVideo(f: File) {
-    if (!(await confirmDiscardUnsaved())) return;
-    if (objectUrlRef.current) URL.revokeObjectURL(objectUrlRef.current);
-    const url = URL.createObjectURL(f);
-    objectUrlRef.current = url;
-    resetHistoryBaseline();
-    setProjectPath(null);
-    setLastSavedCanonical("");
-    setVideoUrl(url);
-    setVideoPath("");
-    setEvents([]);
-    setTextOverlays([]);
-    setMediaOverlays([]);
-    setCutRanges([]);
-    setSplitPoints([]);
-    setGlobalSpeed(1);
-    setSpeedSegments([]);
-    setSelectedSpeedId(null);
-    setBlurRegions([]);
-    setHighlightRegions([]);
-    setSelRange(null);
-    setSelectedBlurId(null);
-    setMissingMediaIds([]);
-    setSelectedTextId(null);
-    setSelectedMediaId(null);
-    setSelectedClick(null);
-    setTrimStart(0);
-    setTrimEnd(0);
-    setTime(0);
-    setPlaying(false);
-    setStatus({
-      text: `Đã nạp "${f.name}". Thêm mốc zoom trên timeline để xem trước hiệu ứng camera.`,
-      tone: "ok",
-    });
+  /** Nạp video chính qua hộp thoại native để lấy ĐƯỜNG DẪN THẬT.
+   *  Trước đây dùng <input type=file> của trình duyệt: File không có path gốc
+   *  nên videoPath bị đặt "" và nút Xuất disabled vĩnh viễn (!!busy || !videoPath). */
+  async function pickMainVideo() {
+    try {
+      const picked = await openDialog({
+        title: "Nạp video từ máy",
+        multiple: false,
+        filters: [{ name: "Video", extensions: ["mp4", "mov", "mkv", "webm", "avi"] }],
+      });
+      if (!picked || Array.isArray(picked)) return;
+      await loadMainVideoPath(picked);
+    } catch (e) {
+      setStatus({ text: "Không nạp được video: " + String(e), tone: "err" });
+    }
   }
 
   async function makeSample() {
@@ -2904,7 +2884,7 @@ export default function App() {
   async function exportVideo() {
     if (!videoPath) {
       setStatus({
-        text: "Hãy quay màn hình trước khi xuất (video nạp từ trình chọn tệp trình duyệt không có đường dẫn gốc).",
+        text: "Hãy quay hoặc nạp video trước khi xuất.",
         tone: "err",
       });
       return;
@@ -3721,19 +3701,6 @@ export default function App() {
 
   return (
     <div className="studio">
-      {/* Hidden input dùng chung cho "Nạp video" từ menu "…" và empty state */}
-      <input
-        ref={fileInputRef}
-        type="file"
-        accept="video/*"
-        hidden
-        onChange={(e) => {
-          const f = e.currentTarget.files?.[0];
-          e.currentTarget.value = "";
-          if (f) void importVideo(f);
-        }}
-      />
-
       {/* TOP BAR (gọn, thoáng kiểu OpenScreen) */}
       <header className="topbar">
         <div className="tb-left">
@@ -3888,7 +3855,7 @@ export default function App() {
                   className="menu-item"
                   onClick={() => {
                     setShowMoreMenu(false);
-                    fileInputRef.current?.click();
+                    void pickMainVideo();
                   }}
                 >
                   <span>Nạp video từ máy…</span>
@@ -5468,7 +5435,7 @@ export default function App() {
                             </div>
                             <button
                               className="subtle-link"
-                              onClick={() => fileInputRef.current?.click()}
+                              onClick={() => void pickMainVideo()}
                               disabled={!!busy || countdownStage !== "idle"}
                             >
                               hoặc mở video có sẵn

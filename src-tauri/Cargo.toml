@@ -1,6 +1,6 @@
 [package]
 name = "screen-recorder-app"
-version = "0.2.10"
+version = "0.2.11"
 description = "Smart Screen Recorder: auto zoom on click, cursor highlight"
 authors = ["enteesee"]
 edition = "2021"
