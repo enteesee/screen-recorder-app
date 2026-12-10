@@ -13,7 +13,7 @@ execFileSync("node_modules/.bin/esbuild", [
   "--format=esm",
   `--outfile=${out}`,
 ]);
-const { parseProject, serializeProject, canonicalProject, normalizeProject, keptSegments, outputDuration, sourceToOutput, sourceToOutputClamped, outputToSource, cutAt, normalizeSpeedSegments, effectiveSpeedAt, clampSpeed } = await import(out);
+const { parseProject, serializeProject, canonicalProject, normalizeProject, keptSegments, outputDuration, sourceToOutput, sourceToOutputClamped, outputToSource, cutAt, normalizeSpeedSegments, effectiveSpeedAt, clampSpeed, parseCoordPercent, formatCoordPercent, updateEventPosition } = await import(out);
 
 const original = {
   version: 1,
@@ -194,4 +194,66 @@ assert.throws(() => parseProject("{hỏng"), /bị hỏng/);
   assert.ok(!app.includes("importVideo"), "đường importVideo qua File trình duyệt phải bị gỡ");
 }
 
-console.log("test-project: PASS (round-trip gồm cắt/tốc độ/mờ/nổi bật+đóng băng/tắt zoom chuột/phím/độ phân giải, project cũ mở được với tốc độ 1x mặc định, media hỏng bị lọc/kẹp, ánh xạ ripple + tốc độ đúng)");
+// Sửa vị trí X/Y mốc click/zoom (0–100%): parse, kẹp, bỏ qua rỗng/không phải số, round-trip .ssrproj.
+{
+  assert.strictEqual(parseCoordPercent("0"), 0);
+  assert.strictEqual(parseCoordPercent("50"), 0.5);
+  assert.strictEqual(parseCoordPercent("100"), 1);
+  assert.strictEqual(parseCoordPercent("25.5"), 0.255);
+  assert.strictEqual(parseCoordPercent("-15"), 0);
+  assert.strictEqual(parseCoordPercent("180"), 1);
+  assert.strictEqual(parseCoordPercent(""), null);
+  assert.strictEqual(parseCoordPercent("   "), null);
+  assert.strictEqual(parseCoordPercent("abc"), null);
+  assert.strictEqual(parseCoordPercent("NaN"), null);
+  assert.strictEqual(parseCoordPercent("Infinity"), null);
+
+  assert.strictEqual(formatCoordPercent(0), "0");
+  assert.strictEqual(formatCoordPercent(0.5), "50");
+  assert.strictEqual(formatCoordPercent(0.255), "25.5");
+  assert.strictEqual(formatCoordPercent(1), "100");
+  assert.strictEqual(formatCoordPercent(1.5), "100");
+  assert.strictEqual(formatCoordPercent(-0.2), "0");
+
+  // Sửa 1 click thật lúc quay + thêm 1 mốc zoom thủ công rồi sửa X/Y -> lưu/mở lại .ssrproj giữ nguyên.
+  const manualZoom = { t: 5200, x: 0.5, y: 0.5, kind: "click" };
+  let evs = [...original.events, manualZoom].sort((a, b) => a.t - b.t);
+  const recordedClick = evs.find((e) => e.t === 1500 && e.kind === "click");
+  assert.ok(recordedClick);
+
+  const edit1 = updateEventPosition(evs, recordedClick, {
+    x: parseCoordPercent("22.5"),
+    y: parseCoordPercent("78"),
+  });
+  evs = edit1.events;
+  assert.strictEqual(edit1.updated.x, 0.225);
+  assert.strictEqual(edit1.updated.y, 0.78);
+
+  // Giá trị ngoài biên bị kẹp; giá trị không hữu hạn không làm hỏng state.
+  const edit2 = updateEventPosition(evs, manualZoom, {
+    x: parseCoordPercent("140"),
+    y: parseCoordPercent("-20"),
+  });
+  evs = edit2.events;
+  assert.strictEqual(edit2.updated.x, 1);
+  assert.strictEqual(edit2.updated.y, 0);
+
+  const badPatch = updateEventPosition(evs, edit2.updated, { x: Number.NaN, y: Number.POSITIVE_INFINITY });
+  assert.strictEqual(badPatch.updated.x, 1);
+  assert.strictEqual(badPatch.updated.y, 0);
+
+  const editedProject = { ...original, events: evs };
+  assert.notStrictEqual(
+    canonicalProject(editedProject),
+    canonicalProject(original),
+    "sửa vị trí mốc phải đánh dấu thay đổi project"
+  );
+  const roundTripped = parseProject(serializeProject(editedProject));
+  assert.deepStrictEqual(roundTripped.events, evs, "x/y mới của mọi mốc click phải giữ nguyên khi lưu/mở lại");
+  const rtRecorded = roundTripped.events.find((e) => e.t === 1500 && e.kind === "click");
+  const rtManual = roundTripped.events.find((e) => e.t === 5200 && e.kind === "click");
+  assert.deepStrictEqual([rtRecorded.x, rtRecorded.y], [0.225, 0.78]);
+  assert.deepStrictEqual([rtManual.x, rtManual.y], [1, 0]);
+}
+
+console.log("test-project: PASS (round-trip gồm cắt/tốc độ/mờ/nổi bật+đóng băng/tắt zoom chuột/phím/độ phân giải/sửa X-Y mốc click, project cũ mở được với tốc độ 1x mặc định, media hỏng bị lọc/kẹp, ánh xạ ripple + tốc độ đúng)");

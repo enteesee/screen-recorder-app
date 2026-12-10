@@ -8,15 +8,18 @@ import {
   clampSpeed,
   cutAt,
   effectiveSpeedAt,
+  formatCoordPercent,
   keptSegments,
   normalizeCutRanges,
   normalizeProject,
   normalizeSpeedSegments,
   outputDuration,
+  parseCoordPercent,
   parseProject,
   projectNameFromPath,
   serializeProject,
   sourceToOutputClamped,
+  updateEventPosition,
   type ProjectBlurRegion,
   type ProjectHighlightRegion,
   type ProjectCutRange,
@@ -807,6 +810,11 @@ export default function App() {
   const [trimEnd, setTrimEnd] = useState(0);
   const [bg, setBg] = useState(BG_PRESETS[0].css);
   const [selectedClick, setSelectedClick] = useState<CursorEvent | null>(null);
+  const selectedClickRef = useRef<CursorEvent | null>(null);
+  selectedClickRef.current = selectedClick;
+  const [clickXText, setClickXText] = useState("");
+  const [clickYText, setClickYText] = useState("");
+  const editingClickAxisRef = useRef<"x" | "y" | null>(null);
   const [busy, setBusy] = useState("");
   const [countdownEnabled, setCountdownEnabled] = useState<boolean>(() => {
     try {
@@ -1358,16 +1366,35 @@ export default function App() {
     }
   }
   function selectClick(c: CursorEvent | null) {
+    editingClickAxisRef.current = null;
+    selectedClickRef.current = c;
     setSelectedClick(c);
     if (c !== null) {
+      setClickXText(formatCoordPercent(c.x));
+      setClickYText(formatCoordPercent(c.y));
       setSelectedTextId(null);
       setSelectedMediaId(null);
       setSelectedBlurId(null);
       setSelectedHighlightId(null);
       setSelectedSpeedId(null);
       setRightContextDismissed(false);
+      setRightCollapsed(false);
     }
   }
+  useEffect(() => {
+    if (!selectedClick) {
+      editingClickAxisRef.current = null;
+      setClickXText("");
+      setClickYText("");
+      return;
+    }
+    if (editingClickAxisRef.current !== "x") {
+      setClickXText(formatCoordPercent(selectedClick.x));
+    }
+    if (editingClickAxisRef.current !== "y") {
+      setClickYText(formatCoordPercent(selectedClick.y));
+    }
+  }, [selectedClick]);
   function selectRange(range: { start: number; end: number } | null) {
     setSelRange(range);
     if (range !== null) {
@@ -2963,17 +2990,29 @@ export default function App() {
     if (!videoUrl || duration <= 0) return;
     const pt: CursorEvent = {
       t: Math.round(time * 1000),
-      x: sortedEvents.length ? cur.x : 0.5,
-      y: sortedEvents.length ? cur.y : 0.5,
+      x: sortedEvents.length ? clampNum(cur.x, 0, 1) : 0.5,
+      y: sortedEvents.length ? clampNum(cur.y, 0, 1) : 0.5,
       kind: "click",
     };
     setEvents((prev) => [...prev, pt].sort((a, b) => a.t - b.t));
     selectClick(pt);
   }
 
+  function patchSelectedClick(patch: { x?: number; y?: number }) {
+    const target = selectedClickRef.current;
+    if (!target) return;
+    const { updated } = updateEventPosition([target], target, patch);
+    if (updated === target) return;
+    selectedClickRef.current = updated;
+    setEvents((prev) => prev.map((ev) => (ev === target ? updated : ev)));
+    setSelectedClick(updated);
+  }
+
   function deleteSelectedClick() {
-    if (!selectedClick) return;
-    setEvents((prev) => prev.filter((x) => x !== selectedClick));
+    const target = selectedClickRef.current ?? selectedClick;
+    if (!target) return;
+    setEvents((prev) => prev.filter((x) => x !== target));
+    selectedClickRef.current = null;
     setSelectedClick(null);
   }
 
@@ -6124,7 +6163,7 @@ export default function App() {
                           <button
                             key={`${c.t}-${i}`}
                             className={"tl-keyframe" + (isSel ? " active" : "")}
-                            title={`Click tại ${fmtTimecode(c.t / 1000)} — chọn để xem hoặc bấm Delete để xóa`}
+                            title={`Click tại ${fmtTimecode(c.t / 1000)} (${formatCoordPercent(c.x)}% × ${formatCoordPercent(c.y)}%) — chọn để chỉnh vị trí hoặc bấm Delete để xóa`}
                             style={{ left: `${(c.t / 1000 / duration) * 100}%` }}
                             onPointerDown={(e) => e.stopPropagation()}
                             onClick={(e) => {
@@ -6372,12 +6411,83 @@ export default function App() {
                           <span>Thời điểm</span>
                           <b>{fmtTimecode(selectedClick.t / 1000)}</b>
                         </div>
-                        <div className="spec-row">
-                          <span>Vị trí</span>
-                          <b>
-                            {Math.round(selectedClick.x * 100)}% × {Math.round(selectedClick.y * 100)}%
-                          </b>
+                        <div className="text-times">
+                          <label>
+                            Vị trí X (%)
+                            <input
+                              type="number"
+                              className="pro-input small"
+                              aria-label="Toạ độ X (%)"
+                              min={0}
+                              max={100}
+                              step={1}
+                              value={clickXText}
+                              onFocus={() => {
+                                editingClickAxisRef.current = "x";
+                              }}
+                              onChange={(e) => {
+                                const raw = e.target.value;
+                                setClickXText(raw);
+                                const norm = parseCoordPercent(raw);
+                                if (norm !== null) patchSelectedClick({ x: norm });
+                              }}
+                              onBlur={(e) => {
+                                editingClickAxisRef.current = null;
+                                const latest = selectedClickRef.current;
+                                if (latest) {
+                                  const fmt = formatCoordPercent(latest.x);
+                                  setClickXText(fmt);
+                                  e.currentTarget.value = fmt;
+                                }
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") {
+                                  e.currentTarget.blur();
+                                }
+                              }}
+                            />
+                          </label>
+                          <label>
+                            Vị trí Y (%)
+                            <input
+                              type="number"
+                              className="pro-input small"
+                              aria-label="Toạ độ Y (%)"
+                              min={0}
+                              max={100}
+                              step={1}
+                              value={clickYText}
+                              onFocus={() => {
+                                editingClickAxisRef.current = "y";
+                              }}
+                              onChange={(e) => {
+                                const raw = e.target.value;
+                                setClickYText(raw);
+                                const norm = parseCoordPercent(raw);
+                                if (norm !== null) patchSelectedClick({ y: norm });
+                              }}
+                              onBlur={(e) => {
+                                editingClickAxisRef.current = null;
+                                const latest = selectedClickRef.current;
+                                if (latest) {
+                                  const fmt = formatCoordPercent(latest.y);
+                                  setClickYText(fmt);
+                                  e.currentTarget.value = fmt;
+                                }
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") {
+                                  e.currentTarget.blur();
+                                }
+                              }}
+                            />
+                          </label>
                         </div>
+                        <p className="hint-text">
+                          {mouseZoomEnabled
+                            ? "0–100% theo chiều ngang (trái→phải) và dọc (trên→dưới) khung hình."
+                            : "Đang tắt Zoom theo chuột — bật lại ở tab Camera để xem hiệu ứng zoom."}
+                        </p>
                         <div className="media-actions" style={{ marginTop: 4 }}>
                           <button className="mini-btn" onClick={() => openRightTab("camera")}>
                             Chỉnh Camera & Zoom

@@ -681,3 +681,46 @@ export function outputToSource(
 export function cutAt(t: number, cuts: ProjectCutRange[]): ProjectCutRange | null {
   return normalizeCutRanges(cuts).find((c) => t >= c.start && t < c.end) ?? null;
 }
+
+// ── Chỉnh toạ độ mốc click/zoom (0–100% <-> 0–1) ─────────────────────────────
+
+/**
+ * Đọc chuỗi phần trăm (0–100) người dùng nhập thành toạ độ chuẩn hóa 0–1.
+ * Trả về null khi rỗng hoặc không phải số hữu hạn để không làm hỏng state.
+ */
+export function parseCoordPercent(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (trimmed === "") return null;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) return null;
+  return clamp(parsed, 0, 100) / 100;
+}
+
+/** Định dạng toạ độ 0–1 thành chuỗi phần trăm 0–100 gọn (tối đa 1 chữ số thập phân). */
+export function formatCoordPercent(norm: number): string {
+  const safe = Number.isFinite(norm) ? clamp(norm, 0, 1) : 0.5;
+  return String(Math.round(safe * 1000) / 10);
+}
+
+/**
+ * Cập nhật bất biến toạ độ x/y (chuẩn hóa 0–1) của một mốc sự kiện cụ thể.
+ * Giá trị ngoài 0–1 được kẹp; giá trị không hữu hạn bị bỏ qua.
+ */
+export function updateEventPosition<T extends ProjectCursorEvent>(
+  events: T[],
+  target: T,
+  patch: { x?: number; y?: number }
+): { events: T[]; updated: T } {
+  const nextX =
+    patch.x !== undefined && Number.isFinite(patch.x) ? clamp(patch.x, 0, 1) : target.x;
+  const nextY =
+    patch.y !== undefined && Number.isFinite(patch.y) ? clamp(patch.y, 0, 1) : target.y;
+  if (nextX === target.x && nextY === target.y) {
+    return { events, updated: target };
+  }
+  const updated: T = { ...target, x: nextX, y: nextY };
+  return {
+    events: events.map((ev) => (ev === target ? updated : ev)),
+    updated,
+  };
+}

@@ -4,6 +4,11 @@
 
 Chạy native trên **macOS và Windows**: giao diện editor dùng chung (**React / TypeScript / Vite**), lõi native viết bằng **Rust (Tauri 2)**, compositor đa luồng sub-pixel + **FFmpeg**.
 
+## Mới ở v0.2.12 (bản test)
+
+- **Đặt vị trí mốc zoom bằng toạ độ X/Y**: thêm mốc zoom trong editor xong mốc được chọn ngay; inspector hiện 2 ô **Vị trí X (%)** và **Vị trí Y (%)** để nhập chính xác chỗ zoom (0–100% khung hình), preview cập nhật ngay, lưu vào project và bản xuất áp dụng đúng toạ độ. Áp dụng cả mốc click thật lúc quay.
+- **Release chỉ để file ZIP**: tải ZIP, giải nén rồi chạy installer bên trong; không còn file `.exe` trực tiếp trên GitHub Release.
+
 ## Mới ở v0.2.11 (bản test)
 
 - **Sửa nạp video không xuất được**: "Nạp video từ máy…" nay dùng hộp thoại native lấy đường dẫn thật (trước dùng trình chọn tệp trình duyệt nên không có path gốc, nút Xuất bị khóa). Vùng nổi bật + tick zoom chuột ở v0.2.10 bên dưới.
@@ -74,13 +79,13 @@ Chạy native trên **macOS và Windows**: giao diện editor dùng chung (**Rea
 
 Nếu chỉ cần cài và dùng ngay trên **Windows 10/11 (64-bit)** — đặc biệt trên máy công ty hạn chế mạng — bạn **không cần cài Rust, Node.js hay FFmpeg**:
 
-1. Mở trang **[GitHub Releases](https://github.com/enteesee/screen-recorder-app/releases)** và tải **1 file bộ cài duy nhất** (`*x64-setup.exe`).
+1. Mở trang **[GitHub Releases](https://github.com/enteesee/screen-recorder-app/releases)** và tải **1 file ZIP duy nhất** (`*x64-setup.zip`), rồi giải nén.
 2. **Đã kèm sẵn FFmpeg:** bộ cài đã đóng gói sẵn `ffmpeg.exe` bên trong (app tự động ưu tiên dùng FFmpeg đóng gói kèm trước khi tìm trong `PATH`), **không phải tải hay cài thêm FFmpeg**.
-3. Chạy file `.exe` vừa tải để cài ứng dụng.
+3. Chạy file `.exe` vừa giải nén để cài ứng dụng.
    - **Cảnh báo Windows SmartScreen:** vì ứng dụng chưa được ký chứng chỉ số thương mại, Windows có thể hiện hộp thoại *"Windows protected your PC"* — bấm **More info (Thông tin thêm)** → **Run anyway (Vẫn chạy)** để tiếp tục cài đặt.
    - *(Windows 11 đã có sẵn WebView2 Runtime; trên Windows 10 cũ nếu mở app bị trắng, hãy cài thêm Microsoft Edge WebView2 Runtime.)*
 
-> **Phát hành bản cài mới (cho maintainer):** đẩy tag dạng `v*` (ví dụ `git tag v0.1.0 && git push origin v0.1.0`) hoặc chạy thủ công workflow **Windows Build (NSIS)** trong tab *Actions* kèm `release_tag` — GitHub Actions sẽ tự tải FFmpeg essentials chính thức, đóng gói bộ cài NSIS `.exe` và đính kèm lên GitHub Release.
+> **Phát hành bản cài mới (cho maintainer):** đẩy tag dạng `v*` (ví dụ `git tag v0.1.0 && git push origin v0.1.0`) hoặc chạy thủ công workflow **Windows Build (NSIS)** trong tab *Actions* kèm `release_tag` — GitHub Actions sẽ tự tải FFmpeg essentials chính thức, đóng gói bộ cài NSIS vào file ZIP và đính kèm ZIP lên GitHub Release (không để `.exe` trực tiếp).
 
 ---
 
