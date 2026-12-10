@@ -644,6 +644,11 @@ async fn export_video(
     .map_err(|e| format!("Luồng xuất video bị gián đoạn: {e}"))?
 }
 
+#[tauri::command]
+fn cancel_export() {
+    export::request_cancel_export();
+}
+
 /// Trạng thái phiên khoanh vùng ROI trên màn hình thật (cửa sổ overlay).
 struct RoiOverlayState {
     monitor_index: usize,
@@ -790,6 +795,7 @@ pub fn run() {
             stop_recording,
             create_sample_video,
             export_video,
+            cancel_export,
             open_recordings_folder,
             open_roi_overlay,
             roi_overlay_state,

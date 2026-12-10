@@ -979,10 +979,19 @@ export default function App() {
       });
       setStatus({ text: `Xuất ${exportFormat.toUpperCase()} hoàn tất: ` + out, tone: "ok" });
     } catch (e) {
-      setStatus({ text: "Xuất tệp thất bại: " + String(e), tone: "err" });
+      setStatus({ text: String(e).includes("Đã hủy") ? "Đã hủy xuất video." : "Xuất tệp thất bại: " + String(e), tone: "err" });
     } finally {
       setBusy("");
       setTimeout(() => setExportProgress(null), 1200);
+    }
+  }
+
+  async function cancelExport() {
+    setStatus({ text: "Đang hủy xuất…", tone: "err" });
+    try {
+      await invoke("cancel_export");
+    } catch {
+      /* lệnh hủy không có gì để báo thêm */
     }
   }
 
@@ -1608,6 +1617,11 @@ export default function App() {
                   <div style={{ width: `${exportProgress}%` }} />
                 </div>
               )}
+              {exportProgress !== null && busy && (
+                <button className="mini-btn danger" onClick={cancelExport}>
+                  Hủy xuất
+                </button>
+              )}
             </div>
           </div>
         </section>
@@ -1998,6 +2012,11 @@ export default function App() {
                 <div className="export-progress big">
                   <div style={{ width: `${exportProgress}%` }} />
                 </div>
+                {busy && (
+                  <button className="mini-btn danger" onClick={cancelExport} style={{ marginTop: 8 }}>
+                    Hủy xuất
+                  </button>
+                )}
               </div>
             )}
             <div className="ctrl-head">

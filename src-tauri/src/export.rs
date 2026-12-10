@@ -11,8 +11,21 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Cờ hủy xuất do UI đặt qua command `cancel_export`; vòng lặp xuất kiểm tra
+/// thường xuyên và giết cả decoder+encoder để không bao giờ kẹt cứng.
+static EXPORT_CANCEL: AtomicBool = AtomicBool::new(false);
+
+pub fn request_cancel_export() {
+    EXPORT_CANCEL.store(true, Ordering::SeqCst);
+}
+
+fn export_cancelled() -> bool {
+    EXPORT_CANCEL.load(Ordering::SeqCst)
+}
 
 use crate::CursorEvent;
 
@@ -1316,6 +1329,7 @@ pub fn run_export(
     opts: ExportOptions,
     progress: &dyn Fn(f64),
 ) -> Result<String, String> {
+    EXPORT_CANCEL.store(false, Ordering::SeqCst);
     progress(0.0);
     if !PathBuf::from(&input_path).exists() {
         return Err(format!("Không thấy file video: {input_path}"));
@@ -1370,9 +1384,9 @@ pub fn run_export(
     let export_fps = if is_gif { export_fps.min(30) } else { export_fps };
     // Preset nén: light = nhẹ nhất, balanced = mặc định cân bằng, quality = nét nhất.
     let (crf, x264_preset, gif_colors): (&str, &str, u32) = match opts.compression.as_str() {
-        "light" => ("28", "fast", 128),
-        "quality" => ("19", "slow", 256),
-        _ => ("23", "medium", 192),
+        "light" => ("28", "superfast", 128),
+        "quality" => ("19", "medium", 256),
+        _ => ("23", "veryfast", 192),
     };
     let total_dur = clip_dur
         .unwrap_or_else(|| (probed_dur - trim_start).max(0.15));
@@ -1427,7 +1441,7 @@ pub fn run_export(
     let out_path = work_dir.join(format!("xuat-{out_stamp}.{ext}"));
 
     // 1. FFmpeg decoder: giải mã đoạn video (có trim chính xác theo frame) -> RGB24.
-    let vf_dec = format!("fps={export_fps},scale={dec_w}:{dec_h}:flags=bicubic");
+    let vf_dec = format!("fps={export_fps},scale={dec_w}:{dec_h}:flags=bilinear");
     let mut dec_args: Vec<String> = vec![
         "-hide_banner".into(),
         "-loglevel".into(),
@@ -1559,9 +1573,11 @@ pub fn run_export(
             enc_args.push(format!("{d:.4}"));
         }
         enc_args.extend(["-i".into(), input_path.clone()]);
-        if let Some(dt) = &drawtext_chain {
-            enc_args.extend(["-vf".into(), dt.clone()]);
-        }
+        let vf_enc = match &drawtext_chain {
+            Some(dt) => format!("{dt},format=yuv420p"),
+            None => "format=yuv420p".to_string(),
+        };
+        enc_args.extend(["-vf".into(), vf_enc]);
         enc_args.extend([
             "-map".into(),
             "0:v:0".into(),
@@ -1573,6 +1589,8 @@ pub fn run_export(
             x264_preset.into(),
             "-crf".into(),
             crf.into(),
+            "-threads".into(),
+            "0".into(),
             "-pix_fmt".into(),
             "yuv420p".into(),
             "-c:a".into(),
@@ -1581,7 +1599,10 @@ pub fn run_export(
             "192k".into(),
             "-movflags".into(),
             "+faststart".into(),
-            "-shortest".into(),
+            // KHÔNG dùng -shortest: audio ngắn hơn video khiến encoder thoát sớm
+            // giữa chừng -> vỡ pipe -> treo xuất. Chặn độ dài bằng -t thay thế.
+            "-t".into(),
+            format!("{total_dur:.4}"),
         ]);
     }
 
@@ -1618,6 +1639,9 @@ pub fn run_export(
         let _ = tx_free.send(vec![0u8; out_frame_bytes]);
     }
     let tx_free_writer = tx_free.clone();
+    // Bỏ sender của luồng chính: nếu writer chết (encoder lỗi/vỡ pipe),
+    // rx_free sẽ ngắt kết nối thay vì chặn vĩnh viễn (deadlock treo 69%).
+    drop(tx_free);
     let writer_handle = std::thread::spawn(move || -> Result<(), String> {
         while let Ok(buf) = rx_full.recv() {
             enc_stdin
@@ -1632,28 +1656,94 @@ pub fn run_export(
     let n_threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
-        .clamp(2, 12);
+        .clamp(2, 8);
     let cur_base_px = ((inner_w as f64) * 0.0235).clamp(16.0, 36.0) * opts.cursor_size.clamp(0.6, 2.0);
     let highlight_scaled = (opts.highlight as f64) * ui_scale;
 
+    // Luồng đọc frame decoder riêng để luồng chính dùng recv_timeout:
+    // hủy xuất + watchdog chống treo áp dụng được ở mọi điểm chờ.
     let src_frame_bytes = dec_w * dec_h * 3;
-    let mut src_buf = vec![0u8; src_frame_bytes];
-    let mut frame_idx: u64 = 0;
-    let mut read_err: Option<String> = None;
-
-    loop {
-        match read_exact_or_eof(&mut dec_stdout, &mut src_buf) {
-            Ok(true) => {}
-            Ok(false) => break,
-            Err(e) => {
-                read_err = Some(e);
-                break;
+    let (tx_src, rx_src) = mpsc::sync_channel::<Result<Vec<u8>, String>>(2);
+    let reader_handle = std::thread::spawn(move || {
+        loop {
+            let mut buf = vec![0u8; src_frame_bytes];
+            match read_exact_or_eof(&mut dec_stdout, &mut buf) {
+                Ok(true) => {
+                    if tx_src.send(Ok(buf)).is_err() {
+                        break;
+                    }
+                }
+                Ok(false) => break,
+                Err(e) => {
+                    let _ = tx_src.send(Err(e));
+                    break;
+                }
             }
         }
+    });
 
-        let mut out_buf = match rx_free.recv() {
-            Ok(b) => b,
-            Err(_) => break,
+    let mut frame_idx: u64 = 0;
+    let mut read_err: Option<String> = None;
+    let mut abort: Option<String> = None;
+    let mut last_progress = Instant::now();
+    const WATCHDOG: Duration = Duration::from_secs(30);
+
+    'export_loop: loop {
+        // Kiểm tra hủy mỗi frame, kể cả khi frame đang chảy đều.
+        if export_cancelled() {
+            abort = Some("Đã hủy xuất video.".into());
+            break;
+        }
+        // Chờ frame từ decoder, kiểm tra hủy + watchdog mỗi 250ms.
+        let src_buf = loop {
+            match rx_src.recv_timeout(Duration::from_millis(250)) {
+                Ok(Ok(b)) => break b,
+                Ok(Err(e)) => {
+                    read_err = Some(e);
+                    break 'export_loop;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break 'export_loop,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if export_cancelled() {
+                        abort = Some("Đã hủy xuất video.".into());
+                        break 'export_loop;
+                    }
+                    if last_progress.elapsed() > WATCHDOG {
+                        abort = Some(
+                            "Xuất video bị treo quá 30 giây không tiến triển (decoder không trả frame) nên đã dừng để tránh kẹt cứng. Thử xuất lại; nếu lặp lại, giảm FPS hoặc mức nén."
+                                .into(),
+                        );
+                        break 'export_loop;
+                    }
+                }
+            }
+        };
+
+        // Chờ buffer trống từ writer; writer chết -> kênh ngắt -> báo lỗi ngay.
+        let mut out_buf = loop {
+            match rx_free.recv_timeout(Duration::from_millis(250)) {
+                Ok(b) => break b,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    abort = Some(
+                        "FFmpeg encoder đã dừng giữa chừng khi xuất. Thử xuất lại; nếu lặp lại, giảm FPS hoặc mức nén."
+                            .into(),
+                    );
+                    break 'export_loop;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if export_cancelled() {
+                        abort = Some("Đã hủy xuất video.".into());
+                        break 'export_loop;
+                    }
+                    if last_progress.elapsed() > WATCHDOG {
+                        abort = Some(
+                            "Xuất video bị treo quá 30 giây không tiến triển (encoder không nhận frame) nên đã dừng để tránh kẹt cứng. Thử xuất lại; nếu lặp lại, giảm FPS hoặc mức nén."
+                                .into(),
+                        );
+                        break 'export_loop;
+                    }
+                }
+            }
         };
 
         let t = trim_start + (frame_idx as f64) / (export_fps as f64);
@@ -1733,35 +1823,115 @@ pub fn run_export(
             }
         }
 
-        if tx_full.send(out_buf).is_err() {
-            break;
+        // Gửi frame cho writer không chặn cứng: kiểm tra hủy/watchdog trong lúc chờ.
+        let mut pending = out_buf;
+        loop {
+            match tx_full.try_send(pending) {
+                Ok(()) => break,
+                Err(mpsc::TrySendError::Full(b)) => {
+                    pending = b;
+                    if export_cancelled() {
+                        abort = Some("Đã hủy xuất video.".into());
+                        break 'export_loop;
+                    }
+                    if last_progress.elapsed() > WATCHDOG {
+                        abort = Some(
+                            "Xuất video bị treo quá 30 giây không tiến triển (encoder không nhận frame) nên đã dừng để tránh kẹt cứng. Thử xuất lại; nếu lặp lại, giảm FPS hoặc mức nén."
+                                .into(),
+                        );
+                        break 'export_loop;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    abort = Some(
+                        "FFmpeg encoder đã dừng giữa chừng khi xuất. Thử xuất lại; nếu lặp lại, giảm FPS hoặc mức nén."
+                            .into(),
+                    );
+                    break 'export_loop;
+                }
+            }
         }
         frame_idx += 1;
+        last_progress = Instant::now();
         if frame_idx % 5 == 0 || frame_idx >= total_frames {
-            progress(((frame_idx as f64 / total_frames as f64) * 100.0).min(99.0));
+            // Pha frame tối đa 95%; 97% là pha đóng gói/faststart, 100% khi xong hẳn.
+            progress(((frame_idx as f64 / total_frames as f64) * 95.0).min(95.0));
         }
     }
 
     drop(tx_full);
+    drop(rx_src);
+    if abort.is_some() {
+        // Giết cả hai FFmpeg để writer/reader đang chặn pipe được giải phóng.
+        let _ = decoder.kill();
+        let _ = encoder.kill();
+    } else {
+        progress(97.0);
+    }
     let writer_res = writer_handle
         .join()
         .unwrap_or_else(|_| Err("Luồng ghi frame gặp lỗi".into()));
-    let dec_status = decoder.wait().map_err(|e| e.to_string())?;
-    let enc_status = encoder.wait().map_err(|e| e.to_string())?;
+    let _ = reader_handle.join();
+    // Chờ encoder đóng gói nhưng vẫn hủy được; quá 60s ở pha cuối cũng không treo.
+    let enc_deadline = Instant::now() + Duration::from_secs(60);
+    let enc_status = loop {
+        match encoder.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if abort.is_none() && export_cancelled() {
+                    abort = Some("Đã hủy xuất video.".into());
+                    let _ = encoder.kill();
+                    let _ = decoder.kill();
+                } else if abort.is_none() && Instant::now() > enc_deadline {
+                    abort = Some(
+                        "FFmpeg đóng gói video quá 60 giây không xong nên đã dừng để tránh kẹt cứng."
+                            .into(),
+                    );
+                    let _ = encoder.kill();
+                    let _ = decoder.kill();
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(_) => break None,
+        }
+    };
+    let dec_status = decoder.wait().ok();
     let dec_err = dec_err_thread.join().unwrap_or_default();
     let enc_err = enc_err_thread.join().unwrap_or_default();
 
+    if let Some(msg) = abort {
+        let _ = std::fs::remove_file(&out_path);
+        let tail = enc_err.trim();
+        if !tail.is_empty() && !msg.starts_with("Đã hủy") {
+            let tail: String = tail.chars().rev().take(300).collect::<String>().chars().rev().collect();
+            return Err(format!("{msg} Chi tiết FFmpeg: {tail}"));
+        }
+        return Err(msg);
+    }
     if let Some(e) = read_err {
+        let _ = std::fs::remove_file(&out_path);
         return Err(e);
     }
-    writer_res?;
-    if !dec_status.success() {
+    if let Err(e) = writer_res {
+        let _ = std::fs::remove_file(&out_path);
+        let tail = enc_err.trim();
+        if tail.is_empty() {
+            return Err(e);
+        }
+        let tail: String = tail.chars().rev().take(300).collect::<String>().chars().rev().collect();
+        return Err(format!("{e} Chi tiết FFmpeg: {tail}"));
+    }
+    if dec_status.map(|s| !s.success()).unwrap_or(true) {
+        let _ = std::fs::remove_file(&out_path);
         return Err(format!("FFmpeg giải mã lỗi: {}", dec_err.trim()));
     }
-    if !enc_status.success() {
+    if enc_status.map(|s| !s.success()).unwrap_or(true) {
+        let _ = std::fs::remove_file(&out_path);
         return Err(format!("FFmpeg xuất lỗi: {}", enc_err.trim()));
     }
     if frame_idx == 0 {
+        let _ = std::fs::remove_file(&out_path);
         return Err("Không đọc được khung hình nào từ video nguồn.".into());
     }
     progress(100.0);
