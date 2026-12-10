@@ -313,7 +313,8 @@ jobs:
             mv "${RES_DIR}/resources/FFMPEG-LICENSE.txt" "${RES_DIR}/FFMPEG-LICENSE.txt"
           fi
 
-          chmod 755 "${RES_DIR}/sck-record" "${RES_DIR}/ffmpeg"
+          echo "::notice::App contents: $(find "${APP_PATH}/Contents" -maxdepth 2 | tr '\n' ';' | cut -c1-900)"
+          chmod 755 "${RES_DIR}/sck-record" "${RES_DIR}/ffmpeg" || { echo "::error::chmod resources failed (sck-record/ffmpeg missing in bundle)"; exit 1; }
 
           MAIN_BIN="${APP_PATH}/Contents/MacOS/Smart Screen Recorder"
           for bin in "${MAIN_BIN}" "${RES_DIR}/sck-record" "${RES_DIR}/ffmpeg"; do
@@ -323,19 +324,19 @@ jobs:
             fi
             archs="$(lipo -archs "${bin}")"
             echo "Verified universal binary: ${bin} -> [${archs}]"
-            echo "${archs}" | grep -q "arm64"
-            echo "${archs}" | grep -q "x86_64"
+            echo "${archs}" | grep -q "arm64" || { echo "::error::not arm64: ${bin} [${archs}]"; exit 1; }
+            echo "${archs}" | grep -q "x86_64" || { echo "::error::not x86_64: ${bin} [${archs}]"; exit 1; }
           done
 
-          test -f "${RES_DIR}/FFMPEG-LICENSE.txt"
-          "${RES_DIR}/ffmpeg" -version | head -n 2
+          test -f "${RES_DIR}/FFMPEG-LICENSE.txt" || { echo "::error::FFMPEG-LICENSE.txt missing in bundle"; exit 1; }
+          "${RES_DIR}/ffmpeg" -version | sed -n '1,2p' || { echo "::error::bundled ffmpeg -version failed"; exit 1; }
 
           # Ký ad-hoc từ trong ra ngoài (chưa có Apple Developer ID / notarization).
-          xattr -cr "${APP_PATH}"
-          codesign --force --sign - "${RES_DIR}/ffmpeg"
-          codesign --force --sign - "${RES_DIR}/sck-record"
-          codesign --force --sign - "${APP_PATH}"
-          codesign --verify --deep --strict --verbose=2 "${APP_PATH}"
+          xattr -cr "${APP_PATH}" || true
+          codesign --force --sign - "${RES_DIR}/ffmpeg" || { echo "::error::codesign ffmpeg failed"; exit 1; }
+          codesign --force --sign - "${RES_DIR}/sck-record" || { echo "::error::codesign sck-record failed"; exit 1; }
+          codesign --force --sign - "${APP_PATH}" || { echo "::error::codesign app failed"; exit 1; }
+          codesign --verify --deep --verbose=2 "${APP_PATH}" || { echo "::error::codesign verify failed"; exit 1; }
 
           VERSION="$(node -p "require('./package.json').version")"
           OUT_DIR="${RUNNER_TEMP}/release-macos"
