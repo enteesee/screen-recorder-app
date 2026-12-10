@@ -316,7 +316,8 @@ jobs:
           echo "::notice::App contents: $(find "${APP_PATH}/Contents" -maxdepth 2 | tr '\n' ';' | cut -c1-900)"
           chmod 755 "${RES_DIR}/sck-record" "${RES_DIR}/ffmpeg" || { echo "::error::chmod resources failed (sck-record/ffmpeg missing in bundle)"; exit 1; }
 
-          MAIN_BIN="${APP_PATH}/Contents/MacOS/Smart Screen Recorder"
+          MAIN_BIN="$(find "${APP_PATH}/Contents/MacOS" -maxdepth 1 -type f | head -n 1)"
+          echo "::notice::Main binary: ${MAIN_BIN}"
           for bin in "${MAIN_BIN}" "${RES_DIR}/sck-record" "${RES_DIR}/ffmpeg"; do
             if [[ ! -x "${bin}" ]]; then
               echo "Missing or non-executable binary: ${bin}" >&2
