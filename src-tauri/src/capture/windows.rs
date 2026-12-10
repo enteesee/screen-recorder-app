@@ -70,6 +70,72 @@ pub fn mouse_state() -> Option<(f64, f64, bool)> {
     None
 }
 
+/// Tổ hợp phím tắt đang nhấn, vd "Ctrl+Shift+S". Chỉ trả về khi có Ctrl
+/// hoặc Alt (Shift chỉ là phụ trợ) — phím gõ thường/mật khẩu không bao giờ
+/// được ghi. Polling GetAsyncKeyState cùng vòng logger chuột (~60Hz).
+pub fn key_combo() -> Option<String> {
+    fn down(vk: i32) -> bool {
+        unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
+    }
+    let ctrl = down(0x11); // VK_CONTROL
+    let alt = down(0x12); // VK_MENU
+    if !ctrl && !alt {
+        return None;
+    }
+    let shift = down(0x10); // VK_SHIFT
+    let win = down(0x5B) || down(0x5C); // VK_LWIN/RWIN
+    let mut key: Option<String> = None;
+    for vk in 0x41..=0x5A {
+        // A-Z
+        if down(vk) {
+            key = Some(((vk as u8) as char).to_string());
+            break;
+        }
+    }
+    if key.is_none() {
+        for vk in 0x30..=0x39 {
+            // 0-9
+            if down(vk) {
+                key = Some(((vk as u8) as char).to_string());
+                break;
+            }
+        }
+    }
+    if key.is_none() {
+        for (i, vk) in (0x70..=0x7B).enumerate() {
+            // F1-F12
+            if down(vk) {
+                key = Some(format!("F{}", i + 1));
+                break;
+            }
+        }
+    }
+    if key.is_none() {
+        const NAMED: &[(i32, &str)] = &[
+            (0x09, "Tab"), (0x0D, "Enter"), (0x1B, "Esc"), (0x20, "Space"),
+            (0x08, "Backspace"), (0x2E, "Delete"), (0x2D, "Insert"),
+            (0x24, "Home"), (0x23, "End"), (0x21, "PgUp"), (0x22, "PgDn"),
+            (0x25, "←"), (0x26, "↑"), (0x27, "→"), (0x28, "↓"),
+            (0xBD, "-"), (0xBB, "="), (0xDB, "["), (0xDD, "]"),
+            (0xBA, ";"), (0xDE, "'"), (0xBC, ","), (0xBE, "."),
+            (0xBF, "/"), (0xDC, "\\"), (0xC0, "`"),
+        ];
+        for (vk, name) in NAMED {
+            if down(*vk) {
+                key = Some(name.to_string());
+                break;
+            }
+        }
+    }
+    let key = key?;
+    let mut parts: Vec<&str> = Vec::new();
+    if ctrl { parts.push("Ctrl"); }
+    if alt { parts.push("Alt"); }
+    if shift { parts.push("Shift"); }
+    if win { parts.push("Win"); }
+    Some(format!("{}+{}", parts.join("+"), key))
+}
+
 /// Kích thước màn hình chính (pixel logic cùng hệ tọa độ với `GetCursorPos`).
 pub fn display_points() -> Option<(f64, f64)> {
     unsafe {

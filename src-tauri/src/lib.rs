@@ -19,6 +19,10 @@ pub struct CursorEvent {
     pub x: f64, // 0..1 theo chiều ngang màn hình
     pub y: f64, // 0..1 theo chiều dọc màn hình
     pub kind: String,
+    /// Tổ hợp phím tắt khi kind == "key" (vd "Ctrl+S"). Chỉ ghi tổ hợp có
+    /// Ctrl/Alt — không bao giờ ghi phím gõ thường/mật khẩu.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -209,6 +213,18 @@ fn mouse_state() -> Option<(f64, f64, bool)> {
     None
 }
 
+/// Tổ hợp phím tắt đang nhấn (chỉ Ctrl/Alt + phím; Shift là phụ trợ).
+/// Windows: polling GetAsyncKeyState trong vòng logger chuột. macOS: chưa
+/// ghi (cần quyền Input Monitoring) — editor/export vẫn hiện nếu có dữ liệu.
+fn key_combo() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        return capture::windows::key_combo();
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
 /// Kích thước màn hình chính (hệ tọa độ khớp với `mouse_state`).
 fn display_points() -> Option<(f64, f64)> {
     #[cfg(target_os = "macos")]
@@ -296,9 +312,11 @@ fn spawn_cursor_logger(
     started: Instant,
     origin: (f64, f64),
     screen: (f64, f64),
+    record_keystrokes: bool,
 ) {
     std::thread::spawn(move || {
         let mut was_down = false;
+        let mut last_combo: Option<String> = None;
         let mut last_pos = (f64::NAN, f64::NAN);
         let mut last_push = Instant::now() - Duration::from_millis(200);
         while !stop_flag.load(Ordering::Relaxed) {
@@ -311,18 +329,31 @@ fn spawn_cursor_logger(
                 let y = (py - origin.1) / screen.1.max(1.0);
                 let inside = (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y);
                 if down && !was_down && inside {
-                    events.lock().unwrap().push(CursorEvent { t, x, y, kind: "click".into() });
+                    events.lock().unwrap().push(CursorEvent { t, x, y, kind: "click".into(), key: None });
                     last_pos = (px, py);
                     last_push = Instant::now();
                 } else if (px - last_pos.0).abs() + (py - last_pos.1).abs() > 1.0
                     || last_push.elapsed() >= Duration::from_millis(100)
                 {
                     // Mẫu đường chuột thật ~60Hz khi di chuyển, heartbeat 10Hz khi đứng yên.
-                    events.lock().unwrap().push(CursorEvent { t, x, y, kind: "move".into() });
+                    events.lock().unwrap().push(CursorEvent { t, x, y, kind: "move".into(), key: None });
                     last_pos = (px, py);
                     last_push = Instant::now();
                 }
                 was_down = down;
+                if record_keystrokes {
+                    let combo = key_combo();
+                    if combo.is_some() && combo != last_combo {
+                        events.lock().unwrap().push(CursorEvent {
+                            t,
+                            x: 0.5,
+                            y: 0.5,
+                            kind: "key".into(),
+                            key: combo.clone(),
+                        });
+                    }
+                    last_combo = combo;
+                }
             }
             std::thread::sleep(Duration::from_millis(16));
         }
@@ -334,6 +365,7 @@ fn start_recording(
     app: tauri::AppHandle,
     monitor_index: Option<usize>,
     roi: Option<RoiRect>,
+    record_keystrokes: Option<bool>,
 ) -> Result<String, String> {
     let mut slot = RECORDING.lock().map_err(|_| "Lỗi khóa trạng thái quay".to_string())?;
     if slot.is_some() {
@@ -458,6 +490,7 @@ fn start_recording(
         started,
         region_origin,
         region_size,
+        record_keystrokes.unwrap_or(true),
     );
     *slot = Some(Recording {
         backend,
@@ -602,6 +635,18 @@ async fn export_video(
     text_overlays: Option<Vec<export::TextOverlay>>,
     media_overlays: Option<Vec<export::MediaOverlay>>,
     cursor_hide_idle: Option<bool>,
+    cut_ranges: Option<Vec<export::CutRange>>,
+    blur_regions: Option<Vec<export::BlurRegion>>,
+    keystrokes_enabled: Option<bool>,
+    keystroke_size: Option<f64>,
+    resolution: Option<String>,
+    crf_custom: Option<u32>,
+    bg_image_path: Option<String>,
+    shadow_enabled: Option<bool>,
+    shadow_strength: Option<f64>,
+    encoder_preset: Option<String>,
+    rate_mode: Option<String>,
+    bitrate_mbps: Option<f64>,
 ) -> Result<String, String> {
     let ffmpeg = ffmpeg_path().ok_or("Chưa có FFmpeg trên máy")?;
     let opts = export::ExportOptions {
@@ -632,6 +677,18 @@ async fn export_video(
         text_overlays: text_overlays.unwrap_or_default(),
         media_overlays: media_overlays.unwrap_or_default(),
         cursor_hide_idle: cursor_hide_idle.unwrap_or(false),
+        cut_ranges: cut_ranges.unwrap_or_default(),
+        blur_regions: blur_regions.unwrap_or_default(),
+        keystrokes_enabled: keystrokes_enabled.unwrap_or(true),
+        keystroke_size: keystroke_size.unwrap_or(30.0),
+        resolution: resolution.unwrap_or_else(|| "source".into()),
+        crf_custom,
+        bg_image_path: bg_image_path.unwrap_or_default(),
+        shadow_enabled: shadow_enabled.unwrap_or(true),
+        shadow_strength: shadow_strength.unwrap_or(0.52),
+        encoder_preset: encoder_preset.unwrap_or_default(),
+        rate_mode: rate_mode.unwrap_or_else(|| "crf".into()),
+        bitrate_mbps: bitrate_mbps.unwrap_or(12.0),
     };
     let dir = work_dir();
     tauri::async_runtime::spawn_blocking(move || {
@@ -988,8 +1045,8 @@ mod tests {
             lead: 0.7,
         };
         let events = vec![
-            CursorEvent { t: 2000, x: 0.08, y: 0.05, kind: "click".into() },
-            CursorEvent { t: 4000, x: 0.92, y: 0.95, kind: "click".into() },
+            CursorEvent { t: 2000, x: 0.08, y: 0.05, kind: "click".into(), key: None },
+            CursorEvent { t: 4000, x: 0.92, y: 0.95, kind: "click".into(), key: None },
         ];
         let clusters = export::build_clusters(&events, &cfg);
         // 2 cú click cách nhau 2.0s phải gộp thành 1 cụm, giữ zoom và pan mượt (không zoom ra/vào liên tục).
@@ -1027,7 +1084,7 @@ mod tests {
     #[test]
     fn camera_anticipatory_zoom_arrives_by_click() {
         let cfg = export::CameraConfig::default(); // anticipate=true, lead=0.7, zoom=1.65
-        let events = vec![CursorEvent { t: 5000, x: 0.80, y: 0.30, kind: "click".into() }];
+        let events = vec![CursorEvent { t: 5000, x: 0.80, y: 0.30, kind: "click".into(), key: None }];
         let clusters = export::build_clusters(&events, &cfg);
         assert_eq!(clusters.len(), 1);
         // Zoom bắt đầu 0.7s trước click và đầy đúng lúc click.
@@ -1044,7 +1101,7 @@ mod tests {
         assert!((held.scale - 1.65).abs() < 1e-3, "giữ zoom sau click: {}", held.scale);
 
         // Click quá sớm: lead kẹp ở đầu video, vẫn đầy zoom tại click.
-        let early = vec![CursorEvent { t: 200, x: 0.5, y: 0.5, kind: "click".into() }];
+        let early = vec![CursorEvent { t: 200, x: 0.5, y: 0.5, kind: "click".into(), key: None }];
         let ec = export::build_clusters(&early, &cfg);
         assert_eq!(ec[0].enter_start, 0.0);
         let e_click = export::camera_at(&ec, 0.2, &cfg);
@@ -1052,8 +1109,8 @@ mod tests {
 
         // Hai click gần nhau: gộp 1 cụm, không zoom ra/vào (scale giữ đầy giữa hai click).
         let near = vec![
-            CursorEvent { t: 3000, x: 0.30, y: 0.50, kind: "click".into() },
-            CursorEvent { t: 4600, x: 0.72, y: 0.50, kind: "click".into() },
+            CursorEvent { t: 3000, x: 0.30, y: 0.50, kind: "click".into(), key: None },
+            CursorEvent { t: 4600, x: 0.72, y: 0.50, kind: "click".into(), key: None },
         ];
         let nc = export::build_clusters(&near, &cfg);
         assert_eq!(nc.len(), 1, "click gần nhau phải gộp, không bơm zoom");
@@ -1068,9 +1125,9 @@ mod tests {
         let cfg = export::CameraConfig::default(); // zoom=1.65 (view_w=0.606), stability=0.75 (dead zone ~63.5%)
         // 1. Các click nằm trong vùng an toàn quanh tâm (0.50, 0.50) -> KHÔNG pan.
         let in_zone = vec![
-            CursorEvent { t: 2000, x: 0.50, y: 0.50, kind: "click".into() },
-            CursorEvent { t: 3500, x: 0.62, y: 0.58, kind: "click".into() },
-            CursorEvent { t: 5000, x: 0.40, y: 0.44, kind: "click".into() },
+            CursorEvent { t: 2000, x: 0.50, y: 0.50, kind: "click".into(), key: None },
+            CursorEvent { t: 3500, x: 0.62, y: 0.58, kind: "click".into(), key: None },
+            CursorEvent { t: 5000, x: 0.40, y: 0.44, kind: "click".into(), key: None },
         ];
         let c1 = export::build_clusters(&in_zone, &cfg);
         assert_eq!(c1.len(), 1);
@@ -1082,10 +1139,10 @@ mod tests {
 
         // 2. Click luân phiên hai phía gần nhau (0.35 <-> 0.62) -> gộp giữ khung bao cả hai, 0 lần đổi hướng!
         let alternating = vec![
-            CursorEvent { t: 2000, x: 0.35, y: 0.50, kind: "click".into() },
-            CursorEvent { t: 3200, x: 0.62, y: 0.50, kind: "click".into() },
-            CursorEvent { t: 4400, x: 0.36, y: 0.50, kind: "click".into() },
-            CursorEvent { t: 5600, x: 0.61, y: 0.50, kind: "click".into() },
+            CursorEvent { t: 2000, x: 0.35, y: 0.50, kind: "click".into(), key: None },
+            CursorEvent { t: 3200, x: 0.62, y: 0.50, kind: "click".into(), key: None },
+            CursorEvent { t: 4400, x: 0.36, y: 0.50, kind: "click".into(), key: None },
+            CursorEvent { t: 5600, x: 0.61, y: 0.50, kind: "click".into(), key: None },
         ];
         let c2 = export::build_clusters(&alternating, &cfg);
         assert_eq!(c2.len(), 1);
@@ -1175,7 +1232,7 @@ mod tests {
                 export::AspectRatio::Ratio1x1,
             ] {
                 let (cw, ch, px, py, iw, ih) =
-                    export::compute_layout(src_w, src_h, 5.0, ratio, fmt);
+                    export::compute_layout(src_w, src_h, 5.0, ratio, fmt, "1080");
                 assert_eq!(cw % 2, 0);
                 assert_eq!(ch % 2, 0);
                 assert_eq!(iw % 2, 0);
@@ -1198,12 +1255,33 @@ mod tests {
     }
 
     #[test]
+    fn layout_resolution_1080_and_source_keep_sharpness() {
+        // Nguồn 1920x1080, padding 0: 1080p phải ra đúng 1920x1080 (trước đây
+        // bị khóa 1280x720 nên mờ), 720p ra 1280x720, source giữ nguyên.
+        let l = |res: &str| {
+            export::compute_layout(1920, 1080, 0.0, export::AspectRatio::Original, export::ExportFormat::Mp4, res)
+        };
+        assert_eq!((l("1080").0, l("1080").1), (1920, 1080));
+        assert_eq!((l("720").0, l("720").1), (1280, 720));
+        assert_eq!((l("source").4, l("source").5), (1920, 1080));
+        // Nguồn 2560x1440: source giữ 2560, 1440p canvas 2560x1440.
+        let big = export::compute_layout(2560, 1440, 0.0, export::AspectRatio::Original, export::ExportFormat::Mp4, "source");
+        assert_eq!((big.4, big.5), (2560, 1440));
+        // Nguồn nhỏ không upscale: 1366x768 chọn 1080 vẫn giữ 1366x768.
+        let small = export::compute_layout(1366, 768, 0.0, export::AspectRatio::Original, export::ExportFormat::Mp4, "1080");
+        assert_eq!((small.0, small.1), (1366, 768));
+        // 16:9 ở 1080 = 1920x1080.
+        let wide = export::compute_layout(1920, 1080, 5.0, export::AspectRatio::Ratio16x9, export::ExportFormat::Mp4, "1080");
+        assert_eq!((wide.0, wide.1), (1920, 1080));
+    }
+
+    #[test]
     fn cursor_smoothing_locks_exact_click_point() {
         let events = vec![
-            CursorEvent { t: 0, x: 0.10, y: 0.10, kind: "move".into() },
-            CursorEvent { t: 500, x: 0.40, y: 0.30, kind: "move".into() },
-            CursorEvent { t: 1000, x: 0.80, y: 0.60, kind: "click".into() },
-            CursorEvent { t: 1500, x: 0.85, y: 0.65, kind: "move".into() },
+            CursorEvent { t: 0, x: 0.10, y: 0.10, kind: "move".into(), key: None },
+            CursorEvent { t: 500, x: 0.40, y: 0.30, kind: "move".into(), key: None },
+            CursorEvent { t: 1000, x: 0.80, y: 0.60, kind: "click".into(), key: None },
+            CursorEvent { t: 1500, x: 0.85, y: 0.65, kind: "move".into(), key: None },
         ];
         let clicks: Vec<&CursorEvent> = events.iter().filter(|e| e.kind == "click").collect();
         let (x, y) = export::cursor_at(&events, &clicks, 1.0, 0.85);
@@ -1374,6 +1452,7 @@ mod tests {
             x,
             y: 0.5,
             kind: kind.into(),
+            key: None,
         };
         // Di chuyển tới 1.0s, heartbeat đứng yên mỗi 100ms, click lúc 4.0s.
         let mut events = vec![ev(0, 0.1, "move"), ev(1000, 0.5, "move")];

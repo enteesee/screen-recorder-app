@@ -13,7 +13,7 @@ execFileSync("node_modules/.bin/esbuild", [
   "--format=esm",
   `--outfile=${out}`,
 ]);
-const { parseProject, serializeProject, canonicalProject, normalizeProject } = await import(out);
+const { parseProject, serializeProject, canonicalProject, normalizeProject, keptSegments, outputDuration, sourceToOutput, cutAt } = await import(out);
 
 const original = {
   version: 1,
@@ -26,6 +26,7 @@ const original = {
     { t: 0, x: 0.1, y: 0.2, kind: "move" },
     { t: 1500, x: 0.5, y: 0.5, kind: "click" },
     { t: 3000, x: 0.8, y: 0.3, kind: "click" },
+    { t: 8500, x: 0.5, y: 0.5, kind: "key", key: "Ctrl+S" },
   ],
   editor: {
     zoom: 2.1, stability: 0.6, zoomIn: 0.8, zoomOut: 1.6, hold: 2.4,
@@ -35,7 +36,16 @@ const original = {
     bg: "linear-gradient(135deg,#064e3b,#0d9488 55%,#0284c7)",
     paddingPct: 7.5, borderRadius: 22, exportAspect: "16:9",
     exportFormat: "gif", exportFps: 24, compression: "quality",
+    exportResolution: "1440", crfValue: 18, bgImagePath: "C:\\Users\\anh\\Pictures\\bg.jpg",
+    shadowEnabled: false, shadowStrength: 0.3,
+    encoderPreset: "medium", rateMode: "bitrate", bitrateMbps: 16,
     trimStart: 2.5, trimEnd: 40,
+    cutRanges: [{ id: 555, start: 10, end: 14 }],
+    splitPoints: [5, 20.5],
+    blurRegions: [
+      { id: 666, start: 3, end: 9, x: 0.1, y: 0.2, w: 0.3, h: 0.15, strength: 20, mode: "pixelate" },
+    ],
+    keystrokesEnabled: true, keystrokeSize: 34,
     textOverlays: [
       { id: 111, text: "Xin chào", start: 3, end: 6.5, x: 0.5, y: 0.85, size: 44, color: "#facc15", bgEnabled: true, bgColor: "#1e3a8a", bgRadius: 0.5, bold: true, italic: true },
       { id: 222, text: "Bước 2", start: 10, end: 14, x: 0.2, y: 0.15, size: 30, color: "#ffffff", bgEnabled: false, bgColor: "#000000", bgRadius: 0, bold: false, italic: false },
@@ -59,6 +69,19 @@ delete legacy.editor.mediaOverlays;
 delete legacy.editor.anticipate;
 delete legacy.editor.zoomLead;
 delete legacy.editor.cursorHideIdle;
+delete legacy.editor.cutRanges;
+delete legacy.editor.splitPoints;
+delete legacy.editor.blurRegions;
+delete legacy.editor.keystrokesEnabled;
+delete legacy.editor.keystrokeSize;
+delete legacy.editor.exportResolution;
+delete legacy.editor.crfValue;
+delete legacy.editor.bgImagePath;
+delete legacy.editor.shadowEnabled;
+delete legacy.editor.shadowStrength;
+delete legacy.editor.encoderPreset;
+delete legacy.editor.rateMode;
+delete legacy.editor.bitrateMbps;
 for (const o of legacy.editor.textOverlays) {
   delete o.bgEnabled; delete o.bgColor; delete o.bgRadius; delete o.bold; delete o.italic;
 }
@@ -72,6 +95,20 @@ assert.strictEqual(legacyLoaded.editor.textOverlays[0].bgColor, "#000000");
 assert.strictEqual(legacyLoaded.editor.textOverlays[0].bgRadius, 0.3);
 assert.strictEqual(legacyLoaded.editor.textOverlays[0].bold, true);
 assert.strictEqual(legacyLoaded.editor.textOverlays[0].italic, false);
+assert.deepStrictEqual(legacyLoaded.editor.cutRanges, []);
+assert.deepStrictEqual(legacyLoaded.editor.blurRegions, []);
+assert.strictEqual(legacyLoaded.editor.keystrokesEnabled, true);
+assert.strictEqual(legacyLoaded.editor.exportResolution, "source");
+assert.strictEqual(legacyLoaded.editor.rateMode, "crf");
+
+// Ánh xạ thời gian ripple: trim 0-12, cắt 4-7 -> xuất 9s, t=10 -> 7, t=5 trong cắt.
+const cuts = [{ id: 1, start: 4, end: 7 }];
+assert.deepStrictEqual(keptSegments(0, 12, cuts), [{ start: 0, end: 4 }, { start: 7, end: 12 }]);
+assert.strictEqual(outputDuration(0, 12, cuts), 9);
+assert.strictEqual(sourceToOutput(10, 0, 12, cuts), 7);
+assert.strictEqual(sourceToOutput(5, 0, 12, cuts), null);
+assert.ok(cutAt(5, cuts));
+assert.strictEqual(cutAt(8, cuts), null);
 
 // Media overlay hỏng/thiếu trường: bỏ mục không có path, điền mặc định + kẹp giá trị.
 const mediaMessy = JSON.parse(serializeProject(original));
@@ -95,4 +132,4 @@ assert.deepStrictEqual([mo.shadow, mo.muted, mo.loop, mo.trimStart], [true, true
 assert.throws(() => normalizeProject({ version: 99 }), /phiên bản mới hơn/);
 assert.throws(() => parseProject("{hỏng"), /bị hỏng/);
 
-console.log("test-project: PASS (round-trip khớp gồm media overlay, file cũ mở được, media hỏng bị lọc/kẹp, version/hỏng chặn đúng)");
+console.log("test-project: PASS (round-trip gồm cắt/mờ/phím/độ phân giải, project cũ v0.2.4/0.2.5 mở được với mặc định Native, media hỏng bị lọc/kẹp, ánh xạ ripple đúng)");

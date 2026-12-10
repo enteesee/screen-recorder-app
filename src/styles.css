@@ -1687,3 +1687,41 @@ html.roi-overlay-mode #root {
   .empty-card h2 { font-size: 16px; }
   .empty-icon { width: 40px; height: 40px; }
 }
+
+/* ── v0.2.6: cắt ripple, vùng mờ, keycap, nâng cao ── */
+.blur-region {
+  position: absolute; z-index: 6; cursor: move;
+  border-radius: 4px; background: rgba(148,163,184,0.18);
+  outline: 1px dashed rgba(248,113,113,0.0);
+}
+.blur-region.selected { outline: 1.5px dashed rgba(248,113,113,0.9); }
+.keycap-overlay {
+  position: absolute; left: 50%; bottom: 4.5%; transform: translateX(-50%);
+  z-index: 30; pointer-events: none;
+  background: rgba(17,24,39,0.82); color: #fff; font-weight: 700;
+  padding: 0.18em 0.55em; border-radius: 0.35em; line-height: 1.25;
+  box-shadow: 0 4px 18px rgba(0,0,0,0.35); white-space: nowrap;
+}
+.tl-cut-layer { position: absolute; inset: 0; pointer-events: none; z-index: 3; }
+.tl-cut-shade {
+  position: absolute; top: 0; bottom: 0;
+  background: repeating-linear-gradient(45deg, rgba(239,68,68,0.20) 0 6px, rgba(239,68,68,0.08) 6px 12px);
+  border-left: 1px solid rgba(248,113,113,0.7);
+  border-right: 1px solid rgba(248,113,113,0.7);
+}
+.tl-sel-shade {
+  position: absolute; top: 0; bottom: 0;
+  background: rgba(245,158,11,0.22);
+  border-left: 1.5px solid #f59e0b; border-right: 1.5px solid #f59e0b;
+}
+.tl-seg-block {
+  position: absolute; top: 2px; bottom: 2px; min-width: 14px;
+  border-radius: 5px; border: 1px solid rgba(148,163,184,0.55);
+  background: rgba(100,116,139,0.30); color: var(--tl-text-fg);
+  font-size: 10px; font-weight: 600; cursor: pointer;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 5px;
+  text-align: left;
+}
+.tl-seg-block.active { background: rgba(245,158,11,0.55); border-color: #fbbf24; }
+.text-row.static { cursor: default; }
+.advanced-box { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }

@@ -4,6 +4,14 @@
 
 Chạy native trên **macOS và Windows**: giao diện editor dùng chung (**React / TypeScript / Vite**), lõi native viết bằng **Rust (Tauri 2)**, compositor đa luồng sub-pixel + **FFmpeg**.
 
+## Mới ở v0.2.6
+
+- **Cắt đoạn ripple + tách đoạn**: I/O hoặc Shift+kéo chọn đoạn, Ctrl+B tách, Delete/X xóa đoạn và nội dung còn lại tự dồn lại (hình, tiếng, zoom, chữ, overlay đều khớp); danh sách đoạn đã xóa khôi phục từng đoạn, Ctrl+Z hoàn tác, lưu vào project.
+- **Độ phân giải xuất thật**: 720p/1080p/1440p/Gốc (mặc định Gốc giữ nguyên nguồn, trần 2560, không phóng to giả) — gỡ khóa cứng 1280x720 cũ khiến video mờ. Preset không ghi đè độ phân giải đã chọn; nén Chất lượng CRF 17 cho nét chữ.
+- **Vùng mờ dữ liệu nhạy cảm**: kéo khung trên màn hình, blur/pixelate + cường độ, theo thời điểm, bám nội dung khi zoom; preview và xuất khớp.
+- **Hiện tổ hợp phím tắt**: ghi Ctrl/Alt+phím khi quay trên Windows (không ghi gõ thường), keycap dưới khung hình, bật/tắt + chỉnh cỡ.
+- **Tùy biến xuất nâng cao** (thu gọn): CRF tự chọn hoặc bitrate đích, encoder preset, FPS tự chọn, keyframe 2s, màu Rec.709, ước lượng dung lượng; nền màu/ảnh tự chọn từ máy, bóng đổ bật/tắt + cường độ. Mọi tùy biến lưu project.
+
 ## Mới ở v0.2.5
 
 - **Chèn ảnh/video overlay** lên video chính: kéo-thả hoặc nút chèn, kéo vị trí/chỉnh cỡ trên canvas, bo góc/bóng/độ mờ, thứ tự lớp, hiện theo timeline; video overlay phát đồng bộ, lặp, bật tiếng tùy chọn; lưu vào project, thiếu file thì chọn lại. Preview và xuất khớp nhau.

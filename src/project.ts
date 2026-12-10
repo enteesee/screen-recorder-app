@@ -4,7 +4,33 @@
  * để mở lại khôi phục đúng phiên chỉnh sửa.
  */
 
-export type ProjectCursorEvent = { t: number; x: number; y: number; kind: string };
+export type ProjectCursorEvent = {
+  t: number;
+  x: number;
+  y: number;
+  kind: string;
+  /** Tổ hợp phím tắt khi kind === "key" (vd "Ctrl+S"). Chỉ ghi tổ hợp có
+   *  Ctrl/Alt — không bao giờ ghi phím gõ thường/mật khẩu. */
+  key?: string;
+};
+
+/** Một đoạn bị xóa khỏi bản xuất (ripple delete): nội dung còn lại dồn lại. */
+export type ProjectCutRange = { id: number; start: number; end: number };
+
+/** Vùng làm mờ dữ liệu nhạy cảm. x/y/w/h chuẩn hóa 0–1 theo MÀN HÌNH NGUỒN
+ *  (screen space) nên vùng bám theo nội dung khi camera zoom/pan. */
+export type ProjectBlurRegion = {
+  id: number;
+  start: number;
+  end: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  /** Cường độ 1–40 (bán kính blur / cỡ ô pixelate ở thang canvas 1280). */
+  strength: number;
+  mode: "blur" | "pixelate";
+};
 export type ProjectTextOverlay = {
   id: number;
   text: string;
@@ -70,9 +96,31 @@ export type ProjectEditorState = {
   exportFormat: string;
   exportFps: number;
   compression: string;
+  /** Độ phân giải xuất: "720" | "1080" | "1440" | "source" (giữ nguồn, trần 2560). */
+  exportResolution: string;
+  /** CRF khi compression === "custom" (14–34). */
+  crfValue: number;
+  /** Ảnh nền tự chọn (rỗng = gradient/màu bg). */
+  bgImagePath: string;
+  shadowEnabled: boolean;
+  shadowStrength: number;
+  /** Preset encoder x264: superfast|veryfast|fast|medium|slow. */
+  encoderPreset: string;
+  /** "crf" | "bitrate" */
+  rateMode: string;
+  bitrateMbps: number;
   // Cắt đoạn
   trimStart: number;
   trimEnd: number;
+  /** Đoạn xóa ripple trong khoảng trim (thời gian nguồn). */
+  cutRanges: ProjectCutRange[];
+  /** Điểm tách đoạn (Ctrl+B) — chỉ là mốc chia đoạn trên timeline. */
+  splitPoints: number[];
+  /** Vùng làm mờ dữ liệu nhạy cảm theo thời điểm. */
+  blurRegions: ProjectBlurRegion[];
+  /** Hiện tổ hợp phím tắt (keycap) trong preview + bản xuất. */
+  keystrokesEnabled: boolean;
+  keystrokeSize: number;
   // Chữ theo thời điểm
   textOverlays: ProjectTextOverlay[];
   // Ảnh/video chèn lên canvas theo thời điểm.
@@ -119,12 +167,16 @@ export function normalizeProject(raw: unknown): ProjectFile {
   const eventsRaw = Array.isArray(p.events) ? p.events : [];
   const events: ProjectCursorEvent[] = eventsRaw
     .filter((x): x is Record<string, unknown> => !!x && typeof x === "object")
-    .map((x) => ({
-      t: Math.max(0, Math.round(num(x.t, 0))),
-      x: clamp(num(x.x, 0.5), 0, 1),
-      y: clamp(num(x.y, 0.5), 0, 1),
-      kind: str(x.kind, "move"),
-    }))
+    .map((x) => {
+      const ev: ProjectCursorEvent = {
+        t: Math.max(0, Math.round(num(x.t, 0))),
+        x: clamp(num(x.x, 0.5), 0, 1),
+        y: clamp(num(x.y, 0.5), 0, 1),
+        kind: str(x.kind, "move"),
+      };
+      if (typeof x.key === "string" && x.key.length > 0) ev.key = x.key.slice(0, 40);
+      return ev;
+    })
     .sort((a, b) => a.t - b.t);
   const overlaysRaw = Array.isArray(e.textOverlays) ? e.textOverlays : [];
   const textOverlays: ProjectTextOverlay[] = overlaysRaw
@@ -179,6 +231,41 @@ export function normalizeProject(raw: unknown): ProjectFile {
       };
     });
 
+  const cutsRaw = Array.isArray(e.cutRanges) ? e.cutRanges : [];
+  const cutRanges = normalizeCutRanges(
+    cutsRaw
+      .filter((x): x is Record<string, unknown> => !!x && typeof x === "object")
+      .map((x, i) => ({
+        id: num(x.id, i + 1),
+        start: Math.max(0, num(x.start, 0)),
+        end: Math.max(0, num(x.end, 0)),
+      }))
+  );
+  const splitPoints = (Array.isArray(e.splitPoints) ? e.splitPoints : [])
+    .map((v) => num(v, -1))
+    .filter((v) => v >= 0)
+    .sort((a, b) => a - b)
+    .filter((v, i, arr) => i === 0 || v - arr[i - 1] > 0.05);
+  const blurRaw = Array.isArray(e.blurRegions) ? e.blurRegions : [];
+  const blurRegions: ProjectBlurRegion[] = blurRaw
+    .filter((x): x is Record<string, unknown> => !!x && typeof x === "object")
+    .map((x, i) => {
+      const start = Math.max(0, num(x.start, 0));
+      const endRaw = num(x.end, start + 3);
+      return {
+        id: num(x.id, i + 1),
+        start,
+        end: endRaw > start ? endRaw : start + 0.1,
+        x: clamp(num(x.x, 0.35), 0, 1),
+        y: clamp(num(x.y, 0.4), 0, 1),
+        w: clamp(num(x.w, 0.3), 0.01, 1),
+        h: clamp(num(x.h, 0.15), 0.01, 1),
+        strength: clamp(num(x.strength, 16), 1, 40),
+        mode: x.mode === "pixelate" ? ("pixelate" as const) : ("blur" as const),
+      };
+    });
+
+
   return {
     version: 1,
     app: "Smart Screen Recorder",
@@ -209,8 +296,29 @@ export function normalizeProject(raw: unknown): ProjectFile {
       exportFormat: str(e.exportFormat, "mp4"),
       exportFps: clamp(Math.round(num(e.exportFps, 30)), 1, 120),
       compression: str(e.compression, "balanced"),
+      exportResolution: ["720", "1080", "1440", "source"].includes(
+        typeof e.exportResolution === "string" ? e.exportResolution : ""
+      )
+        ? (e.exportResolution as string)
+        : "source",
+      crfValue: clamp(Math.round(num(e.crfValue, 23)), 14, 34),
+      bgImagePath: typeof e.bgImagePath === "string" ? e.bgImagePath : "",
+      shadowEnabled: bool(e.shadowEnabled, true),
+      shadowStrength: clamp(num(e.shadowStrength, 0.52), 0, 1),
+      encoderPreset: ["superfast", "veryfast", "fast", "medium", "slow"].includes(
+        typeof e.encoderPreset === "string" ? e.encoderPreset : ""
+      )
+        ? (e.encoderPreset as string)
+        : "veryfast",
+      rateMode: e.rateMode === "bitrate" ? "bitrate" : "crf",
+      bitrateMbps: clamp(num(e.bitrateMbps, 12), 1, 80),
       trimStart: Math.max(0, num(e.trimStart, 0)),
       trimEnd: Math.max(0, num(e.trimEnd, 0)),
+      cutRanges,
+      splitPoints,
+      blurRegions,
+      keystrokesEnabled: bool(e.keystrokesEnabled, true),
+      keystrokeSize: clamp(num(e.keystrokeSize, 30), 16, 64),
       textOverlays,
       mediaOverlays,
       monitorIndex: Math.max(0, Math.round(num(e.monitorIndex, 0))),
@@ -251,4 +359,70 @@ export function canonicalProject(p: ProjectFile): string {
 export function projectNameFromPath(path: string): string {
   const base = path.split(/[\\/]/).pop() ?? path;
   return base.replace(/\.ssrproj$/i, "") || base;
+}
+
+// ── Ánh xạ thời gian ripple (dùng chung preview; export.rs có bản tương đương) ──
+
+/** Gộp các đoạn cắt chồng/lấn nhau, bỏ đoạn quá ngắn, sắp xếp theo thời gian. */
+export function normalizeCutRanges(cuts: ProjectCutRange[]): ProjectCutRange[] {
+  const sorted = cuts
+    .filter((c) => c.end - c.start > 0.05)
+    .map((c) => ({ id: c.id, start: Math.max(0, c.start), end: Math.max(0, c.end) }))
+    .sort((a, b) => a.start - b.start);
+  const out: ProjectCutRange[] = [];
+  for (const c of sorted) {
+    const last = out[out.length - 1];
+    if (last && c.start <= last.end + 0.001) {
+      last.end = Math.max(last.end, c.end);
+    } else {
+      out.push({ ...c });
+    }
+  }
+  return out;
+}
+
+/** Các đoạn còn giữ lại trong [trimStart, trimEnd] sau khi trừ đoạn cắt. */
+export function keptSegments(
+  trimStart: number,
+  trimEnd: number,
+  cuts: ProjectCutRange[]
+): { start: number; end: number }[] {
+  const segs: { start: number; end: number }[] = [];
+  let cur = trimStart;
+  for (const c of normalizeCutRanges(cuts)) {
+    const cs = Math.max(c.start, trimStart);
+    const ce = Math.min(c.end, trimEnd);
+    if (ce <= trimStart || cs >= trimEnd) continue;
+    if (cs > cur + 0.001) segs.push({ start: cur, end: cs });
+    cur = Math.max(cur, ce);
+  }
+  if (trimEnd > cur + 0.001) segs.push({ start: cur, end: trimEnd });
+  return segs;
+}
+
+export function outputDuration(
+  trimStart: number,
+  trimEnd: number,
+  cuts: ProjectCutRange[]
+): number {
+  return keptSegments(trimStart, trimEnd, cuts).reduce((a, s) => a + (s.end - s.start), 0);
+}
+
+/** Thời gian nguồn -> thời gian bản xuất (null nếu nằm trong đoạn cắt). */
+export function sourceToOutput(
+  t: number,
+  trimStart: number,
+  trimEnd: number,
+  cuts: ProjectCutRange[]
+): number | null {
+  let acc = 0;
+  for (const s of keptSegments(trimStart, trimEnd, cuts)) {
+    if (t >= s.start && t <= s.end) return acc + (t - s.start);
+    acc += s.end - s.start;
+  }
+  return null;
+}
+
+export function cutAt(t: number, cuts: ProjectCutRange[]): ProjectCutRange | null {
+  return normalizeCutRanges(cuts).find((c) => t >= c.start && t < c.end) ?? null;
 }

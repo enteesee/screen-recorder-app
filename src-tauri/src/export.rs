@@ -204,6 +204,101 @@ pub struct MediaOverlay {
     pub source_duration: f64,
 }
 
+/// Một đoạn bị xóa khỏi bản xuất (ripple delete), thời gian nguồn (giây).
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CutRange {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub start: f64,
+    #[serde(default)]
+    pub end: f64,
+}
+
+/// Vùng làm mờ dữ liệu nhạy cảm: x/y/w/h chuẩn hóa 0..1 theo MÀN HÌNH NGUỒN
+/// (screen space) nên vùng bám theo nội dung khi camera zoom/pan.
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlurRegion {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub start: f64,
+    #[serde(default)]
+    pub end: f64,
+    #[serde(default)]
+    pub x: f64,
+    #[serde(default)]
+    pub y: f64,
+    #[serde(default)]
+    pub w: f64,
+    #[serde(default)]
+    pub h: f64,
+    /// Cường độ 1..40 (bán kính blur / cỡ ô pixelate ở thang canvas 1280).
+    #[serde(default)]
+    pub strength: f64,
+    /// "blur" | "pixelate"
+    #[serde(default)]
+    pub mode: String,
+}
+
+/// Chuẩn hóa đoạn cắt: kẹp vào [trim_start, trim_end], gộp chồng lấn, bỏ đoạn ngắn.
+pub fn normalize_cuts(cuts: &[CutRange], trim_start: f64, trim_end: f64) -> Vec<(f64, f64)> {
+    let mut v: Vec<(f64, f64)> = cuts
+        .iter()
+        .map(|c| (c.start.max(trim_start), c.end.min(trim_end)))
+        .filter(|(a, b)| b - a > 0.05)
+        .collect();
+    v.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    for c in v {
+        if let Some(last) = out.last_mut() {
+            if c.0 <= last.1 + 0.001 {
+                last.1 = last.1.max(c.1);
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Các đoạn còn giữ lại sau khi trừ đoạn cắt khỏi khoảng trim.
+pub fn kept_segments(trim_start: f64, trim_end: f64, cuts: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let mut segs = Vec::new();
+    let mut cur = trim_start;
+    for &(cs, ce) in cuts {
+        if cs > cur + 0.001 {
+            segs.push((cur, cs.min(trim_end)));
+        }
+        cur = cur.max(ce);
+    }
+    if trim_end > cur + 0.001 {
+        segs.push((cur, trim_end));
+    }
+    segs
+}
+
+/// Thời gian nguồn -> thời gian bản xuất (None nếu trong đoạn cắt).
+/// Đây là hàm ánh xạ duy nhất: frame, click/zoom, chữ, media, tiếng đều
+/// được đánh giá theo thời gian nguồn của frame còn giữ, nên mọi thứ ripple
+/// nhất quán; tiếng dùng kept_segments + hàm này để đặt delay.
+pub fn source_to_output(t: f64, kept: &[(f64, f64)]) -> Option<f64> {
+    let mut acc = 0.0;
+    for &(a, b) in kept {
+        if t >= a && t <= b {
+            return Some(acc + (t - a));
+        }
+        acc += b - a;
+    }
+    None
+}
+
+pub fn in_cut(t: f64, cuts: &[(f64, f64)]) -> bool {
+    cuts.iter().any(|&(a, b)| t >= a && t < b)
+}
+
 /// Hình chữ nhật pixel của một media overlay trên canvas xuất.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MediaOverlayRect {
@@ -283,6 +378,26 @@ pub struct ExportOptions {
     pub cursor_hide_idle: bool,
     pub text_overlays: Vec<TextOverlay>,
     pub media_overlays: Vec<MediaOverlay>,
+    /// Đoạn xóa ripple (thời gian nguồn).
+    pub cut_ranges: Vec<CutRange>,
+    pub blur_regions: Vec<BlurRegion>,
+    /// Hiện tổ hợp phím tắt (keycap) từ sự kiện kind="key".
+    pub keystrokes_enabled: bool,
+    pub keystroke_size: f64,
+    /// Độ phân giải xuất: "720" | "1080" | "1440" | "source" (giữ nguồn, trần 2560).
+    pub resolution: String,
+    /// CRF tùy chỉnh khi compression == "custom" (14..34, thấp = nét hơn).
+    pub crf_custom: Option<u32>,
+    /// Ảnh nền tự chọn từ máy (rỗng = dùng gradient/màu `bg`).
+    pub bg_image_path: String,
+    pub shadow_enabled: bool,
+    /// Cường độ bóng đổ khung màn hình 0..1.
+    pub shadow_strength: f64,
+    /// Preset encoder x264 (rỗng = theo mức nén).
+    pub encoder_preset: String,
+    /// "crf" | "bitrate"
+    pub rate_mode: String,
+    pub bitrate_mbps: f64,
 }
 
 impl Default for ExportOptions {
@@ -307,6 +422,18 @@ impl Default for ExportOptions {
             cursor_hide_idle: false,
             text_overlays: Vec::new(),
             media_overlays: Vec::new(),
+            cut_ranges: Vec::new(),
+            blur_regions: Vec::new(),
+            keystrokes_enabled: true,
+            keystroke_size: 30.0,
+            resolution: "source".into(),
+            crf_custom: None,
+            bg_image_path: String::new(),
+            shadow_enabled: true,
+            shadow_strength: 0.52,
+            encoder_preset: String::new(),
+            rate_mode: "crf".into(),
+            bitrate_mbps: 12.0,
         }
     }
 }
@@ -894,6 +1021,7 @@ fn build_background_rgb(
     ih: usize,
     radius: f64,
     stops: &[(f64, [u8; 3])],
+    shadow_strength: f64,
 ) -> Vec<u8> {
     let mut buf = vec![0u8; cw * ch * 3];
     let cx = pad_x as f64 + iw as f64 * 0.5;
@@ -917,7 +1045,7 @@ fn build_background_rgb(
             let dist = (dx * dx + dy * dy).sqrt() - radius;
             if dist < spread {
                 let s = (1.0 - dist.max(0.0) / spread).clamp(0.0, 1.0);
-                let dark = s * s * 0.52;
+                let dark = s * s * shadow_strength.clamp(0.0, 1.0);
                 let keep = 1.0 - dark;
                 r = (r as f64 * keep) as u8;
                 g = (g as f64 * keep) as u8;
@@ -930,6 +1058,75 @@ fn build_background_rgb(
         }
     }
     buf
+}
+
+/// Giải mã ảnh nền phủ kín canvas (cover-crop giữa) thành RGB24.
+fn decode_bg_image(
+    ffmpeg: &Path,
+    path: &str,
+    canvas_w: usize,
+    canvas_h: usize,
+) -> Result<Vec<u8>, String> {
+    if !Path::new(path).exists() {
+        return Err(format!("Không thấy file ảnh nền: {path}"));
+    }
+    let vf = format!(
+        "scale={canvas_w}:{canvas_h}:force_original_aspect_ratio=increase,crop={canvas_w}:{canvas_h},format=rgb24"
+    );
+    let output = Command::new(ffmpeg)
+        .args([
+            "-hide_banner", "-loglevel", "error", "-i", path,
+            "-frames:v", "1", "-vf", &vf,
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("Không đọc được ảnh nền {path}: {e}"))?;
+    if !output.status.success() || output.stdout.len() != canvas_w * canvas_h * 3 {
+        return Err(format!(
+            "Không đọc được ảnh nền {path}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(output.stdout)
+}
+
+/// Áp bóng đổ mềm quanh khung màn hình lên nền có sẵn (ảnh nền tự chọn).
+#[allow(clippy::too_many_arguments)]
+fn apply_screen_shadow(
+    buf: &mut [u8],
+    cw: usize,
+    ch: usize,
+    pad_x: usize,
+    pad_y: usize,
+    iw: usize,
+    ih: usize,
+    radius: f64,
+    shadow_strength: f64,
+) {
+    if shadow_strength <= 0.001 {
+        return;
+    }
+    let cx = pad_x as f64 + iw as f64 * 0.5;
+    let cy_sh = pad_y as f64 + ih as f64 * 0.5 + 14.0;
+    let half_w = (iw as f64 * 0.5 - radius).max(0.0);
+    let half_h = (ih as f64 * 0.5 - radius).max(0.0);
+    let spread = 48.0 * (cw as f64 / 1280.0).max(0.5);
+    for y in 0..ch {
+        let dy = ((y as f64 - cy_sh).abs() - half_h).max(0.0);
+        for x in 0..cw {
+            let dx = ((x as f64 - cx).abs() - half_w).max(0.0);
+            let dist = (dx * dx + dy * dy).sqrt() - radius;
+            if dist < spread {
+                let t = (1.0 - dist.max(0.0) / spread).clamp(0.0, 1.0);
+                let keep = 1.0 - t * t * shadow_strength.clamp(0.0, 1.0);
+                let idx = (y * cw + x) * 3;
+                for c in 0..3 {
+                    buf[idx + c] = (buf[idx + c] as f64 * keep) as u8;
+                }
+            }
+        }
+    }
 }
 
 /// Dựng mặt nạ bo góc anti-aliased (`0..=255`) cho khung màn hình `iw x ih`.
@@ -1452,15 +1649,49 @@ pub fn compute_layout(
     padding_pct: f64,
     aspect_ratio: AspectRatio,
     format: ExportFormat,
+    resolution: &str,
 ) -> (usize, usize, usize, usize, usize, usize) {
     let is_gif = format == ExportFormat::Gif;
     let pad_ratio = padding_pct.clamp(0.0, 12.0) / 100.0;
     let src_ar = (src_w as f64) / (src_h.max(1) as f64);
+    // Cạnh đích theo lựa chọn độ phân giải; GIF kẹp 720 cho nhẹ.
+    // "source" = giữ nguyên độ phân giải nguồn, trần cạnh dài 2560.
+    let target: f64 = match resolution {
+        "720" => 720.0,
+        "1440" => 1440.0,
+        "source" => 0.0,
+        _ => 1080.0,
+    };
+    let target = if is_gif { target.min(720.0) } else { target };
 
     match aspect_ratio {
         AspectRatio::Original => {
-            let max_w = if is_gif { 720 } else { 1280 };
-            let inner_w = (src_w.min(max_w) & !1).max(320) as usize;
+            // inner = vùng màn hình; canvas = inner + padding hai phía.
+            // Độ phân giải cố định là kích thước CANVAS đích (720p/1080p/1440p
+            // theo cạnh ngắn), không upscale quá nguồn. "source": inner đúng
+            // độ phân giải nguồn (trần 2560 cạnh dài), canvas cộng thêm padding.
+            let (inner_w_f, _inner_h_f) = if target <= 0.0 {
+                let cap = 2560.0 / (src_w.max(src_h) as f64);
+                let scale = cap.min(1.0);
+                (src_w as f64 * scale, src_h as f64 * scale)
+            } else {
+                // Canvas đích: cạnh ngắn = target, cạnh dài theo tỉ lệ nguồn,
+                // nhưng không vượt quá canvas nguồn+padding (tránh upscale mờ).
+                let (tw, th) = if src_ar >= 1.0 {
+                    (target * src_ar, target)
+                } else {
+                    (target, target / src_ar)
+                };
+                let max_cw = src_w as f64 * (1.0 + 2.0 * pad_ratio);
+                let max_ch = src_h as f64 * (1.0 + 2.0 * pad_ratio);
+                let fit = (max_cw / tw).min(max_ch / th).min(1.0);
+                let (cw, ch) = (tw * fit, th * fit);
+                (
+                    cw / (1.0 + 2.0 * pad_ratio),
+                    ch / (1.0 + 2.0 * pad_ratio),
+                )
+            };
+            let inner_w = (((inner_w_f.round() as u32) & !1).max(320)) as usize;
             let inner_h = ((((inner_w as f64) / src_ar).round() as u32) & !1).max(180) as usize;
             let pad_x = if pad_ratio > 0.001 {
                 (((inner_w as f64) * pad_ratio).round() as usize & !1).max(if is_gif { 8 } else { 12 })
@@ -1477,14 +1708,11 @@ pub fn compute_layout(
             (canvas_w, canvas_h, pad_x, pad_y, inner_w, inner_h)
         }
         AspectRatio::Ratio16x9 | AspectRatio::Ratio9x16 | AspectRatio::Ratio1x1 => {
-            let (canvas_w, canvas_h): (usize, usize) = match (aspect_ratio, is_gif) {
-                (AspectRatio::Ratio16x9, false) => (1280, 720),
-                (AspectRatio::Ratio16x9, true) => (768, 432),
-                (AspectRatio::Ratio9x16, false) => (720, 1280),
-                (AspectRatio::Ratio9x16, true) => (432, 768),
-                (AspectRatio::Ratio1x1, false) => (1080, 1080),
-                (AspectRatio::Ratio1x1, true) => (640, 640),
-                _ => unreachable!(),
+            let t = if target <= 0.0 { 1080.0 } else { target };
+            let (canvas_w, canvas_h): (usize, usize) = match aspect_ratio {
+                AspectRatio::Ratio16x9 => ((t * 16.0 / 9.0).round() as usize & !1, t as usize),
+                AspectRatio::Ratio9x16 => (t as usize, (t * 16.0 / 9.0).round() as usize & !1),
+                _ => (t as usize, t as usize),
             };
             let margin_x = ((canvas_w as f64) * pad_ratio).round() as usize;
             let margin_y = ((canvas_h as f64) * pad_ratio).round() as usize;
@@ -1725,6 +1953,8 @@ struct MediaOverlayRuntime {
     frame: Option<Vec<u8>>,
     started: bool,
     eof: bool,
+    /// Mốc timeline nguồn của lần lấy frame gần nhất (phát hiện nhảy qua đoạn cắt).
+    last_fetch_t: Option<f64>,
 }
 
 impl MediaOverlayRuntime {
@@ -1846,6 +2076,7 @@ fn prepare_media_overlays(
             frame: None,
             started: false,
             eof: false,
+            last_fetch_t: None,
         });
     }
     Ok(out)
@@ -1951,6 +2182,17 @@ fn media_overlay_fetch_frame(
     if !rt.started {
         spawn_media_video_decoder(rt, ffmpeg, t, export_fps)?;
     }
+    // Nhảy qua đoạn cắt: video chèn cũng ripple — bỏ qua số frame tương ứng
+    // để hình chèn khớp mốc timeline nguồn mới thay vì chậm lại sau đoạn cắt.
+    let mut skip_frames: u64 = 0;
+    if let Some(prev_t) = rt.last_fetch_t {
+        let jump = t - prev_t;
+        let step = 1.0 / export_fps.max(1) as f64;
+        if jump > step * 1.5 {
+            skip_frames = ((jump / step).round() as u64).saturating_sub(1);
+        }
+    }
+    rt.last_fetch_t = Some(t);
     let rx = match rt.rx.as_ref() {
         Some(rx) => rx,
         None => return Ok(false),
@@ -1958,6 +2200,10 @@ fn media_overlay_fetch_frame(
     loop {
         match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(Ok(buf)) => {
+                if skip_frames > 0 {
+                    skip_frames -= 1;
+                    continue;
+                }
                 rt.frame = Some(buf);
                 return Ok(true);
             }
@@ -2112,6 +2358,131 @@ fn probe_has_audio(ffmpeg: &Path, input_path: &str) -> bool {
     }
 }
 
+/// Vẽ vùng mờ lên frame đã composite: vùng ở tọa độ màn hình nguồn, đổi qua
+/// camera (scale + tâm hiệu dụng) sang pixel canvas rồi blur/pixelate tại chỗ,
+/// kẹp trong khung màn hình (pad..pad+inner) để không lem ra nền.
+#[allow(clippy::too_many_arguments)]
+fn draw_blur_region(
+    out: &mut [u8],
+    canvas_w: usize,
+    canvas_h: usize,
+    pad_x: usize,
+    pad_y: usize,
+    inner_w: usize,
+    inner_h: usize,
+    cam: &CameraState,
+    region: &BlurRegion,
+) {
+    let fx0 = 0.5 + (region.x - cam.cx_eff) * cam.scale;
+    let fy0 = 0.5 + (region.y - cam.cy_eff) * cam.scale;
+    let fx1 = 0.5 + (region.x + region.w - cam.cx_eff) * cam.scale;
+    let fy1 = 0.5 + (region.y + region.h - cam.cy_eff) * cam.scale;
+    let x0 = ((pad_x as f64 + fx0 * inner_w as f64).floor() as i64).clamp(pad_x as i64, (pad_x + inner_w) as i64) as usize;
+    let y0 = ((pad_y as f64 + fy0 * inner_h as f64).floor() as i64).clamp(pad_y as i64, (pad_y + inner_h) as i64) as usize;
+    let x1 = ((pad_x as f64 + fx1 * inner_w as f64).ceil() as i64).clamp(pad_x as i64, (pad_x + inner_w) as i64) as usize;
+    let y1 = ((pad_y as f64 + fy1 * inner_h as f64).ceil() as i64).clamp(pad_y as i64, (pad_y + inner_h) as i64) as usize;
+    if x1 <= x0 || y1 <= y0 || x1 > canvas_w || y1 > canvas_h {
+        return;
+    }
+    let (rw, rh) = (x1 - x0, y1 - y0);
+    let strength = region.strength.clamp(1.0, 40.0) * (canvas_w as f64 / 1280.0).max(0.35);
+    // Sao chép vùng ra buffer riêng để blur không tự lem theo chiều quét.
+    let mut src = vec![0u8; rw * rh * 3];
+    for y in 0..rh {
+        let srow = ((y0 + y) * canvas_w + x0) * 3;
+        src[y * rw * 3..(y + 1) * rw * 3].copy_from_slice(&out[srow..srow + rw * 3]);
+    }
+    if region.mode == "pixelate" {
+        let block = (strength.round() as usize).clamp(2, 64);
+        for by in (0..rh).step_by(block) {
+            for bx in (0..rw).step_by(block) {
+                let bw = block.min(rw - bx);
+                let bh = block.min(rh - by);
+                let mut sum = [0u64; 3];
+                for y in by..by + bh {
+                    for x in bx..bx + bw {
+                        let i = (y * rw + x) * 3;
+                        for c in 0..3 { sum[c] += src[i + c] as u64; }
+                    }
+                }
+                let n = (bw * bh) as u64;
+                let avg = [(sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8];
+                for y in by..by + bh {
+                    let drow = ((y0 + y) * canvas_w + x0 + bx) * 3;
+                    for x in 0..bw {
+                        out[drow + x * 3..drow + x * 3 + 3].copy_from_slice(&avg);
+                    }
+                }
+            }
+        }
+        return;
+    }
+    // Box blur tách trục (ngang rồi dọc), bán kính = strength.
+    let r = (strength.round() as i64).clamp(1, 48);
+    let mut tmp = vec![0u8; rw * rh * 3];
+    for y in 0..rh {
+        for x in 0..rw {
+            let mut sum = [0u64; 3];
+            let mut n = 0u64;
+            for dx in -r..=r {
+                let sx = (x as i64 + dx).clamp(0, rw as i64 - 1) as usize;
+                let i = (y * rw + sx) * 3;
+                for c in 0..3 { sum[c] += src[i + c] as u64; }
+                n += 1;
+            }
+            let d = (y * rw + x) * 3;
+            for c in 0..3 { tmp[d + c] = (sum[c] / n) as u8; }
+        }
+    }
+    for y in 0..rh {
+        for x in 0..rw {
+            let mut sum = [0u64; 3];
+            let mut n = 0u64;
+            for dy in -r..=r {
+                let sy = (y as i64 + dy).clamp(0, rh as i64 - 1) as usize;
+                let i = (sy * rw + x) * 3;
+                for c in 0..3 { sum[c] += tmp[i + c] as u64; }
+                n += 1;
+            }
+            let d = ((y0 + y) * canvas_w + x0 + x) * 3;
+            for c in 0..3 { out[d + c] = (sum[c] / n) as u8; }
+        }
+    }
+}
+
+/// Dựng các "chữ" keycap từ sự kiện phím tắt: hiện 1.4s, gộp lần lặp cùng
+/// tổ hợp trong cửa sổ. Tái dùng pipeline pill chữ nên preview/export khớp.
+fn keystroke_overlays(events: &[CursorEvent], size: f64) -> Vec<TextOverlay> {
+    let mut out: Vec<TextOverlay> = Vec::new();
+    for e in events.iter().filter(|e| e.kind == "key") {
+        let Some(label) = e.key.as_deref().filter(|k| !k.trim().is_empty()) else {
+            continue;
+        };
+        let t = e.t as f64 / 1000.0;
+        if let Some(last) = out.last_mut() {
+            if last.text == label && t <= last.end {
+                last.end = t + 1.4;
+                continue;
+            }
+        }
+        out.push(TextOverlay {
+            text: label.to_string(),
+            start: t,
+            end: t + 1.4,
+            x: 0.5,
+            y: 0.93,
+            size: size.clamp(16.0, 64.0),
+            color: "#ffffff".into(),
+            bg_enabled: true,
+            bg_color: "#111827".into(),
+            bg_radius: 0.35,
+            bold: true,
+            italic: false,
+        });
+    }
+    out
+}
+
 /// Kế hoạch trộn tiếng của một video overlay vào encoder (MP4).
 struct OverlayAudioPlan {
     path: String,
@@ -2128,10 +2499,8 @@ struct OverlayAudioPlan {
 fn plan_overlay_audio(
     ffmpeg: &Path,
     overlays: &[MediaOverlay],
-    trim_start: f64,
-    total_dur: f64,
+    kept: &[(f64, f64)],
 ) -> Vec<OverlayAudioPlan> {
-    let clip_end = trim_start + total_dur;
     let mut plans = Vec::new();
     for o in overlays {
         if !media_overlay_is_video(o)
@@ -2142,9 +2511,17 @@ fn plan_overlay_audio(
         {
             continue;
         }
-        let audible_start = o.start.max(trim_start);
-        let audible_end = o.end.min(clip_end);
-        if audible_end <= audible_start {
+        // Giao của cửa sổ hiện với từng đoạn còn giữ: mỗi giao là 1 kế hoạch
+        // riêng, delay đặt theo thời gian bản xuất (ripple nhất quán).
+        let mut hits: Vec<(f64, f64)> = Vec::new();
+        for &(a, b) in kept {
+            let s = o.start.max(a);
+            let e = o.end.min(b);
+            if e > s {
+                hits.push((s, e));
+            }
+        }
+        if hits.is_empty() {
             continue;
         }
         if !probe_has_audio(ffmpeg, &o.path) {
@@ -2154,14 +2531,18 @@ fn plan_overlay_audio(
             );
             continue;
         }
-        plans.push(OverlayAudioPlan {
-            path: o.path.clone(),
-            seek: o.trim_start.max(0.0) + (audible_start - o.start),
-            dur: audible_end - audible_start,
-            delay_ms: ((audible_start - trim_start) * 1000.0).round().max(0.0) as u64,
-            volume: o.volume.clamp(0.0, 2.0),
-            loop_: o.loop_,
-        });
+        for (s, e) in hits {
+            plans.push(OverlayAudioPlan {
+                path: o.path.clone(),
+                seek: o.trim_start.max(0.0) + (s - o.start),
+                dur: e - s,
+                delay_ms: (source_to_output(s, kept).unwrap_or(0.0) * 1000.0)
+                    .round()
+                    .max(0.0) as u64,
+                volume: o.volume.clamp(0.0, 2.0),
+                loop_: o.loop_,
+            });
+        }
     }
     plans
 }
@@ -2195,6 +2576,14 @@ pub fn run_export(
         }
     });
     let clip_dur: Option<f64> = trim_end.map(|te| (te - trim_start).max(0.15));
+    let trim_end_abs = trim_end.unwrap_or_else(|| probed_dur.max(trim_start + 0.15));
+    // Đoạn xóa ripple + đoạn còn giữ: mọi thứ (frame/click/chữ/media/tiếng)
+    // đánh giá theo thời gian nguồn của frame còn giữ nên dồn lại nhất quán.
+    let cuts_norm = normalize_cuts(&opts.cut_ranges, trim_start, trim_end_abs);
+    let kept = kept_segments(trim_start, trim_end_abs, &cuts_norm);
+    if kept.is_empty() {
+        return Err("Toàn bộ video đã bị cắt bỏ — khôi phục ít nhất một đoạn trước khi xuất.".into());
+    }
 
     let mut moves = events;
     moves.sort_by_key(|e| e.t);
@@ -2206,7 +2595,9 @@ pub fn run_export(
                 return true;
             }
             let ct = e.t as f64 / 1000.0;
-            ct >= trim_start - 0.001 && trim_end.map(|te| ct <= te + 0.001).unwrap_or(true)
+            ct >= trim_start - 0.001
+                && trim_end.map(|te| ct <= te + 0.001).unwrap_or(true)
+                && !in_cut(ct, &cuts_norm)
         })
         .cloned()
         .collect();
@@ -2234,14 +2625,20 @@ pub fn run_export(
     };
     let export_fps = if is_gif { export_fps.min(30) } else { export_fps };
     // Preset nén: light = nhẹ nhất, balanced = mặc định cân bằng, quality = nét nhất.
+    let crf_custom_str = opts
+        .crf_custom
+        .map(|v| v.clamp(14, 34).to_string())
+        .unwrap_or_else(|| "23".into());
     let (crf, x264_preset, gif_colors): (&str, &str, u32) = match opts.compression.as_str() {
         "light" => ("28", "superfast", 128),
-        "quality" => ("19", "medium", 256),
+        "quality" => ("17", "medium", 256),
+        "custom" => (crf_custom_str.as_str(), "veryfast", 192),
         _ => ("23", "veryfast", 192),
     };
-    let total_dur = clip_dur
+    let _total_dur = clip_dur
         .unwrap_or_else(|| (probed_dur - trim_start).max(0.15));
-    let total_frames = ((total_dur * export_fps as f64).ceil() as u64).max(1);
+    let total_dur_out: f64 = kept.iter().map(|(a, b)| b - a).sum::<f64>().max(0.15);
+    let total_frames = ((total_dur_out * export_fps as f64).ceil() as u64).max(1);
 
     let (canvas_w, canvas_h, pad_x, pad_y, inner_w, inner_h) = compute_layout(
         src_w,
@@ -2249,8 +2646,9 @@ pub fn run_export(
         opts.padding_pct,
         opts.aspect_ratio,
         opts.format,
+        &opts.resolution,
     );
-    let ui_scale = (inner_w as f64 / 1280.0).clamp(0.45, 1.0);
+    let ui_scale = (inner_w as f64 / 1280.0).clamp(0.45, 2.0);
     let radius = (opts.border_radius.clamp(0.0, 32.0) * ui_scale)
         .min((inner_w.min(inner_h) as f64) * 0.25);
 
@@ -2273,9 +2671,30 @@ pub fn run_export(
 
     // Dựng trước nền gradient + bóng đổ, mặt nạ bo góc, và sprite con trỏ 128x128 (chạy < 15ms).
     let stops = parse_css_gradient(&opts.bg);
-    let bg_rgb = build_background_rgb(
-        canvas_w, canvas_h, pad_x, pad_y, inner_w, inner_h, radius, &stops,
-    );
+    let shadow_strength = if opts.shadow_enabled {
+        opts.shadow_strength
+    } else {
+        0.0
+    };
+    let bg_rgb = if !opts.bg_image_path.trim().is_empty() {
+        // Ảnh nền tự chọn: scale/crop phủ kín canvas (như CSS background-size: cover),
+        // rồi áp bóng đổ khung màn hình lên trên cho khớp preview.
+        match decode_bg_image(ffmpeg, &opts.bg_image_path, canvas_w, canvas_h) {
+            Ok(mut buf) => {
+                apply_screen_shadow(
+                    &mut buf, canvas_w, canvas_h, pad_x, pad_y, inner_w, inner_h, radius,
+                    shadow_strength,
+                );
+                buf
+            }
+            Err(e) => return Err(e),
+        }
+    } else {
+        build_background_rgb(
+            canvas_w, canvas_h, pad_x, pad_y, inner_w, inner_h, radius, &stops,
+            shadow_strength,
+        )
+    };
     let mask = build_rounded_mask(inner_w, inner_h, radius);
     const CURSOR_SPRITE_SIZE: usize = 128;
     let cursor_sprite = if !moves.is_empty() {
@@ -2292,11 +2711,15 @@ pub fn run_export(
     let out_path = work_dir.join(format!("xuat-{out_stamp}.{ext}"));
 
     // Chữ chèn: render sẵn lớp trong suốt, compositor vẽ pill bo góc khớp preview.
+    let mut all_text_overlays = opts.text_overlays.clone();
+    if opts.keystrokes_enabled {
+        all_text_overlays.extend(keystroke_overlays(&moves, opts.keystroke_size));
+    }
     let text_pills = render_text_pills(
         ffmpeg,
         work_dir,
         out_stamp,
-        &opts.text_overlays,
+        &all_text_overlays,
         canvas_w,
         canvas_h,
     )?;
@@ -2309,9 +2732,9 @@ pub fn run_export(
     let overlay_audio = if is_gif {
         Vec::new()
     } else {
-        plan_overlay_audio(ffmpeg, &opts.media_overlays, trim_start, total_dur)
+        plan_overlay_audio(ffmpeg, &opts.media_overlays, &kept)
     };
-    let source_has_audio = !overlay_audio.is_empty() && probe_has_audio(ffmpeg, &input_path);
+    let source_has_audio = !is_gif && probe_has_audio(ffmpeg, &input_path);
 
     // 1. FFmpeg decoder: giải mã đoạn video (có trim chính xác theo frame) -> RGB24.
     let vf_dec = format!("fps={export_fps},scale={dec_w}:{dec_h}:flags=bilinear");
@@ -2362,6 +2785,33 @@ pub fn run_export(
         s
     });
 
+    // Preset encoder user chọn (Advanced) ghi đè mặc định theo mức nén.
+    let x264_preset = if ["superfast", "veryfast", "fast", "medium", "slow"]
+        .contains(&opts.encoder_preset.as_str())
+    {
+        opts.encoder_preset.as_str()
+    } else {
+        x264_preset
+    };
+    // Điều khiển bitrate: CRF (mặc định) hoặc bitrate đích; keyframe 2s; Rec.709.
+    let rate_args: Vec<String> = if opts.rate_mode == "bitrate" {
+        let mbps = opts.bitrate_mbps.clamp(1.0, 80.0);
+        vec![
+            "-b:v".into(), format!("{mbps:.2}M"),
+            "-maxrate".into(), format!("{:.2}M", mbps * 1.5),
+            "-bufsize".into(), format!("{:.2}M", mbps * 2.0),
+        ]
+    } else {
+        vec!["-crf".into(), crf.into()]
+    };
+    let keyframe_args: Vec<String> = vec![
+        "-g".into(), (export_fps * 2).to_string(),
+        "-keyint_min".into(), export_fps.to_string(),
+        "-color_primaries".into(), "bt709".into(),
+        "-color_trc".into(), "bt709".into(),
+        "-colorspace".into(), "bt709".into(),
+    ];
+
     // 2. FFmpeg encoder:
     // - MP4: H.264 + giữ âm thanh gốc đã cắt đồng bộ nếu có.
     // - GIF: palettegen + paletteuse chất lượng cao (sierra2_4a, diff_mode=rectangle).
@@ -2391,7 +2841,8 @@ pub fn run_export(
             "-loop".into(),
             "0".into(),
         ]);
-    } else {
+    } else if cuts_norm.is_empty() && overlay_audio.is_empty() {
+        // Đường đơn giản như trước: tiếng gốc cắt bằng -ss/-t ở input.
         if trim_start > 0.001 {
             enc_args.push("-ss".into());
             enc_args.push(format!("{trim_start:.4}"));
@@ -2401,85 +2852,115 @@ pub fn run_export(
             enc_args.push(format!("{d:.4}"));
         }
         enc_args.extend(["-i".into(), input_path.clone()]);
-        if overlay_audio.is_empty() {
-            enc_args.extend(["-vf".into(), "format=yuv420p".into()]);
-            enc_args.extend([
-                "-map".into(),
-                "0:v:0".into(),
-                "-map".into(),
-                "1:a?".into(),
-            ]);
-        } else {
-            // Thêm từng video chèn có tiếng làm input phụ (seek/delay khớp
-            // timeline xuất), trộn với tiếng gốc bằng amix. duration=longest
-            // + `-t` ở cuối chặn độ dài — vẫn KHÔNG dùng -shortest (bài học
-            // v0.2.3: audio ngắn hơn video làm encoder thoát sớm, treo xuất).
-            for plan in &overlay_audio {
-                if plan.loop_ {
-                    enc_args.push("-stream_loop".into());
-                    enc_args.push("-1".into());
-                }
-                if plan.seek > 0.001 {
-                    enc_args.push("-ss".into());
-                    enc_args.push(format!("{:.4}", plan.seek));
-                }
-                enc_args.push("-t".into());
-                enc_args.push(format!("{:.4}", plan.dur));
-                enc_args.push("-i".into());
-                enc_args.push(plan.path.clone());
+        enc_args.extend(["-vf".into(), "format=yuv420p".into()]);
+        enc_args.extend([
+            "-map".into(),
+            "0:v:0".into(),
+            "-map".into(),
+            "1:a?".into(),
+        ]);
+        enc_args.extend([
+            "-c:v".into(), "libx264".into(),
+            "-preset".into(), x264_preset.into(),
+        ]);
+        enc_args.extend(rate_args.clone());
+        enc_args.extend(keyframe_args.clone());
+        enc_args.extend([
+            "-threads".into(), "0".into(),
+            "-pix_fmt".into(), "yuv420p".into(),
+            "-c:a".into(), "aac".into(),
+            "-b:a".into(), "192k".into(),
+            "-movflags".into(), "+faststart".into(),
+            // KHÔNG dùng -shortest (bài học v0.2.3 treo 69%): chặn bằng -t.
+            "-t".into(), format!("{total_dur_out:.4}"),
+        ]);
+    } else {
+        // Có đoạn cắt ripple và/hoặc tiếng video chèn: tiếng gốc lấy theo
+        // từng đoạn còn giữ (atrim + concat), tiếng chèn delay theo thời
+        // gian bản xuất. Input gốc KHÔNG seek để atrim dùng giờ tuyệt đối.
+        // Vẫn KHÔNG -shortest; -t cuối chặn độ dài bản xuất.
+        enc_args.extend(["-i".into(), input_path.clone()]);
+        for plan in &overlay_audio {
+            if plan.loop_ {
+                enc_args.push("-stream_loop".into());
+                enc_args.push("-1".into());
             }
-            let mut parts: Vec<String> = vec!["[0:v]format=yuv420p[vout]".into()];
-            let mut labels: Vec<String> = Vec::new();
-            if source_has_audio {
-                parts.push("[1:a]anull[a0]".into());
-                labels.push("[a0]".into());
+            if plan.seek > 0.001 {
+                enc_args.push("-ss".into());
+                enc_args.push(format!("{:.4}", plan.seek));
             }
-            for (i, plan) in overlay_audio.iter().enumerate() {
-                let idx = i + 2;
+            enc_args.push("-t".into());
+            enc_args.push(format!("{:.4}", plan.dur));
+            enc_args.push("-i".into());
+            enc_args.push(plan.path.clone());
+        }
+        let mut parts: Vec<String> = vec!["[0:v]format=yuv420p[vout]".into()];
+        let mut labels: Vec<String> = Vec::new();
+        if source_has_audio {
+            if kept.len() == 1 {
                 parts.push(format!(
-                    "[{idx}:a]atrim=0:{:.4},asetpts=PTS-STARTPTS,volume={:.4},adelay={}:all=1[a{idx}]",
-                    plan.dur, plan.volume, plan.delay_ms
+                    "[1:a]atrim={:.4}:{:.4},asetpts=PTS-STARTPTS[amain]",
+                    kept[0].0, kept[0].1
                 ));
-                labels.push(format!("[a{idx}]"));
+            } else {
+                let split_labels: Vec<String> =
+                    (0..kept.len()).map(|i| format!("[s{i}]")).collect();
+                parts.push(format!("[1:a]asplit={}{}", kept.len(), split_labels.concat()));
+                let mut seg_labels = String::new();
+                for (i, (a, b)) in kept.iter().enumerate() {
+                    parts.push(format!(
+                        "[s{i}]atrim={a:.4}:{b:.4},asetpts=PTS-STARTPTS[seg{i}]"
+                    ));
+                    seg_labels.push_str(&format!("[seg{i}]"));
+                }
+                parts.push(format!(
+                    "{seg_labels}concat=n={}:v=0:a=1[amain]",
+                    kept.len()
+                ));
             }
+            labels.push("[amain]".into());
+        }
+        for (i, plan) in overlay_audio.iter().enumerate() {
+            let idx = i + 2;
+            parts.push(format!(
+                "[{idx}:a]atrim=0:{:.4},asetpts=PTS-STARTPTS,volume={:.4},adelay={}:all=1[a{idx}]",
+                plan.dur, plan.volume, plan.delay_ms
+            ));
+            labels.push(format!("[a{idx}]"));
+        }
+        let has_audio_out = !labels.is_empty();
+        if labels.len() == 1 {
+            parts.push(format!("{}anull[aout]", labels[0]));
+        } else if labels.len() > 1 {
             parts.push(format!(
                 "{}amix=inputs={}:duration=longest:normalize=0[aout]",
                 labels.concat(),
                 labels.len()
             ));
-            enc_args.extend([
-                "-filter_complex".into(),
-                parts.join(";"),
-                "-map".into(),
-                "[vout]".into(),
-                "-map".into(),
-                "[aout]".into(),
-            ]);
+        }
+        enc_args.extend(["-filter_complex".into(), parts.join(";")]);
+        enc_args.extend(["-map".into(), "[vout]".into()]);
+        if has_audio_out {
+            enc_args.extend(["-map".into(), "[aout]".into()]);
         }
         enc_args.extend([
-            "-c:v".into(),
-            "libx264".into(),
-            "-preset".into(),
-            x264_preset.into(),
-            "-crf".into(),
-            crf.into(),
-            "-threads".into(),
-            "0".into(),
-            "-pix_fmt".into(),
-            "yuv420p".into(),
-            "-c:a".into(),
-            "aac".into(),
-            "-b:a".into(),
-            "192k".into(),
-            "-movflags".into(),
-            "+faststart".into(),
-            // KHÔNG dùng -shortest: audio ngắn hơn video khiến encoder thoát sớm
-            // giữa chừng -> vỡ pipe -> treo xuất. Chặn độ dài bằng -t thay thế.
-            "-t".into(),
-            format!("{total_dur:.4}"),
+            "-c:v".into(), "libx264".into(),
+            "-preset".into(), x264_preset.into(),
+        ]);
+        enc_args.extend(rate_args.clone());
+        enc_args.extend(keyframe_args.clone());
+        enc_args.extend([
+            "-threads".into(), "0".into(),
+            "-pix_fmt".into(), "yuv420p".into(),
+        ]);
+        if has_audio_out {
+            enc_args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
+        }
+        enc_args.extend([
+            "-movflags".into(), "+faststart".into(),
+            "-t".into(), format!("{total_dur_out:.4}"),
         ]);
     }
-
     let mut encoder = Command::new(ffmpeg)
         .args(&enc_args)
         .arg(&out_path)
@@ -2556,7 +3037,8 @@ pub fn run_export(
         }
     });
 
-    let mut frame_idx: u64 = 0;
+    let mut frame_idx: u64 = 0; // frame bản xuất
+    let mut src_frame_idx: u64 = 0; // frame nguồn (gồm đoạn cắt)
     let mut read_err: Option<String> = None;
     let mut abort: Option<String> = None;
     let mut last_progress = Instant::now();
@@ -2593,6 +3075,15 @@ pub fn run_export(
             }
         };
 
+        // Frame trong đoạn cắt ripple: bỏ qua, không composite/encode.
+        // Mọi hiệu ứng đánh giá theo t nguồn nên tự dồn lại nhất quán.
+        let t = trim_start + (src_frame_idx as f64) / (export_fps as f64);
+        src_frame_idx += 1;
+        if in_cut(t, &cuts_norm) {
+            last_progress = Instant::now();
+            continue;
+        }
+
         // Chờ buffer trống từ writer; writer chết -> kênh ngắt -> báo lỗi ngay.
         let mut out_buf = loop {
             match rx_free.recv_timeout(Duration::from_millis(250)) {
@@ -2620,7 +3111,6 @@ pub fn run_export(
             }
         };
 
-        let t = trim_start + (frame_idx as f64) / (export_fps as f64);
         let cam = camera_at(&clusters, t, &cam_cfg);
 
         // 1. Sub-pixel bilinear zoom/pan + nền gradient + bóng đổ + mặt nạ bo góc.
@@ -2639,6 +3129,16 @@ pub fn run_export(
             &cam,
             n_threads,
         );
+
+        // 1b. Vùng mờ dữ liệu nhạy cảm (screen space, bám camera).
+        for region in &opts.blur_regions {
+            if region.end > region.start && t >= region.start && t <= region.end {
+                draw_blur_region(
+                    &mut out_buf, canvas_w, canvas_h, pad_x, pad_y, inner_w, inner_h,
+                    &cam, region,
+                );
+            }
+        }
 
         // 2. Vòng tròn ripple cho tất cả cú click đang kích hoạt (dt >= 0).
         if opts.highlight > 0 {
@@ -2860,6 +3360,70 @@ fn read_exact_or_eof<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<bool, String>
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod ripple_blur_key_tests {
+    use super::*;
+
+    #[test]
+    fn cuts_normalize_kept_and_map() {
+        let cuts = vec![
+            CutRange { id: 1, start: 4.0, end: 7.0 },
+            CutRange { id: 2, start: 6.5, end: 8.0 },
+            CutRange { id: 3, start: 20.0, end: 21.0 },
+        ];
+        let norm = normalize_cuts(&cuts, 0.0, 12.0);
+        assert_eq!(norm, vec![(4.0, 8.0)]);
+        let kept = kept_segments(0.0, 12.0, &norm);
+        assert_eq!(kept, vec![(0.0, 4.0), (8.0, 12.0)]);
+        assert_eq!(source_to_output(2.0, &kept), Some(2.0));
+        assert_eq!(source_to_output(6.0, &kept), None);
+        assert_eq!(source_to_output(10.0, &kept), Some(6.0));
+        assert!(in_cut(5.0, &norm));
+        assert!(!in_cut(8.0, &norm));
+    }
+
+    #[test]
+    fn blur_pixelate_averages_checkerboard() {
+        // Bàn cờ đen/trắng 64x64, pixelate block lớn -> xám đều.
+        let (w, h) = (64usize, 64usize);
+        let mut out = vec![0u8; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let v = if (x + y) % 2 == 0 { 255 } else { 0 };
+                let i = (y * w + x) * 3;
+                out[i] = v;
+                out[i + 1] = v;
+                out[i + 2] = v;
+            }
+        }
+        let cam = CameraState {
+            k: 0.0, scale: 1.0, cx_eff: 0.5, cy_eff: 0.5,
+            left: 0.0, top: 0.0, view_w: 1.0,
+        };
+        let region = BlurRegion {
+            id: 1, start: 0.0, end: 1.0, x: 0.0, y: 0.0, w: 1.0, h: 1.0,
+            strength: 32.0, mode: "pixelate".into(),
+        };
+        draw_blur_region(&mut out, w, h, 0, 0, w, h, &cam, &region);
+        let mid = out[(32 * w + 32) * 3];
+        assert!((100..=155).contains(&mid), "pixelate phải ra xám, got {mid}");
+    }
+
+    #[test]
+    fn keystroke_overlays_merge_repeats() {
+        let mk = |t: u64, key: &str| CursorEvent {
+            t, x: 0.5, y: 0.5, kind: "key".into(), key: Some(key.into()),
+        };
+        let overlays = keystroke_overlays(
+            &[mk(1000, "Ctrl+S"), mk(1800, "Ctrl+S"), mk(5000, "Ctrl+Z")],
+            30.0,
+        );
+        assert_eq!(overlays.len(), 2);
+        assert_eq!(overlays[0].text, "Ctrl+S");
+        assert!((overlays[0].end - 3.2).abs() < 1e-9);
+    }
 }
 
 #[cfg(test)]
