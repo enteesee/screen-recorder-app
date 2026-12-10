@@ -10,7 +10,7 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1073,7 +1073,7 @@ fn decode_bg_image(
     let vf = format!(
         "scale={canvas_w}:{canvas_h}:force_original_aspect_ratio=increase,crop={canvas_w}:{canvas_h},format=rgb24"
     );
-    let output = Command::new(ffmpeg)
+    let output = crate::hidden_command(ffmpeg)
         .args([
             "-hide_banner", "-loglevel", "error", "-i", path,
             "-frames:v", "1", "-vf", &vf,
@@ -1449,7 +1449,7 @@ fn draw_cursor_subpixel(
 
 /// Đọc nhanh `(width, height, duration_secs, avg_fps, tbr)` từ stderr của `ffmpeg -i`.
 fn probe_video(ffmpeg: &Path, input_path: &str) -> (u32, u32, f64, f64, f64) {
-    let out = Command::new(ffmpeg)
+    let out = crate::hidden_command(ffmpeg)
         .args(["-hide_banner", "-i", input_path])
         .output();
     let mut w = 1280u32;
@@ -1816,7 +1816,7 @@ fn render_text_pills(
             g = g as u32,
             b = b as u32
         );
-        let output = Command::new(ffmpeg)
+        let output = crate::hidden_command(ffmpeg)
             .args([
                 "-hide_banner",
                 "-loglevel",
@@ -2034,7 +2034,7 @@ fn prepare_media_overlays(
         } else {
             // Ảnh (kể cả GIF/WebP động: lấy frame đầu) -> RGBA đúng cỡ đích.
             let vf = format!("scale={}:{}:flags=bilinear,format=rgba", rect.w, rect.h);
-            let output = Command::new(ffmpeg)
+            let output = crate::hidden_command(ffmpeg)
                 .args([
                     "-hide_banner",
                     "-loglevel",
@@ -2121,7 +2121,7 @@ fn spawn_media_video_decoder(
         "rgba".into(),
         "pipe:1".into(),
     ]);
-    let mut child = Command::new(ffmpeg)
+    let mut child = crate::hidden_command(ffmpeg)
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -2347,7 +2347,7 @@ fn draw_media_overlay(out: &mut [u8], canvas_w: usize, canvas_h: usize, rt: &Med
 
 /// File có stream audio không (đọc stderr `ffmpeg -i` như `probe_video`).
 fn probe_has_audio(ffmpeg: &Path, input_path: &str) -> bool {
-    match Command::new(ffmpeg)
+    match crate::hidden_command(ffmpeg)
         .args(["-hide_banner", "-i", input_path])
         .output()
     {
@@ -2764,7 +2764,7 @@ pub fn run_export(
         "pipe:1".into(),
     ]);
 
-    let mut decoder = Command::new(ffmpeg)
+    let mut decoder = crate::hidden_command(ffmpeg)
         .args(&dec_args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -2961,7 +2961,7 @@ pub fn run_export(
             "-t".into(), format!("{total_dur_out:.4}"),
         ]);
     }
-    let mut encoder = Command::new(ffmpeg)
+    let mut encoder = crate::hidden_command(ffmpeg)
         .args(&enc_args)
         .arg(&out_path)
         .stdin(Stdio::piped())

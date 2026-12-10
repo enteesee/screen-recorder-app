@@ -13,6 +13,22 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{Emitter, Manager};
 
+/// Tạo Command ẩn cửa sổ console trên Windows (CREATE_NO_WINDOW).
+/// App GUI không có console nên mỗi lần spawn chương trình console
+/// (ffmpeg/where/helper) Windows sẽ nháy một cửa sổ đen nếu thiếu cờ này.
+/// Mọi spawn tiến trình con trong app PHẢI đi qua helper này.
+pub(crate) fn hidden_command<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(program);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct CursorEvent {
     pub t: u64, // mili-giây từ lúc bắt đầu quay
@@ -144,14 +160,8 @@ fn ffmpeg_path() -> Option<PathBuf> {
     }
     // Trong PATH hệ thống
     let probe = if cfg!(windows) { "where" } else { "which" };
-    let mut cmd = Command::new(probe);
+    let mut cmd = hidden_command(probe);
     cmd.arg("ffmpeg");
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
     if let Ok(out) = cmd.output() {
         if out.status.success() {
             let s = String::from_utf8_lossy(&out.stdout).trim().lines().next().unwrap_or("").to_string();
@@ -420,7 +430,7 @@ fn start_recording(
         ];
         let helper = candidates.iter().find(|c| c.exists()).cloned()
             .ok_or("Chưa có helper quay ScreenCaptureKit (sck-record)")?;
-        let mut cmd = Command::new(&helper);
+        let mut cmd = hidden_command(&helper);
         cmd.arg(&video_path).arg(mon_index.to_string());
         if let Some(r) = roi_frac {
             cmd.args([
@@ -577,9 +587,9 @@ fn stop_recording() -> Result<RecordResult, String> {
 fn open_recordings_folder() -> Result<String, String> {
     let dir = work_dir();
     #[cfg(target_os = "macos")]
-    Command::new("open").arg(&dir).spawn().map_err(|e| e.to_string())?;
+    hidden_command("open").arg(&dir).spawn().map_err(|e| e.to_string())?;
     #[cfg(target_os = "windows")]
-    Command::new("explorer").arg(&dir).spawn().map_err(|e| e.to_string())?;
+    hidden_command("explorer").arg(&dir).spawn().map_err(|e| e.to_string())?;
     Ok(dir.to_string_lossy().to_string())
 }
 
@@ -587,7 +597,7 @@ fn open_recordings_folder() -> Result<String, String> {
 fn create_sample_video() -> Result<String, String> {
     let ffmpeg = ffmpeg_path().ok_or("Chưa có FFmpeg trên máy")?;
     let out = work_dir().join("video-mau.mp4");
-    let status = Command::new(&ffmpeg)
+    let status = hidden_command(&ffmpeg)
         .args([
             "-y", "-hide_banner", "-f", "lavfi",
             "-i", "testsrc2=size=1280x720:rate=30:duration=14",
