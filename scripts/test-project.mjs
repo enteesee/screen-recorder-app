@@ -1,25 +1,15 @@
 // Round-trip test: serialize -> parse -> mọi trường editor phải khớp nguyên vẹn.
 // Chạy: node scripts/test-project.mjs (tự biên dịch src/project.ts bằng esbuild có sẵn)
-import { execFileSync } from "node:child_process";
 import fs, { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import assert from "node:assert";
+import { buildSync } from "esbuild";
 
 const out = join(mkdtempSync(join(tmpdir(), "ssrproj-")), "project.mjs");
-execFileSync("node_modules/.bin/esbuild", [
-  "src/project.ts",
-  "--bundle",
-  "--format=esm",
-  `--outfile=${out}`,
-]);
+buildSync({ entryPoints: ["src/project.ts"], bundle: true, format: "esm", outfile: out });
 const outTl = join(mkdtempSync(join(tmpdir(), "ssrtl-")), "timelineOps.mjs");
-execFileSync("node_modules/.bin/esbuild", [
-  "src/timelineOps.ts",
-  "--bundle",
-  "--format=esm",
-  `--outfile=${outTl}`,
-]);
+buildSync({ entryPoints: ["src/timelineOps.ts"], bundle: true, format: "esm", outfile: outTl });
 const { pasteAttributesToTarget, cloneTimedItem, computeDraggedSpan, snapTime, defaultSelectedAttributeGroups, ATTRIBUTE_GROUPS } = await import(outTl);
 const { parseProject, serializeProject, canonicalProject, normalizeProject, keptSegments, outputDuration, sourceToOutput, sourceToOutputClamped, outputToSource, cutAt, normalizeSpeedSegments, effectiveSpeedAt, clampSpeed, parseCoordPercent, formatCoordPercent, updateEventPosition, isHighlightRegionActive, activeHighlightRegions, highlightFadeAlpha, highlightPreviewTime, screenCoordsFromStagePoint, isBlurRegionActive, activeBlurRegions, freezeSceneTimeClamped, filterPointerEvents, activeKeycapAt, safeCssUrl, COLOR_PRESETS, DEFAULT_COLOR_GRADE, computeColorMatrix, colorMatrixToSvgValues, applyColorMatrixRgb, gradeFromPreset, patchColorGrade, detectColorPreset, normalizeColorSegments, effectiveColorAt, isColorRegionActive, activeColorRegions } = await import(out);
 
