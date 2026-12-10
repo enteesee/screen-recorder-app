@@ -11,6 +11,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tauri::Emitter;
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct CursorEvent {
@@ -28,6 +29,28 @@ pub struct PlatformInfo {
     pub screen_h: u32,
     pub ffmpeg: bool,
     pub backend: String,
+}
+
+#[derive(Serialize, Clone)]
+pub struct MonitorInfo {
+    pub index: usize,
+    pub name: String,
+    /// Tọa độ/kích thước logic (đã chia scale) khớp hệ tọa độ chuột.
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub scale: f64,
+    pub primary: bool,
+}
+
+/// Vùng quay ROI theo tỉ lệ 0..1 của màn hình đã chọn.
+#[derive(Deserialize, Clone, Copy)]
+pub struct RoiRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
 }
 
 #[derive(Serialize)]
@@ -52,6 +75,8 @@ struct Recording {
     started: Instant,
     video_path: PathBuf,
     screen: (f64, f64),
+    monitor_index: usize,
+    roi: Option<RoiRect>,
 }
 
 static RECORDING: Mutex<Option<Recording>> = Mutex::new(None);
@@ -209,6 +234,44 @@ fn screen_size() -> (u32, u32) {
     (1920, 1080)
 }
 
+fn monitors_of(app: &tauri::AppHandle) -> Vec<MonitorInfo> {
+    let primary_pos = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| (m.position().x, m.position().y));
+    match app.available_monitors() {
+        Ok(list) => list
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let scale = m.scale_factor().max(0.5);
+                MonitorInfo {
+                    index: i,
+                    name: m
+                        .name()
+                        .cloned()
+                        .unwrap_or_else(|| format!("Màn hình {}", i + 1)),
+                    x: m.position().x as f64 / scale,
+                    y: m.position().y as f64 / scale,
+                    width: m.size().width as f64 / scale,
+                    height: m.size().height as f64 / scale,
+                    scale,
+                    primary: primary_pos
+                        .map(|pp| pp == (m.position().x, m.position().y))
+                        .unwrap_or(i == 0),
+                }
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+#[tauri::command]
+fn list_monitors(app: tauri::AppHandle) -> Vec<MonitorInfo> {
+    monitors_of(&app)
+}
+
 #[tauri::command]
 fn platform_info() -> PlatformInfo {
     let (w, h) = screen_size();
@@ -231,6 +294,7 @@ fn spawn_cursor_logger(
     stop_flag: Arc<AtomicBool>,
     events: Arc<Mutex<Vec<CursorEvent>>>,
     started: Instant,
+    origin: (f64, f64),
     screen: (f64, f64),
 ) {
     std::thread::spawn(move || {
@@ -240,9 +304,13 @@ fn spawn_cursor_logger(
         while !stop_flag.load(Ordering::Relaxed) {
             if let Some((px, py, down)) = mouse_state() {
                 let t = started.elapsed().as_millis() as u64;
-                let x = (px / screen.0).clamp(0.0, 1.0);
-                let y = (py / screen.1).clamp(0.0, 1.0);
-                if down && !was_down {
+                // Tọa độ chuẩn hóa theo vùng quay (monitor/ROI); move ngoài vùng giữ
+                // giá trị ngoài 0..1 để preview/export tự ẩn, click ngoài vùng bị bỏ
+                // để không sinh zoom/highlight sai.
+                let x = (px - origin.0) / screen.0.max(1.0);
+                let y = (py - origin.1) / screen.1.max(1.0);
+                let inside = (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y);
+                if down && !was_down && inside {
                     events.lock().unwrap().push(CursorEvent { t, x, y, kind: "click".into() });
                     last_pos = (px, py);
                     last_push = Instant::now();
@@ -262,13 +330,48 @@ fn spawn_cursor_logger(
 }
 
 #[tauri::command]
-fn start_recording() -> Result<String, String> {
+fn start_recording(
+    app: tauri::AppHandle,
+    monitor_index: Option<usize>,
+    roi: Option<RoiRect>,
+) -> Result<String, String> {
     let mut slot = RECORDING.lock().map_err(|_| "Lỗi khóa trạng thái quay".to_string())?;
     if slot.is_some() {
         return Err("Đang quay rồi".into());
     }
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
     let video_path = work_dir().join(format!("quay-{stamp}.mp4"));
+
+    // Chọn màn hình + vùng ROI; không chọn gì thì quay toàn màn hình chính như cũ.
+    let monitors = monitors_of(&app);
+    let mon = monitor_index
+        .and_then(|i| monitors.get(i).cloned())
+        .or_else(|| monitors.iter().find(|m| m.primary).cloned())
+        .or_else(|| monitors.first().cloned());
+    let (mon_index, region_origin, region_size) = match (&mon, roi) {
+        (Some(m), Some(r)) => {
+            let rx = r.x.clamp(0.0, 0.95);
+            let ry = r.y.clamp(0.0, 0.95);
+            let rw = r.width.clamp(0.05, 1.0 - rx);
+            let rh = r.height.clamp(0.05, 1.0 - ry);
+            (
+                m.index,
+                (m.x + rx * m.width, m.y + ry * m.height),
+                (rw * m.width, rh * m.height),
+            )
+        }
+        (Some(m), None) => (m.index, (m.x, m.y), (m.width, m.height)),
+        (None, _) => {
+            let (w, h) = screen_size();
+            (0, (0.0, 0.0), (w as f64, h as f64))
+        }
+    };
+    let roi_frac = roi.map(|r| RoiRect {
+        x: r.x.clamp(0.0, 0.95),
+        y: r.y.clamp(0.0, 0.95),
+        width: r.width.clamp(0.05, 1.0),
+        height: r.height.clamp(0.05, 1.0),
+    });
 
     #[cfg(target_os = "macos")]
     let (backend, started) = {
@@ -285,8 +388,17 @@ fn start_recording() -> Result<String, String> {
         ];
         let helper = candidates.iter().find(|c| c.exists()).cloned()
             .ok_or("Chưa có helper quay ScreenCaptureKit (sck-record)")?;
-        let mut child = Command::new(&helper)
-            .arg(&video_path)
+        let mut cmd = Command::new(&helper);
+        cmd.arg(&video_path).arg(mon_index.to_string());
+        if let Some(r) = roi_frac {
+            cmd.args([
+                format!("{:.5}", r.x),
+                format!("{:.5}", r.y),
+                format!("{:.5}", r.width),
+                format!("{:.5}", r.height),
+            ]);
+        }
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(std::fs::File::create(work_dir().join("sck-record.log")).map(Stdio::from).unwrap_or_else(|_| Stdio::null()))
@@ -321,7 +433,15 @@ fn start_recording() -> Result<String, String> {
         if mouse_state().is_none() {
             return Err("Không đọc được vị trí chuột thật trên Windows.".into());
         }
-        let (rec, started) = capture::windows::WindowsRecorder::start(video_path.clone())?;
+        let mon_point = mon
+            .as_ref()
+            .map(|m| ((m.x + 8.0) as i32, (m.y + 8.0) as i32))
+            .unwrap_or((0, 0));
+        let (rec, started) = capture::windows::WindowsRecorder::start(
+            video_path.clone(),
+            mon_point,
+            roi_frac.map(|r| (r.x, r.y, r.width, r.height)),
+        )?;
         (CaptureBackend::Windows(rec), started)
     };
 
@@ -330,17 +450,24 @@ fn start_recording() -> Result<String, String> {
         return Err("Hệ điều hành này chưa được hỗ trợ quay màn hình.".into());
     };
 
-    let (w, h) = screen_size();
     let stop_flag = Arc::new(AtomicBool::new(false));
     let events = Arc::new(Mutex::new(Vec::new()));
-    spawn_cursor_logger(stop_flag.clone(), events.clone(), started, (w as f64, h as f64));
+    spawn_cursor_logger(
+        stop_flag.clone(),
+        events.clone(),
+        started,
+        region_origin,
+        region_size,
+    );
     *slot = Some(Recording {
         backend,
         stop_flag,
         events,
         started,
         video_path: video_path.clone(),
-        screen: (w as f64, h as f64),
+        screen: region_size,
+        monitor_index: mon_index,
+        roi: roi_frac,
     });
     Ok(video_path.to_string_lossy().to_string())
 }
@@ -399,6 +526,8 @@ fn stop_recording() -> Result<RecordResult, String> {
     let meta = serde_json::json!({
         "duration_ms": duration_ms,
         "screen": { "w": rec.screen.0, "h": rec.screen.1 },
+        "monitor_index": rec.monitor_index,
+        "roi": rec.roi.map(|r| serde_json::json!({"x": r.x, "y": r.y, "width": r.width, "height": r.height})),
         "events": events,
     });
     std::fs::write(&metadata_path, serde_json::to_string_pretty(&meta).unwrap())
@@ -445,6 +574,7 @@ fn create_sample_video() -> Result<String, String> {
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn export_video(
+    app: tauri::AppHandle,
     input_path: String,
     events: Vec<CursorEvent>,
     zoom: f64,
@@ -461,6 +591,13 @@ async fn export_video(
     format: Option<String>,
     trim_start: Option<f64>,
     trim_end: Option<f64>,
+    fps: Option<u32>,
+    compression: Option<String>,
+    cursor_style: Option<String>,
+    cursor_size: Option<f64>,
+    highlight_color: Option<String>,
+    cursor_visibility: Option<String>,
+    text_overlays: Option<Vec<export::TextOverlay>>,
 ) -> Result<String, String> {
     let ffmpeg = ffmpeg_path().ok_or("Chưa có FFmpeg trên máy")?;
     let opts = export::ExportOptions {
@@ -480,10 +617,24 @@ async fn export_video(
         format: export::ExportFormat::from_str_opt(format.as_deref()),
         trim_start,
         trim_end,
+        fps,
+        compression: compression.unwrap_or_else(|| "balanced".into()),
+        cursor_style: cursor_style.unwrap_or_else(|| "classic".into()),
+        cursor_size: cursor_size.unwrap_or(1.0),
+        highlight_color: highlight_color.unwrap_or_else(|| "#facc15".into()),
+        cursor_visibility: cursor_visibility.unwrap_or_else(|| "always".into()),
+        text_overlays: text_overlays.unwrap_or_default(),
     };
     let dir = work_dir();
     tauri::async_runtime::spawn_blocking(move || {
-        export::run_export(&ffmpeg, &dir, input_path, events, opts)
+        let last_pct = std::cell::Cell::new(-1.0f64);
+        let progress = |pct: f64| {
+            if (pct - last_pct.get()).abs() >= 1.0 || pct >= 100.0 {
+                last_pct.set(pct);
+                let _ = app.emit("export-progress", pct);
+            }
+        };
+        export::run_export(&ffmpeg, &dir, input_path, events, opts, &progress)
     })
     .await
     .map_err(|e| format!("Luồng xuất video bị gián đoạn: {e}"))?
@@ -493,6 +644,7 @@ pub fn run() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             platform_info,
+            list_monitors,
             cursor_position,
             start_recording,
             stop_recording,
@@ -770,7 +922,9 @@ mod tests {
                 format: export::ExportFormat::Mp4,
                 trim_start: None,
                 trim_end: None,
+                ..Default::default()
             },
+            &|_| {},
         )
         .expect("export phải chạy được");
         let elapsed = t0.elapsed().as_secs_f64();
@@ -840,7 +994,9 @@ mod tests {
                     format: fmt,
                     trim_start: ts,
                     trim_end: te,
+                    ..Default::default()
                 },
+                &|_| {},
             )
             .unwrap_or_else(|e| panic!("export {label} lỗi: {e}"));
             let meta_f = std::fs::metadata(&out).expect("file metadata");

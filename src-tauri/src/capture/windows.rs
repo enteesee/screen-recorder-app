@@ -92,7 +92,13 @@ pub struct WindowsRecorder {
 impl WindowsRecorder {
     /// Khởi động quay màn hình chính ra file MP4 H.264 bằng WGC + Media Foundation SinkWriter.
     /// Trả về `(recorder, started_instant)` ngay sau khi phiên capture sẵn sàng.
-    pub fn start(video_path: PathBuf) -> Result<(Self, Instant), String> {
+    /// `monitor_point`: một điểm logic nằm trên màn hình muốn quay.
+    /// `roi`: vùng quay theo tỉ lệ 0..1 của màn hình đó (None = toàn màn hình).
+    pub fn start(
+        video_path: PathBuf,
+        monitor_point: (i32, i32),
+        roi: Option<(f64, f64, f64, f64)>,
+    ) -> Result<(Self, Instant), String> {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let frame_signal = Arc::new((Mutex::new(false), Condvar::new()));
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<Instant, String>>(1);
@@ -102,7 +108,7 @@ impl WindowsRecorder {
 
         let worker = std::thread::Builder::new()
             .name("wgc-recorder".into())
-            .spawn(move || capture_thread_main(video_path, stop_bg, signal_bg, ready_tx))
+            .spawn(move || capture_thread_main(video_path, monitor_point, roi, stop_bg, signal_bg, ready_tx))
             .map_err(|e| format!("Không tạo được luồng quay WGC: {e}"))?;
 
         match ready_rx.recv_timeout(Duration::from_secs(8)) {
@@ -321,6 +327,8 @@ fn write_bgra_sample(
 
 fn capture_thread_main(
     video_path: PathBuf,
+    monitor_point: (i32, i32),
+    roi: Option<(f64, f64, f64, f64)>,
     stop_flag: Arc<AtomicBool>,
     frame_signal: Arc<(Mutex<bool>, Condvar)>,
     ready_tx: mpsc::SyncSender<Result<Instant, String>>,
@@ -336,7 +344,7 @@ fn capture_thread_main(
         return Err(msg);
     }
 
-    let result = capture_loop(video_path, stop_flag, frame_signal, ready_tx);
+    let result = capture_loop(video_path, monitor_point, roi, stop_flag, frame_signal, ready_tx);
 
     unsafe {
         let _ = MFShutdown();
@@ -349,12 +357,19 @@ fn capture_thread_main(
 
 fn capture_loop(
     video_path: PathBuf,
+    monitor_point: (i32, i32),
+    roi: Option<(f64, f64, f64, f64)>,
     stop_flag: Arc<AtomicBool>,
     frame_signal: Arc<(Mutex<bool>, Condvar)>,
     ready_tx: mpsc::SyncSender<Result<Instant, String>>,
 ) -> Result<(), String> {
     let setup = (|| -> Result<_, String> {
-        let hmonitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+        let hmonitor = unsafe {
+            MonitorFromPoint(
+                POINT { x: monitor_point.0, y: monitor_point.1 },
+                MONITOR_DEFAULTTOPRIMARY,
+            )
+        };
         if hmonitor.is_invalid() {
             return Err("Không tìm thấy màn hình chính (HMONITOR).".into());
         }
@@ -370,9 +385,22 @@ fn capture_loop(
         if size.Width < 2 || size.Height < 2 {
             return Err("Kích thước màn hình WGC không hợp lệ.".into());
         }
+        // ROI crop ngay tại capture: chỉ ghi đúng vùng đã khoanh.
         // H.264 yêu cầu kích thước chẵn. Quay 60fps để xuất video mượt.
-        let enc_w = (size.Width as u32) & !1;
-        let enc_h = (size.Height as u32) & !1;
+        let (crop_x, crop_y, enc_w, enc_h) = match roi {
+            Some((rx, ry, rw, rh)) => {
+                let cx = ((rx.clamp(0.0, 0.95) * size.Width as f64) as u32) & !1;
+                let cy = ((ry.clamp(0.0, 0.95) * size.Height as f64) as u32) & !1;
+                let cw = (((rw.clamp(0.05, 1.0) * size.Width as f64) as u32) & !1)
+                    .min((size.Width as u32).saturating_sub(cx) & !1)
+                    .max(2);
+                let ch = (((rh.clamp(0.05, 1.0) * size.Height as f64) as u32) & !1)
+                    .min((size.Height as u32).saturating_sub(cy) & !1)
+                    .max(2);
+                (cx, cy, cw, ch)
+            }
+            None => (0, 0, (size.Width as u32) & !1, (size.Height as u32) & !1),
+        };
         let target_fps: u32 = 60;
 
         let (d3d_device, d3d_context) = create_d3d11_device()?;
@@ -453,6 +481,8 @@ fn capture_loop(
             frame_pool,
             session,
             token,
+            crop_x,
+            crop_y,
             enc_w,
             enc_h,
             target_fps,
@@ -469,6 +499,8 @@ fn capture_loop(
         frame_pool,
         session,
         token,
+        crop_x,
+        crop_y,
         enc_w,
         enc_h,
         target_fps,
@@ -533,10 +565,12 @@ fn capture_loop(
                                 .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                                 .is_ok()
                             {
+                                let src_offset = (crop_y as usize) * (mapped.RowPitch as usize)
+                                    + (crop_x as usize) * 4;
                                 let res = write_bgra_sample(
                                     &sink_writer,
                                     stream_idx,
-                                    mapped.pData as *const u8,
+                                    (mapped.pData as *const u8).add(src_offset),
                                     mapped.RowPitch as usize,
                                     enc_w,
                                     enc_h,

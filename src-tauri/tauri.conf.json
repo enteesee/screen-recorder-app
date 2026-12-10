@@ -15,7 +15,7 @@
         "height": 820,
         "minHeight": 640,
         "minWidth": 980,
-        "title": "Quay Màn Hình Thông Minh",
+        "title": "Smart Screen Recorder",
         "width": 1280
       }
     ]
@@ -36,14 +36,14 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "longDescription": "Quay màn hình và edit thông minh: tự zoom vào vị trí click, highlight chuột, làm mượt chuyển động. Chạy trên macOS và Windows.",
-    "shortDescription": "Quay màn hình, tự zoom theo click",
+    "longDescription": "Smart Screen Recorder: record a monitor or region, auto zoom on clicks, smooth cursor motion and highlight. Runs on macOS and Windows.",
+    "shortDescription": "Screen recording with auto zoom on click",
     "targets": [
       "app",
       "nsis"
     ]
   },
   "identifier": "com.enteesee.screenrecorder",
-  "productName": "Quay Man Hinh Thong Minh",
-  "version": "0.1.0"
+  "productName": "Smart Screen Recorder",
+  "version": "0.2.0"
 }

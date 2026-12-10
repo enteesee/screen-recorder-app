@@ -1,8 +1,16 @@
-# Quay Màn Hình Thông Minh
+# Smart Screen Recorder
 
 Ứng dụng quay màn hình và biên tập video thông minh kiểu Screen Studio (giao diện tiếng Việt): quay màn hình độ nét cao không dính con trỏ gốc, ghi đồng bộ quỹ đạo chuột & cú click theo timeline, tự động zoom & lia máy (pan) mượt 60fps với bộ ổn định camera, hỗ trợ tỉ lệ khung xuất đa nền tảng, cắt đầu/cuối video, và xuất MP4 hoặc GIF chất lượng cao.
 
 Chạy native trên **macOS và Windows**: giao diện editor dùng chung (**React / TypeScript / Vite**), lõi native viết bằng **Rust (Tauri 2)**, compositor đa luồng sub-pixel + **FFmpeg**.
+
+## Mới ở v0.2.0
+
+- Tên app tiếng Anh **Smart Screen Recorder** nhất quán ở cửa sổ, file cài và tài liệu.
+- Chọn màn hình quay (đa màn hình) và kéo khoanh vùng ROI — chỉ ghi đúng vùng đã chọn, chuột/zoom/highlight khớp tọa độ vùng.
+- Xuất có thanh tiến trình % thật; chọn FPS (15/24/30/60) và mức nén Nhẹ/Cân bằng/Chất lượng (mặc định 30fps + Cân bằng cho file nhẹ hơn).
+- Kiểu con trỏ (Cổ điển/Trắng/Tím/Chấm), cỡ con trỏ, màu highlight click, tùy chọn chỉ hiện chuột khi click hoặc hiện mọi lúc.
+- Chèn nhiều đoạn chữ theo thời điểm trên timeline (phím T), chỉnh vị trí/cỡ/màu; chữ hiện trong preview và nướng vào video xuất.
 
 ---
 

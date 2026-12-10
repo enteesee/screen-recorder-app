@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 type CursorEvent = { t: number; x: number; y: number; kind: string };
 type ClickPoint = { t: number; x: number; y: number };
@@ -24,6 +25,40 @@ type CameraConfig = {
 };
 type ExportAspect = "original" | "16:9" | "9:16" | "1:1";
 type ExportFormat = "mp4" | "gif";
+type CursorStyle = "classic" | "white" | "accent" | "dot";
+type Compression = "light" | "balanced" | "quality";
+type MonitorInfo = {
+  index: number;
+  name: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  scale: number;
+  primary: boolean;
+};
+type Roi = { x: number; y: number; width: number; height: number };
+type TextOverlay = {
+  id: number;
+  text: string;
+  start: number;
+  end: number;
+  x: number;
+  y: number;
+  size: number;
+  color: string;
+};
+const CURSOR_STYLES: { id: CursorStyle; label: string; fill: string; stroke: string }[] = [
+  { id: "classic", label: "Cổ điển", fill: "#0e0f12", stroke: "#ffffff" },
+  { id: "white", label: "Trắng", fill: "#ffffff", stroke: "#0e0f12" },
+  { id: "accent", label: "Tím", fill: "#6366f1", stroke: "#ffffff" },
+  { id: "dot", label: "Chấm", fill: "#f59e0b", stroke: "#ffffff" },
+];
+const COMPRESSIONS: { id: Compression; label: string; hint: string }[] = [
+  { id: "light", label: "Nhẹ", hint: "CRF 28" },
+  { id: "balanced", label: "Cân bằng", hint: "CRF 23" },
+  { id: "quality", label: "Chất lượng", hint: "CRF 19" },
+];
 const ASPECT_OPTIONS: { id: ExportAspect; label: string }[] = [
   { id: "original", label: "Gốc" },
   { id: "16:9", label: "16:9" },
@@ -492,6 +527,20 @@ export default function App() {
   const [bg, setBg] = useState(BG_PRESETS[0].css);
   const [selectedClick, setSelectedClick] = useState<CursorEvent | null>(null);
   const [busy, setBusy] = useState("");
+  const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
+  const [monitorIndex, setMonitorIndex] = useState(0);
+  const [roiEnabled, setRoiEnabled] = useState(false);
+  const [roi, setRoi] = useState<Roi>({ x: 0.1, y: 0.1, width: 0.8, height: 0.8 });
+  const [exportFps, setExportFps] = useState(30);
+  const [compression, setCompression] = useState<Compression>("balanced");
+  const [cursorStyle, setCursorStyle] = useState<CursorStyle>("classic");
+  const [cursorSize, setCursorSize] = useState(1);
+  const [highlightColor, setHighlightColor] = useState("#facc15");
+  const [cursorVisibility, setCursorVisibility] = useState<"always" | "click">("always");
+  const [textOverlays, setTextOverlays] = useState<TextOverlay[]>([]);
+  const [selectedTextId, setSelectedTextId] = useState<number | null>(null);
+  const [exportProgress, setExportProgress] = useState<number | null>(null);
+  const roiDragRef = useRef<{ x: number; y: number } | null>(null);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const rafRef = useRef(0);
@@ -535,6 +584,19 @@ export default function App() {
 
   useEffect(() => {
     invoke<PlatformInfo>("platform_info").then(setPlatform).catch(() => setPlatform(null));
+    invoke<MonitorInfo[]>("list_monitors")
+      .then((list) => {
+        setMonitors(list);
+        const primary = list.find((m) => m.primary);
+        if (primary) setMonitorIndex(primary.index);
+      })
+      .catch(() => setMonitors([]));
+    const unlisten = listen<number>("export-progress", (e) => {
+      setExportProgress(Math.min(100, Math.max(0, e.payload)));
+    });
+    return () => {
+      unlisten.then((fn) => fn()).catch(() => {});
+    };
   }, []);
 
   useEffect(() => {
@@ -556,6 +618,9 @@ export default function App() {
           }
           return !p;
         });
+      } else if ((e.key === "t" || e.key === "T") && videoUrl) {
+        e.preventDefault();
+        addTextOverlay();
       } else if ((e.key === "Backspace" || e.key === "Delete") && selectedClick) {
         e.preventDefault();
         setEvents((prev) => prev.filter((x) => x !== selectedClick));
@@ -684,11 +749,42 @@ export default function App() {
     }
   }
 
+  const cursorVisible =
+    cursorVisibility === "always" ||
+    activeClicks.some((c) => {
+      const dt = time - c.t / 1000;
+      return dt >= -0.2 && dt <= 0.9;
+    });
+  const cursorStyleDef = CURSOR_STYLES.find((s) => s.id === cursorStyle) ?? CURSOR_STYLES[0];
+  const selectedMonitor = monitors.find((m) => m.index === monitorIndex) ?? monitors[0];
+
+  function addTextOverlay() {
+    const start = Math.max(0, Math.min(time, Math.max(0, duration - 0.5)));
+    const item: TextOverlay = {
+      id: Date.now(),
+      text: "Chữ mới",
+      start,
+      end: Math.min(duration > 0 ? duration : start + 3, start + 3),
+      x: 0.5,
+      y: 0.85,
+      size: 36,
+      color: "#ffffff",
+    };
+    setTextOverlays((prev) => [...prev, item].sort((a, b) => a.start - b.start));
+    setSelectedTextId(item.id);
+  }
+  function patchText(id: number, patch: Partial<TextOverlay>) {
+    setTextOverlays((prev) => prev.map((o) => (o.id === id ? { ...o, ...patch } : o)));
+  }
+
   async function toggleRecord() {
     if (!recording) {
       setBusy("Đang khởi động phiên ghi…");
       try {
-        await invoke("start_recording");
+        await invoke("start_recording", {
+          monitorIndex: monitors.length ? monitorIndex : null,
+          roi: roiEnabled ? roi : null,
+        });
         setPlaying(false);
         setRecording(true);
         setRecSecs(0);
@@ -785,8 +881,9 @@ export default function App() {
       });
       return;
     }
-    const fmtLabel = exportFormat === "gif" ? "GIF (15fps, palette tối ưu)" : "MP4 60fps";
+    const fmtLabel = `${exportFormat.toUpperCase()} ${exportFormat === "gif" ? Math.min(exportFps, 30) : exportFps}fps · ${COMPRESSIONS.find((c) => c.id === compression)?.label}`;
     const ratioLabel = exportAspect === "original" ? "tỉ lệ gốc" : exportAspect;
+    setExportProgress(0);
     setBusy(`Đang kết xuất ${fmtLabel} · ${ratioLabel}…`);
     try {
       const out = await invoke<string>("export_video", {
@@ -806,12 +903,20 @@ export default function App() {
         format: exportFormat,
         trimStart: isTrimmed ? activeTrimStart : null,
         trimEnd: isTrimmed ? activeTrimEnd : null,
+        fps: exportFps,
+        compression,
+        cursorStyle,
+        cursorSize,
+        highlightColor,
+        cursorVisibility,
+        textOverlays: textOverlays.map(({ id: _id, ...rest }) => rest),
       });
       setStatus({ text: `Xuất ${exportFormat.toUpperCase()} hoàn tất: ` + out, tone: "ok" });
     } catch (e) {
       setStatus({ text: "Xuất tệp thất bại: " + String(e), tone: "err" });
     } finally {
       setBusy("");
+      setTimeout(() => setExportProgress(null), 1200);
     }
   }
 
@@ -865,7 +970,7 @@ export default function App() {
               <path d="M8.5 20.5h7" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
             </svg>
           </div>
-          <span className="brand-title">Quay Màn Hình Thông Minh</span>
+          <span className="brand-title">Smart Screen Recorder</span>
           <span className="sys-pill">
             <span className="dot ok" />
             {backendLabel}
@@ -995,29 +1100,35 @@ export default function App() {
                           width: rp.size,
                           height: rp.size,
                           opacity: rp.opacity,
+                          borderColor: highlightColor,
+                          boxShadow: `0 0 0 3px ${highlightColor}33`,
                         }}
                       />
                     ))}
-                    {sortedEvents.length > 0 && (
+                    {sortedEvents.length > 0 && cursorVisible && (
                       <div
                         className="cursor"
                         style={{
                           left: `${cur.x * 100}%`,
                           top: `${cur.y * 100}%`,
-                          transform: `translate(-12.5%, -7.8125%) scale(${pressScale / scale})`,
+                          transform: `translate(-12.5%, -7.8125%) scale(${(pressScale * cursorSize) / scale})`,
                           transformOrigin: "12.5% 7.8125%",
                         }}
                       >
                         <svg width="24" height="24" viewBox="0 0 32 32" aria-hidden="true">
-                          <path
-                            d="M4 2.5 L4 25 L9.3 19.9 L12.9 27.6 L15.9 26.2 L12.3 18.6 L19.8 18.6 Z"
-                            fill="#0e0f12"
-                            stroke="#ffffff"
-                            strokeWidth="2.35"
-                            strokeLinejoin="round"
-                            strokeLinecap="round"
-                            paintOrder="stroke fill"
-                          />
+                          {cursorStyle === "dot" ? (
+                            <circle cx="10" cy="10" r="6.5" fill={cursorStyleDef.fill} stroke={cursorStyleDef.stroke} strokeWidth="2.35" />
+                          ) : (
+                            <path
+                              d="M4 2.5 L4 25 L9.3 19.9 L12.9 27.6 L15.9 26.2 L12.3 18.6 L19.8 18.6 Z"
+                              fill={cursorStyleDef.fill}
+                              stroke={cursorStyleDef.stroke}
+                              strokeWidth="2.35"
+                              strokeLinejoin="round"
+                              strokeLinecap="round"
+                              paintOrder="stroke fill"
+                            />
+                          )}
                         </svg>
                       </div>
                     )}
@@ -1070,6 +1181,23 @@ export default function App() {
                     )}
                   </div>
                 )}
+                    {videoUrl &&
+                      textOverlays
+                        .filter((o) => time >= o.start && time <= o.end && o.text.trim())
+                        .map((o) => (
+                          <div
+                            key={o.id}
+                            className="text-overlay"
+                            style={{
+                              left: `${o.x * 100}%`,
+                              top: `${o.y * 100}%`,
+                              color: o.color,
+                              fontSize: `${(o.size / 12.8).toFixed(2)}cqw`,
+                            }}
+                          >
+                            {o.text}
+                          </div>
+                        ))}
                   </div>
                 </div>
 
@@ -1324,6 +1452,33 @@ export default function App() {
                 </div>
               </div>
 
+              {/* Lane 3: Text overlays */}
+              <div className="tl-lane compact">
+                <span className="lane-label">Chữ</span>
+                <div className="lane-track">
+                  {duration > 0 &&
+                    textOverlays.map((o) => (
+                      <button
+                        key={o.id}
+                        className={"tl-text-block" + (selectedTextId === o.id ? " active" : "")}
+                        title={`${o.text} · ${fmtTimecode(o.start)} – ${fmtTimecode(o.end)}`}
+                        style={{
+                          left: `${(o.start / duration) * 100}%`,
+                          width: `${Math.max(2, ((o.end - o.start) / duration) * 100)}%`,
+                        }}
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSelectedTextId(o.id);
+                          seekTo(o.start);
+                        }}
+                      >
+                        {o.text}
+                      </button>
+                    ))}
+                </div>
+              </div>
+
               {/* Playhead */}
               {duration > 0 && (
                 <div
@@ -1339,13 +1494,117 @@ export default function App() {
 
             <div className="status-bar">
               <span className={"status-dot " + (busy ? "busy" : status.tone)} />
-              <span className="status-text">{busy || status.text}</span>
+              <span className="status-text">
+                {exportProgress !== null && busy
+                  ? `Đang xuất… ${Math.round(exportProgress)}%`
+                  : busy || status.text}
+              </span>
+              {exportProgress !== null && (
+                <div className="export-progress" role="progressbar" aria-valuenow={Math.round(exportProgress)}>
+                  <div style={{ width: `${exportProgress}%` }} />
+                </div>
+              )}
             </div>
           </div>
         </section>
 
         {/* RIGHT INSPECTOR PANEL */}
         <aside className="inspector">
+          <div className="insp-section">
+            <div className="insp-title">Màn hình & Vùng quay</div>
+            <div className="ctrl-row">
+              <div className="ctrl-head">
+                <span>Màn hình quay</span>
+                <span className="ctrl-val">
+                  {selectedMonitor
+                    ? `${Math.round(selectedMonitor.width)}×${Math.round(selectedMonitor.height)}`
+                    : "—"}
+                </span>
+              </div>
+              <select
+                className="pro-select"
+                value={monitorIndex}
+                disabled={recording || monitors.length === 0}
+                onChange={(e) => setMonitorIndex(Number(e.target.value))}
+              >
+                {monitors.length === 0 && <option value={0}>Màn hình chính</option>}
+                {monitors.map((m) => (
+                  <option key={m.index} value={m.index}>
+                    {m.name} · {Math.round(m.width)}×{Math.round(m.height)}
+                    {m.primary ? " (chính)" : ""}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={roiEnabled}
+                disabled={recording}
+                onChange={(e) => setRoiEnabled(e.target.checked)}
+              />
+              <span>Chỉ quay vùng khoanh (ROI)</span>
+            </label>
+            {roiEnabled && (
+              <>
+                <div
+                  className="roi-box"
+                  style={{
+                    aspectRatio: selectedMonitor
+                      ? `${selectedMonitor.width} / ${selectedMonitor.height}`
+                      : "16 / 9",
+                  }}
+                  onPointerDown={(e) => {
+                    const r = e.currentTarget.getBoundingClientRect();
+                    const x = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
+                    const y = Math.min(1, Math.max(0, (e.clientY - r.top) / r.height));
+                    roiDragRef.current = { x, y };
+                    e.currentTarget.setPointerCapture(e.pointerId);
+                    setRoi({ x, y, width: 0.01, height: 0.01 });
+                  }}
+                  onPointerMove={(e) => {
+                    const start = roiDragRef.current;
+                    if (!start) return;
+                    const r = e.currentTarget.getBoundingClientRect();
+                    const x = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
+                    const y = Math.min(1, Math.max(0, (e.clientY - r.top) / r.height));
+                    setRoi({
+                      x: Math.min(start.x, x),
+                      y: Math.min(start.y, y),
+                      width: Math.max(0.05, Math.abs(x - start.x)),
+                      height: Math.max(0.05, Math.abs(y - start.y)),
+                    });
+                  }}
+                  onPointerUp={() => {
+                    roiDragRef.current = null;
+                  }}
+                >
+                  <div
+                    className="roi-rect"
+                    style={{
+                      left: `${roi.x * 100}%`,
+                      top: `${roi.y * 100}%`,
+                      width: `${roi.width * 100}%`,
+                      height: `${roi.height * 100}%`,
+                    }}
+                  />
+                  <span className="roi-hint">Kéo để khoanh vùng quay</span>
+                </div>
+                <div className="roi-presets">
+                  <button className="mini-btn" onClick={() => setRoi({ x: 0, y: 0, width: 1, height: 1 })}>
+                    Toàn màn
+                  </button>
+                  <button className="mini-btn" onClick={() => setRoi({ x: 0.1, y: 0.1, width: 0.8, height: 0.8 })}>
+                    Giữa 80%
+                  </button>
+                  <span className="ctrl-val">
+                    {Math.round(roi.width * 100)}%×{Math.round(roi.height * 100)}%
+                  </span>
+                </div>
+              </>
+            )}
+          </div>
+
           <div className="insp-section">
             <div className="insp-title">Camera & Zoom</div>
             <SliderRow
@@ -1415,6 +1674,136 @@ export default function App() {
               value={highlight}
               onChange={setHighlight}
             />
+            <div className="ctrl-row">
+              <div className="ctrl-head">
+                <span>Kiểu con trỏ</span>
+                <span className="ctrl-val">{cursorStyleDef.label}</span>
+              </div>
+              <div className="seg-grid cols-4">
+                {CURSOR_STYLES.map((s) => (
+                  <button
+                    key={s.id}
+                    className={"seg-btn" + (cursorStyle === s.id ? " on" : "")}
+                    onClick={() => setCursorStyle(s.id)}
+                  >
+                    {s.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <SliderRow
+              label="Cỡ con trỏ"
+              valueText={`${Math.round(cursorSize * 100)}%`}
+              min={0.6}
+              max={2}
+              step={0.1}
+              value={cursorSize}
+              onChange={setCursorSize}
+            />
+            <div className="ctrl-row">
+              <div className="ctrl-head">
+                <span>Màu highlight</span>
+                <span className="ctrl-val">{highlightColor}</span>
+              </div>
+              <div className="color-row">
+                {["#facc15", "#6366f1", "#10b981", "#ef4444", "#38bdf8", "#ffffff"].map((c) => (
+                  <button
+                    key={c}
+                    className={"color-swatch" + (highlightColor === c ? " on" : "")}
+                    style={{ background: c }}
+                    onClick={() => setHighlightColor(c)}
+                    aria-label={c}
+                  />
+                ))}
+                <input
+                  type="color"
+                  className="color-input"
+                  value={highlightColor}
+                  onChange={(e) => setHighlightColor(e.target.value)}
+                />
+              </div>
+            </div>
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={cursorVisibility === "click"}
+                onChange={(e) => setCursorVisibility(e.target.checked ? "click" : "always")}
+              />
+              <span>Chỉ hiện chuột khi click</span>
+            </label>
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={cursorVisibility === "always"}
+                onChange={(e) => setCursorVisibility(e.target.checked ? "always" : "click")}
+              />
+              <span>Hiện chuột mọi lúc</span>
+            </label>
+          </div>
+
+          <div className="insp-section">
+            <div className="insp-title">Chữ theo thời điểm</div>
+            <button className="mini-btn" disabled={!videoUrl} onClick={addTextOverlay}>
+              + Thêm chữ tại {fmtTimecode(time)} (phím T)
+            </button>
+            {textOverlays.length === 0 && (
+              <p className="hint-text">Chưa có đoạn chữ nào. Thêm chữ rồi chỉnh mốc bắt đầu/kết thúc, vị trí, cỡ và màu.</p>
+            )}
+            {textOverlays.map((o) => (
+              <div key={o.id} className={"text-card" + (selectedTextId === o.id ? " on" : "")}>
+                <div className="text-card-head">
+                  <input
+                    className="pro-input"
+                    value={o.text}
+                    onFocus={() => setSelectedTextId(o.id)}
+                    onChange={(e) => patchText(o.id, { text: e.target.value })}
+                  />
+                  <button
+                    className="mini-btn danger"
+                    onClick={() => setTextOverlays((prev) => prev.filter((x) => x.id !== o.id))}
+                  >
+                    Xóa
+                  </button>
+                </div>
+                <div className="text-times">
+                  <label>
+                    Từ (s)
+                    <input
+                      type="number"
+                      className="pro-input small"
+                      min={0}
+                      step={0.1}
+                      value={Number(o.start.toFixed(1))}
+                      onChange={(e) => patchText(o.id, { start: Math.max(0, Number(e.target.value) || 0) })}
+                    />
+                  </label>
+                  <label>
+                    Đến (s)
+                    <input
+                      type="number"
+                      className="pro-input small"
+                      min={0}
+                      step={0.1}
+                      value={Number(o.end.toFixed(1))}
+                      onChange={(e) => patchText(o.id, { end: Math.max(o.start + 0.1, Number(e.target.value) || 0) })}
+                    />
+                  </label>
+                  <input
+                    type="color"
+                    className="color-input"
+                    value={o.color}
+                    onChange={(e) => patchText(o.id, { color: e.target.value })}
+                  />
+                </div>
+                {selectedTextId === o.id && (
+                  <>
+                    <SliderRow label="Vị trí ngang" valueText={`${Math.round(o.x * 100)}%`} min={0} max={1} step={0.01} value={o.x} onChange={(v) => patchText(o.id, { x: v })} />
+                    <SliderRow label="Vị trí dọc" valueText={`${Math.round(o.y * 100)}%`} min={0} max={1} step={0.01} value={o.y} onChange={(v) => patchText(o.id, { y: v })} />
+                    <SliderRow label="Cỡ chữ" valueText={`${Math.round(o.size)}px`} min={16} max={72} step={2} value={o.size} onChange={(v) => patchText(o.id, { size: v })} />
+                  </>
+                )}
+              </div>
+            ))}
           </div>
 
           <div className="insp-section">
@@ -1442,7 +1831,7 @@ export default function App() {
               <div className="ctrl-head">
                 <span>Định dạng xuất</span>
                 <span className="ctrl-val">
-                  {exportFormat === "gif" ? "GIF · 15fps" : "MP4 · 60fps"}
+                  {exportFormat === "gif" ? `GIF · ${Math.min(exportFps, 30)}fps` : `MP4 · ${exportFps}fps`}
                 </span>
               </div>
               <div className="seg-grid cols-2">
@@ -1460,6 +1849,51 @@ export default function App() {
                 </button>
               </div>
             </div>
+            <div className="ctrl-row">
+              <div className="ctrl-head">
+                <span>FPS xuất</span>
+                <span className="ctrl-val">{exportFps}fps{exportFormat === "gif" && exportFps > 30 ? " (GIF tối đa 30)" : ""}</span>
+              </div>
+              <div className="seg-grid cols-4">
+                {[15, 24, 30, 60].map((f) => (
+                  <button
+                    key={f}
+                    className={"seg-btn" + (exportFps === f ? " on" : "")}
+                    onClick={() => setExportFps(f)}
+                  >
+                    {f}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="ctrl-row">
+              <div className="ctrl-head">
+                <span>Nén / chất lượng</span>
+                <span className="ctrl-val">{COMPRESSIONS.find((c) => c.id === compression)?.hint}</span>
+              </div>
+              <div className="seg-grid cols-2" style={{ gridTemplateColumns: "repeat(3, 1fr)" }}>
+                {COMPRESSIONS.map((c) => (
+                  <button
+                    key={c.id}
+                    className={"seg-btn" + (compression === c.id ? " on" : "")}
+                    onClick={() => setCompression(c.id)}
+                  >
+                    {c.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            {exportProgress !== null && (
+              <div className="ctrl-row">
+                <div className="ctrl-head">
+                  <span>Tiến trình xuất</span>
+                  <span className="ctrl-val">{Math.round(exportProgress)}%</span>
+                </div>
+                <div className="export-progress big">
+                  <div style={{ width: `${exportProgress}%` }} />
+                </div>
+              </div>
+            )}
             <div className="swatch-grid">
               {BG_PRESETS.map((preset) => (
                 <button
@@ -1499,7 +1933,7 @@ export default function App() {
             <div className="spec-row">
               <span>Định dạng & tỉ lệ</span>
               <b>
-                {exportFormat.toUpperCase()} {exportFormat === "gif" ? "15fps" : "60fps"} ·{" "}
+                {exportFormat.toUpperCase()} {exportFormat === "gif" ? Math.min(exportFps, 30) : exportFps}fps ·{" "}
                 {exportAspect === "original" ? "Gốc" : exportAspect}
               </b>
             </div>

@@ -89,6 +89,18 @@ impl ExportFormat {
     }
 }
 
+/// Một đoạn chữ chèn theo thời điểm trên timeline (x/y là tâm, 0..1 theo canvas xuất).
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct TextOverlay {
+    pub text: String,
+    pub start: f64,
+    pub end: f64,
+    pub x: f64,
+    pub y: f64,
+    pub size: f64,
+    pub color: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct ExportOptions {
     pub camera: CameraConfig,
@@ -101,6 +113,69 @@ pub struct ExportOptions {
     pub format: ExportFormat,
     pub trim_start: Option<f64>,
     pub trim_end: Option<f64>,
+    /// FPS xuất do người dùng chọn (None = tự động như trước).
+    pub fps: Option<u32>,
+    /// Mức nén: "light" | "balanced" | "quality".
+    pub compression: String,
+    /// Kiểu con trỏ: "classic" | "white" | "accent" | "dot".
+    pub cursor_style: String,
+    /// Hệ số cỡ con trỏ (0.6..=2.0).
+    pub cursor_size: f64,
+    /// Màu vòng highlight click dạng #rrggbb.
+    pub highlight_color: String,
+    /// "always" | "click" (chỉ hiện chuột quanh thời điểm click).
+    pub cursor_visibility: String,
+    pub text_overlays: Vec<TextOverlay>,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        Self {
+            camera: CameraConfig::default(),
+            highlight: 64,
+            smoothing: 0.55,
+            bg: "linear-gradient(135deg,#1e1b4b,#4338ca 52%,#7e22ce)".into(),
+            padding_pct: 5.0,
+            border_radius: 16.0,
+            aspect_ratio: AspectRatio::Original,
+            format: ExportFormat::Mp4,
+            trim_start: None,
+            trim_end: None,
+            fps: None,
+            compression: "balanced".into(),
+            cursor_style: "classic".into(),
+            cursor_size: 1.0,
+            highlight_color: "#facc15".into(),
+            cursor_visibility: "always".into(),
+            text_overlays: Vec::new(),
+        }
+    }
+}
+
+/// Parse màu #rrggbb -> (r,g,b); sai định dạng thì về vàng mặc định.
+pub fn parse_hex_color(s: &str) -> (f64, f64, f64) {
+    let h = s.trim().trim_start_matches('#');
+    if h.len() == 6 {
+        if let Ok(v) = u32::from_str_radix(h, 16) {
+            return (
+                ((v >> 16) & 0xff) as f64,
+                ((v >> 8) & 0xff) as f64,
+                (v & 0xff) as f64,
+            );
+        }
+    }
+    (250.0, 204.0, 21.0)
+}
+
+/// Chuột có đang trong cửa sổ hiện quanh một cú click không (chế độ "chỉ hiện khi click").
+pub fn cursor_visible_at(clicks: &[&CursorEvent], t: f64, visibility: &str) -> bool {
+    if visibility != "click" {
+        return true;
+    }
+    clicks.iter().any(|c| {
+        let dt = t - (c.t as f64 / 1000.0);
+        (-0.20..=0.90).contains(&dt)
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -718,7 +793,7 @@ fn signed_dist_polygon(px: f64, py: f64, poly: &[(f64, f64)]) -> f64 {
 /// Dựng sprite con trỏ macOS 128x128 RGBA bằng SDF + supersampling 2x2 sắc nét tuyệt đối
 /// (khớp hoàn toàn hình học SVG trong `App.tsx` và `scripts/generate-cursor.py`).
 /// Hotspot nằm tại tỉ lệ `(4.0/32, 2.5/32) = (0.125, 0.078125)`.
-fn build_macos_cursor_sprite(size: usize) -> Vec<u8> {
+fn build_macos_cursor_sprite(size: usize, style: &str) -> Vec<u8> {
     const POLY: [(f64, f64); 7] = [
         (4.0, 2.5),
         (4.0, 25.0),
@@ -754,8 +829,12 @@ fn build_macos_cursor_sprite(size: usize) -> Vec<u8> {
                         0.0
                     };
 
-                    // 2. Viền trắng + thân đen
-                    let sd = signed_dist_polygon(gx, gy, &POLY);
+                    // 2. Viền + thân theo style; "dot" là chấm tròn thay mũi tên.
+                    let sd = if style == "dot" {
+                        ((gx - 10.0).powi(2) + (gy - 10.0).powi(2)).sqrt() - 6.5
+                    } else {
+                        signed_dist_polygon(gx, gy, &POLY)
+                    };
                     let white_a = ((border_w - sd) / aa + 0.5).clamp(0.0, 1.0);
                     let black_a = ((-sd) / aa + 0.5).clamp(0.0, 1.0);
 
@@ -765,16 +844,20 @@ fn build_macos_cursor_sprite(size: usize) -> Vec<u8> {
                     let mut b = 0.0;
                     let mut a = sh_a;
 
-                    // Over white (255, 255, 255)
-                    r = 255.0 * white_a + r * (1.0 - white_a);
-                    g = 255.0 * white_a + g * (1.0 - white_a);
-                    b = 255.0 * white_a + b * (1.0 - white_a);
+                    let (edge, body): ((f64, f64, f64), (f64, f64, f64)) = match style {
+                        "white" => ((14.0, 15.0, 20.0), (255.0, 255.0, 255.0)),
+                        "accent" => ((255.0, 255.0, 255.0), (99.0, 102.0, 241.0)),
+                        "dot" => ((255.0, 255.0, 255.0), (245.0, 158.0, 11.0)),
+                        _ => ((255.0, 255.0, 255.0), (14.0, 15.0, 20.0)),
+                    };
+                    r = edge.0 * white_a + r * (1.0 - white_a);
+                    g = edge.1 * white_a + g * (1.0 - white_a);
+                    b = edge.2 * white_a + b * (1.0 - white_a);
                     a = white_a + a * (1.0 - white_a);
 
-                    // Over black body (14, 15, 20)
-                    r = 14.0 * black_a + r * (1.0 - black_a);
-                    g = 15.0 * black_a + g * (1.0 - black_a);
-                    b = 20.0 * black_a + b * (1.0 - black_a);
+                    r = body.0 * black_a + r * (1.0 - black_a);
+                    g = body.1 * black_a + g * (1.0 - black_a);
+                    b = body.2 * black_a + b * (1.0 - black_a);
                     a = black_a + a * (1.0 - black_a);
 
                     ar += r;
@@ -814,6 +897,7 @@ fn draw_ripple_rgb(
     cy_px: f64,
     diameter: f64,
     fade: f64,
+    color: (f64, f64, f64),
 ) {
     let radius = diameter * 0.5;
     let ring_w = (2.6 * (0.75 + 0.25 * fade)).max(1.5);
@@ -857,10 +941,9 @@ fn draw_ripple_rgb(
             }
             let inv = 1.0 - alpha;
             let idx = out_row + x * 3;
-            // #facc15 vàng tươi chuẩn preview
-            out_buf[idx] = (out_buf[idx] as f64 * inv + 250.0 * alpha) as u8;
-            out_buf[idx + 1] = (out_buf[idx + 1] as f64 * inv + 204.0 * alpha) as u8;
-            out_buf[idx + 2] = (out_buf[idx + 2] as f64 * inv + 21.0 * alpha) as u8;
+            out_buf[idx] = (out_buf[idx] as f64 * inv + color.0 * alpha) as u8;
+            out_buf[idx + 1] = (out_buf[idx + 1] as f64 * inv + color.1 * alpha) as u8;
+            out_buf[idx + 2] = (out_buf[idx + 2] as f64 * inv + color.2 * alpha) as u8;
         }
     }
 }
@@ -1215,7 +1298,9 @@ pub fn run_export(
     input_path: String,
     events: Vec<CursorEvent>,
     opts: ExportOptions,
+    progress: &dyn Fn(f64),
 ) -> Result<String, String> {
+    progress(0.0);
     if !PathBuf::from(&input_path).exists() {
         return Err(format!("Không thấy file video: {input_path}"));
     }
@@ -1259,14 +1344,23 @@ pub fn run_export(
     let smoothing = opts.smoothing.clamp(0.0, 1.0);
 
     let is_gif = opts.format == ExportFormat::Gif;
-    // MP4: 60fps nếu nguồn đủ mượt; GIF: 15fps tối ưu độ mượt và dung lượng.
-    let export_fps: u32 = if is_gif {
-        15
-    } else if avg_fps >= 48.0 || tbr >= 50.0 {
-        60
-    } else {
-        30
+    // FPS do người dùng chọn; mặc định nhẹ hơn trước (30fps) vì file xuất bị chê nặng.
+    let export_fps: u32 = match opts.fps {
+        Some(f) => f.clamp(10, 60),
+        None if is_gif => 15,
+        None if avg_fps >= 48.0 || tbr >= 50.0 => 60,
+        None => 30,
     };
+    let export_fps = if is_gif { export_fps.min(30) } else { export_fps };
+    // Preset nén: light = nhẹ nhất, balanced = mặc định cân bằng, quality = nét nhất.
+    let (crf, x264_preset, gif_colors): (&str, &str, u32) = match opts.compression.as_str() {
+        "light" => ("28", "fast", 128),
+        "quality" => ("19", "slow", 256),
+        _ => ("23", "medium", 192),
+    };
+    let total_dur = clip_dur
+        .unwrap_or_else(|| (probed_dur - trim_start).max(0.15));
+    let total_frames = ((total_dur * export_fps as f64).ceil() as u64).max(1);
 
     let (canvas_w, canvas_h, pad_x, pad_y, inner_w, inner_h) = compute_layout(
         src_w,
@@ -1304,7 +1398,7 @@ pub fn run_export(
     let mask = build_rounded_mask(inner_w, inner_h, radius);
     const CURSOR_SPRITE_SIZE: usize = 128;
     let cursor_sprite = if !moves.is_empty() {
-        Some(build_macos_cursor_sprite(CURSOR_SPRITE_SIZE))
+        Some(build_macos_cursor_sprite(CURSOR_SPRITE_SIZE, &opts.cursor_style))
     } else {
         None
     };
@@ -1365,6 +1459,46 @@ pub fn run_export(
         s
     });
 
+    // Chuỗi drawtext cho các đoạn chữ theo thời điểm (textfile tránh lỗi escape nội dung).
+    let drawtext_chain: Option<String> = {
+        let items: Vec<&TextOverlay> = opts
+            .text_overlays
+            .iter()
+            .filter(|o| !o.text.trim().is_empty() && o.end > o.start)
+            .collect();
+        if items.is_empty() {
+            None
+        } else {
+            #[cfg(target_os = "windows")]
+            let fontfile = "C\\:/Windows/Fonts/arial.ttf";
+            #[cfg(target_os = "macos")]
+            let fontfile = "/System/Library/Fonts/Helvetica.ttc";
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+            let fontfile = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
+            let mut parts: Vec<String> = Vec::new();
+            for (i, o) in items.iter().enumerate() {
+                let tf = work_dir.join(format!("overlay-{out_stamp}-{i}.txt"));
+                let _ = std::fs::write(&tf, o.text.replace('\n', " "));
+                let tf_esc = tf
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .replace(':', "\\:")
+                    .replace('\'', "\\'");
+                let fs = (o.size.clamp(12.0, 96.0) * (canvas_w as f64 / 1280.0)).round().max(10.0);
+                let (r, g, b) = parse_hex_color(&o.color);
+                let s = (o.start - trim_start).max(0.0);
+                let e = (o.end - trim_start).max(s + 0.05);
+                parts.push(format!(
+                    "drawtext=fontfile='{fontfile}':textfile='{tf_esc}':expansion=none:fontsize={fs:.0}:fontcolor=0x{r:02x}{g:02x}{b:02x}:box=1:boxcolor=black@0.45:boxborderw=8:x=(w-text_w)*{:.4}:y=(h-text_h)*{:.4}:enable='between(t,{s:.3},{e:.3})'",
+                    o.x.clamp(0.0, 1.0),
+                    o.y.clamp(0.0, 1.0),
+                    r = r as u32, g = g as u32, b = b as u32
+                ));
+            }
+            Some(parts.join(","))
+        }
+    };
+
     // 2. FFmpeg encoder:
     // - MP4: H.264 + giữ âm thanh gốc đã cắt đồng bộ nếu có.
     // - GIF: palettegen + paletteuse chất lượng cao (sierra2_4a, diff_mode=rectangle).
@@ -1385,9 +1519,17 @@ pub fn run_export(
         "pipe:0".into(),
     ];
     if is_gif {
+        let chain = match &drawtext_chain {
+            Some(dt) => format!(
+                "[0:v]{dt},split[s0][s1];[s0]palettegen=max_colors={gif_colors}:stats_mode=diff[p];[s1][p]paletteuse=dither=sierra2_4a:diff_mode=rectangle"
+            ),
+            None => format!(
+                "[0:v]split[s0][s1];[s0]palettegen=max_colors={gif_colors}:stats_mode=diff[p];[s1][p]paletteuse=dither=sierra2_4a:diff_mode=rectangle"
+            ),
+        };
         enc_args.extend([
             "-filter_complex".into(),
-            "[0:v]split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=diff[p];[s1][p]paletteuse=dither=sierra2_4a:diff_mode=rectangle".into(),
+            chain,
             "-loop".into(),
             "0".into(),
         ]);
@@ -1400,9 +1542,11 @@ pub fn run_export(
             enc_args.push("-t".into());
             enc_args.push(format!("{d:.4}"));
         }
+        enc_args.extend(["-i".into(), input_path.clone()]);
+        if let Some(dt) = &drawtext_chain {
+            enc_args.extend(["-vf".into(), dt.clone()]);
+        }
         enc_args.extend([
-            "-i".into(),
-            input_path.clone(),
             "-map".into(),
             "0:v:0".into(),
             "-map".into(),
@@ -1410,9 +1554,9 @@ pub fn run_export(
             "-c:v".into(),
             "libx264".into(),
             "-preset".into(),
-            "veryfast".into(),
+            x264_preset.into(),
             "-crf".into(),
-            "19".into(),
+            crf.into(),
             "-pix_fmt".into(),
             "yuv420p".into(),
             "-c:a".into(),
@@ -1473,7 +1617,7 @@ pub fn run_export(
         .map(|n| n.get())
         .unwrap_or(4)
         .clamp(2, 12);
-    let cur_base_px = ((inner_w as f64) * 0.0235).clamp(16.0, 36.0);
+    let cur_base_px = ((inner_w as f64) * 0.0235).clamp(16.0, 36.0) * opts.cursor_size.clamp(0.6, 2.0);
     let highlight_scaled = (opts.highlight as f64) * ui_scale;
 
     let src_frame_bytes = dec_w * dec_h * 3;
@@ -1544,12 +1688,14 @@ pub fn run_export(
                     cy_px,
                     diameter,
                     fade,
+                    parse_hex_color(&opts.highlight_color),
                 );
             }
         }
 
-        // 3. Con trỏ macOS sub-pixel + nhún nhẹ khi click.
+        // 3. Con trỏ sub-pixel + nhún nhẹ khi click (ẩn ngoài cửa sổ click nếu chọn).
         if let Some(ref sprite) = cursor_sprite {
+            if cursor_visible_at(&clicks, t, &opts.cursor_visibility) {
             let (cx_raw, cy_raw) = cursor_at(&moves, &clicks, t, smoothing);
             let fx = 0.5 + (cx_raw - cam.cx_eff) * cam.scale;
             let fy = 0.5 + (cy_raw - cam.cy_eff) * cam.scale;
@@ -1568,12 +1714,16 @@ pub fn run_export(
                     cur_base_px * ps,
                 );
             }
+            }
         }
 
         if tx_full.send(out_buf).is_err() {
             break;
         }
         frame_idx += 1;
+        if frame_idx % 5 == 0 || frame_idx >= total_frames {
+            progress(((frame_idx as f64 / total_frames as f64) * 100.0).min(99.0));
+        }
     }
 
     drop(tx_full);
@@ -1598,6 +1748,7 @@ pub fn run_export(
     if frame_idx == 0 {
         return Err("Không đọc được khung hình nào từ video nguồn.".into());
     }
+    progress(100.0);
 
     Ok(out_path.to_string_lossy().to_string())
 }
