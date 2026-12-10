@@ -72,22 +72,20 @@ jobs:
           New-Item -ItemType Directory -Force -Path $resourcesDir | Out-Null
           if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
 
-          Write-Host "Downloading FFmpeg essentials from $ffmpegUrl ..."
-          curl.exe -fsSL --retry 3 --retry-delay 5 -o $zipPath $ffmpegUrl
-          if ($LASTEXITCODE -ne 0) {
-            throw "Failed to download FFmpeg archive (exit $LASTEXITCODE)"
+          $verified = $false
+          foreach ($attempt in 1..3) {
+            Write-Host "Downloading FFmpeg essentials (attempt $attempt) from $ffmpegUrl ..."
+            curl.exe -fsSL --retry 3 --retry-delay 5 --retry-all-errors -o $zipPath $ffmpegUrl
+            if ($LASTEXITCODE -ne 0) { Write-Host "::warning::FFmpeg download failed (exit $LASTEXITCODE)"; Start-Sleep -Seconds 10; continue }
+            $shaRaw = curl.exe -fsSL --retry 3 --retry-delay 5 --retry-all-errors $shaUrl
+            if ($LASTEXITCODE -ne 0) { Write-Host "::warning::FFmpeg SHA download failed (exit $LASTEXITCODE)"; Start-Sleep -Seconds 10; continue }
+            $expectedSha = (($shaRaw -join " ").Trim().Split()[0]).ToLowerInvariant()
+            $actualSha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualSha -eq $expectedSha) { $verified = $true; break }
+            Write-Host "::warning::FFmpeg SHA-256 mismatch attempt $attempt expected $expectedSha got $actualSha"
+            Start-Sleep -Seconds 10
           }
-
-          Write-Host "Verifying SHA-256 checksum ..."
-          $shaRaw = curl.exe -fsSL --retry 3 --retry-delay 5 $shaUrl
-          if ($LASTEXITCODE -ne 0) {
-            throw "Failed to download FFmpeg SHA-256 checksum (exit $LASTEXITCODE)"
-          }
-          $expectedSha = (($shaRaw -join " ").Trim().Split()[0]).ToLowerInvariant()
-          $actualSha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($actualSha -ne $expectedSha) {
-            throw "FFmpeg SHA-256 mismatch: expected $expectedSha, got $actualSha"
-          }
+          if (-not $verified) { throw "FFmpeg download/SHA-256 verification failed after 3 attempts" }
           Write-Host "SHA-256 verified: $actualSha"
 
           Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
