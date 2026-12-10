@@ -14,6 +14,11 @@ export type ProjectTextOverlay = {
   y: number;
   size: number;
   color: string;
+  bgEnabled: boolean;
+  bgColor: string;
+  bgRadius: number; // em, 0 = vuông góc
+  bold: boolean;
+  italic: boolean;
 };
 
 export type ProjectEditorState = {
@@ -109,6 +114,11 @@ export function normalizeProject(raw: unknown): ProjectFile {
       y: clamp(num(x.y, 0.85), 0, 1),
       size: clamp(num(x.size, 36), 8, 160),
       color: str(x.color, "#ffffff"),
+      bgEnabled: bool(x.bgEnabled, true),
+      bgColor: str(x.bgColor, "#000000"),
+      bgRadius: clamp(num(x.bgRadius, 0.3), 0, 1),
+      bold: bool(x.bold, true),
+      italic: bool(x.italic, false),
     }));
 
   return {

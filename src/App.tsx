@@ -58,6 +58,11 @@ type TextOverlay = {
   y: number;
   size: number;
   color: string;
+  bgEnabled: boolean;
+  bgColor: string;
+  bgRadius: number;
+  bold: boolean;
+  italic: boolean;
 };
 const CURSOR_STYLES: { id: CursorStyle; label: string; fill: string; stroke: string }[] = [
   { id: "classic", label: "Cổ điển", fill: "#0e0f12", stroke: "#ffffff" },
@@ -517,6 +522,15 @@ function cursorAt(events: CursorEvent[], clicks: CursorEvent[], t: number, smoot
     sy = sy + (bestClick.y - sy) * w;
   }
   return { x: sx, y: sy };
+}
+
+function hexToRgba(hex: string, alpha: number): string {
+  const h = hex.replace("#", "");
+  if (!/^[0-9a-fA-F]{6}$/.test(h)) return `rgba(0,0,0,${alpha})`;
+  const r = parseInt(h.slice(0, 2), 16);
+  const g = parseInt(h.slice(2, 4), 16);
+  const b = parseInt(h.slice(4, 6), 16);
+  return `rgba(${r},${g},${b},${alpha})`;
 }
 
 function fmtClock(s: number) {
@@ -1153,6 +1167,11 @@ export default function App() {
       y: 0.85,
       size: 36,
       color: "#ffffff",
+      bgEnabled: true,
+      bgColor: "#000000",
+      bgRadius: 0.3,
+      bold: true,
+      italic: false,
     };
     setTextOverlays((prev) => [...prev, item].sort((a, b) => a.start - b.start));
     setSelectedTextId(item.id);
@@ -1676,6 +1695,10 @@ export default function App() {
                             transform: `translate(${-o.x * 100}%, ${-o.y * 100}%)`,
                             color: o.color,
                             fontSize: `${(o.size / 12.8).toFixed(2)}cqw`,
+                            fontWeight: o.bold ? 700 : 400,
+                            fontStyle: o.italic ? "italic" : "normal",
+                            background: o.bgEnabled ? hexToRgba(o.bgColor, 0.45) : "transparent",
+                            borderRadius: `${o.bgRadius}em`,
                           }}
                           onPointerDown={(e) => {
                             e.preventDefault();
@@ -2271,61 +2294,144 @@ export default function App() {
             {textOverlays.length > 0 && (
               <p className="hint-text">Kéo chữ trực tiếp trên khung hình để đổi vị trí.</p>
             )}
-            {textOverlays.map((o) => (
-              <div key={o.id} className={"text-card" + (selectedTextId === o.id ? " on" : "")}>
-                <div className="text-card-head">
-                  <input
-                    className="pro-input"
-                    value={o.text}
-                    onFocus={() => setSelectedTextId(o.id)}
-                    onChange={(e) => patchText(o.id, { text: e.target.value })}
-                  />
-                  <button
-                    className="mini-btn danger"
-                    onClick={() => setTextOverlays((prev) => prev.filter((x) => x.id !== o.id))}
-                  >
-                    Xóa
-                  </button>
-                </div>
-                <div className="text-times">
-                  <label>
-                    Từ (s)
-                    <input
-                      type="number"
-                      className="pro-input small"
-                      min={0}
-                      step={0.1}
-                      value={Number(o.start.toFixed(1))}
-                      onChange={(e) => patchText(o.id, { start: Math.max(0, Number(e.target.value) || 0) })}
-                    />
-                  </label>
-                  <label>
-                    Đến (s)
-                    <input
-                      type="number"
-                      className="pro-input small"
-                      min={0}
-                      step={0.1}
-                      value={Number(o.end.toFixed(1))}
-                      onChange={(e) => patchText(o.id, { end: Math.max(o.start + 0.1, Number(e.target.value) || 0) })}
-                    />
-                  </label>
-                  <input
-                    type="color"
-                    className="color-input"
-                    value={o.color}
-                    onChange={(e) => patchText(o.id, { color: e.target.value })}
-                  />
-                </div>
-                {selectedTextId === o.id && (
-                  <>
-                    <SliderRow label="Vị trí ngang" valueText={`${Math.round(o.x * 100)}%`} min={0} max={1} step={0.01} value={o.x} onChange={(v) => patchText(o.id, { x: v })} />
-                    <SliderRow label="Vị trí dọc" valueText={`${Math.round(o.y * 100)}%`} min={0} max={1} step={0.01} value={o.y} onChange={(v) => patchText(o.id, { y: v })} />
-                    <SliderRow label="Cỡ chữ" valueText={`${Math.round(o.size)}px`} min={16} max={72} step={2} value={o.size} onChange={(v) => patchText(o.id, { size: v })} />
-                  </>
-                )}
-              </div>
-            ))}
+            {[...textOverlays]
+              .sort((a, b) => a.start - b.start)
+              .map((o) => {
+                const expanded = selectedTextId === o.id;
+                return (
+                  <div key={o.id} className={"text-card" + (expanded ? " on" : "")}>
+                    <button
+                      className="text-row"
+                      title={expanded ? "Bấm để thu gọn" : "Bấm để sửa đoạn chữ này"}
+                      onClick={() => {
+                        if (expanded) {
+                          setSelectedTextId(null);
+                        } else {
+                          setSelectedTextId(o.id);
+                          seekTo(o.start);
+                        }
+                      }}
+                    >
+                      <span
+                        className="text-row-pill"
+                        style={{
+                          color: o.color,
+                          fontWeight: o.bold ? 700 : 400,
+                          fontStyle: o.italic ? "italic" : "normal",
+                          background: o.bgEnabled ? hexToRgba(o.bgColor, 0.45) : "transparent",
+                          borderRadius: `${o.bgRadius}em`,
+                        }}
+                      >
+                        {o.text.trim() || "(chữ trống)"}
+                      </span>
+                      <span className="text-row-time">
+                        {fmtTimecode(o.start)}–{fmtTimecode(o.end)}
+                      </span>
+                      <svg
+                        className={"text-row-chev" + (expanded ? " open" : "")}
+                        width="12" height="12" viewBox="0 0 24 24" fill="none"
+                        stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"
+                      >
+                        <polyline points="6 9 12 15 18 9" />
+                      </svg>
+                    </button>
+                    {expanded && (
+                      <div className="text-detail">
+                        <div className="text-card-head">
+                          <input
+                            className="pro-input"
+                            value={o.text}
+                            placeholder="Nội dung chữ"
+                            onChange={(e) => patchText(o.id, { text: e.target.value })}
+                          />
+                          <button
+                            className="mini-btn danger"
+                            title="Xóa đoạn chữ này"
+                            onClick={() => {
+                              setTextOverlays((prev) => prev.filter((x) => x.id !== o.id));
+                              setSelectedTextId(null);
+                            }}
+                          >
+                            Xóa
+                          </button>
+                        </div>
+                        <div className="text-times">
+                          <label>
+                            Từ (s)
+                            <input
+                              type="number"
+                              className="pro-input small"
+                              min={0}
+                              step={0.1}
+                              value={Number(o.start.toFixed(1))}
+                              onChange={(e) => patchText(o.id, { start: Math.max(0, Number(e.target.value) || 0) })}
+                            />
+                          </label>
+                          <label>
+                            Đến (s)
+                            <input
+                              type="number"
+                              className="pro-input small"
+                              min={0}
+                              step={0.1}
+                              value={Number(o.end.toFixed(1))}
+                              onChange={(e) => patchText(o.id, { end: Math.max(o.start + 0.1, Number(e.target.value) || 0) })}
+                            />
+                          </label>
+                          <label>
+                            Màu chữ
+                            <input
+                              type="color"
+                              className="color-input"
+                              value={o.color}
+                              onChange={(e) => patchText(o.id, { color: e.target.value })}
+                            />
+                          </label>
+                        </div>
+                        <div className="text-style-row">
+                          <button
+                            className={"style-toggle" + (o.bold ? " on" : "")}
+                            title="Chữ đậm"
+                            onClick={() => patchText(o.id, { bold: !o.bold })}
+                          >
+                            <b>B</b>
+                          </button>
+                          <button
+                            className={"style-toggle" + (o.italic ? " on" : "")}
+                            title="Chữ nghiêng"
+                            onClick={() => patchText(o.id, { italic: !o.italic })}
+                          >
+                            <i>I</i>
+                          </button>
+                          <label className="check-row compact">
+                            <input
+                              type="checkbox"
+                              checked={o.bgEnabled}
+                              onChange={(e) => patchText(o.id, { bgEnabled: e.target.checked })}
+                            />
+                            <span>Nền chữ</span>
+                          </label>
+                          {o.bgEnabled && (
+                            <input
+                              type="color"
+                              className="color-input"
+                              title="Màu nền chữ"
+                              value={o.bgColor}
+                              onChange={(e) => patchText(o.id, { bgColor: e.target.value })}
+                            />
+                          )}
+                        </div>
+                        {o.bgEnabled && (
+                          <SliderRow label="Bo góc nền" valueText={`${o.bgRadius.toFixed(2)}em`} min={0} max={0.8} step={0.05} value={o.bgRadius} onChange={(v) => patchText(o.id, { bgRadius: v })} />
+                        )}
+                        <SliderRow label="Cỡ chữ" valueText={`${Math.round(o.size)}px`} min={16} max={72} step={2} value={o.size} onChange={(v) => patchText(o.id, { size: v })} />
+                        <SliderRow label="Vị trí ngang" valueText={`${Math.round(o.x * 100)}%`} min={0} max={1} step={0.01} value={o.x} onChange={(v) => patchText(o.id, { x: v })} />
+                        <SliderRow label="Vị trí dọc" valueText={`${Math.round(o.y * 100)}%`} min={0} max={1} step={0.01} value={o.y} onChange={(v) => patchText(o.id, { y: v })} />
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
           </div>
 
           <div className="insp-section">

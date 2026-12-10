@@ -37,8 +37,8 @@ const original = {
     exportFormat: "gif", exportFps: 24, compression: "quality",
     trimStart: 2.5, trimEnd: 40,
     textOverlays: [
-      { id: 111, text: "Xin chào", start: 3, end: 6.5, x: 0.5, y: 0.85, size: 44, color: "#facc15" },
-      { id: 222, text: "Bước 2", start: 10, end: 14, x: 0.2, y: 0.15, size: 30, color: "#ffffff" },
+      { id: 111, text: "Xin chào", start: 3, end: 6.5, x: 0.5, y: 0.85, size: 44, color: "#facc15", bgEnabled: true, bgColor: "#1e3a8a", bgRadius: 0.5, bold: true, italic: true },
+      { id: 222, text: "Bước 2", start: 10, end: 14, x: 0.2, y: 0.15, size: 30, color: "#ffffff", bgEnabled: false, bgColor: "#000000", bgRadius: 0, bold: false, italic: false },
     ],
     mediaOverlays: [],
     monitorIndex: 1, roiEnabled: true,
@@ -55,10 +55,18 @@ const legacy = JSON.parse(serializeProject(original));
 delete legacy.editor.mediaOverlays;
 delete legacy.editor.anticipate;
 delete legacy.editor.zoomLead;
+for (const o of legacy.editor.textOverlays) {
+  delete o.bgEnabled; delete o.bgColor; delete o.bgRadius; delete o.bold; delete o.italic;
+}
 const legacyLoaded = parseProject(JSON.stringify(legacy));
 assert.deepStrictEqual(legacyLoaded.editor.mediaOverlays, []);
 assert.strictEqual(legacyLoaded.editor.anticipate, true);
 assert.strictEqual(legacyLoaded.editor.zoomLead, 0.7);
+assert.strictEqual(legacyLoaded.editor.textOverlays[0].bgEnabled, true);
+assert.strictEqual(legacyLoaded.editor.textOverlays[0].bgColor, "#000000");
+assert.strictEqual(legacyLoaded.editor.textOverlays[0].bgRadius, 0.3);
+assert.strictEqual(legacyLoaded.editor.textOverlays[0].bold, true);
+assert.strictEqual(legacyLoaded.editor.textOverlays[0].italic, false);
 
 // Project version tương lai bị chặn rõ ràng; JSON hỏng báo lỗi rõ.
 assert.throws(() => normalizeProject({ version: 99 }), /phiên bản mới hơn/);

@@ -111,8 +111,20 @@ impl ExportFormat {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+fn default_bg_color() -> String {
+    "#000000".into()
+}
+fn default_bg_radius() -> f64 {
+    0.3
+}
+
 /// Một đoạn chữ chèn theo thời điểm trên timeline (x/y là tâm, 0..1 theo canvas xuất).
+/// Trường style có mặc định để project cũ (thiếu trường) vẫn xuất đúng như trước.
 #[derive(Clone, Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TextOverlay {
     pub text: String,
     pub start: f64,
@@ -121,6 +133,17 @@ pub struct TextOverlay {
     pub y: f64,
     pub size: f64,
     pub color: String,
+    #[serde(default = "default_true")]
+    pub bg_enabled: bool,
+    #[serde(default = "default_bg_color")]
+    pub bg_color: String,
+    /// Bo góc nền theo em (0 = vuông góc, mặc định 0.3 như preview).
+    #[serde(default = "default_bg_radius")]
+    pub bg_radius: f64,
+    #[serde(default = "default_true")]
+    pub bold: bool,
+    #[serde(default)]
+    pub italic: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1331,6 +1354,9 @@ struct TextPill {
     rgba: Vec<u8>,
     bbox: (usize, usize, usize, usize), // x0, y0, x1, y1 (bao gồm)
     font_px: f64,
+    bg_enabled: bool,
+    bg_rgb: (f64, f64, f64),
+    bg_radius_em: f64,
 }
 
 fn render_text_pills(
@@ -1341,27 +1367,38 @@ fn render_text_pills(
     canvas_w: usize,
     canvas_h: usize,
 ) -> Result<Vec<TextPill>, String> {
+    // Font thật theo đậm/nghiêng (không giả lập): [thường, nghiêng, đậm, đậm nghiêng].
     #[cfg(target_os = "windows")]
-    let (font_bold, font_regular) = (
-        "C\\:/Windows/Fonts/arialbd.ttf",
+    let fonts = [
         "C\\:/Windows/Fonts/arial.ttf",
-    );
+        "C\\:/Windows/Fonts/ariali.ttf",
+        "C\\:/Windows/Fonts/arialbd.ttf",
+        "C\\:/Windows/Fonts/arialbi.ttf",
+    ];
     #[cfg(target_os = "macos")]
-    let (font_bold, font_regular) = (
-        "/System/Library/Fonts/Helvetica.ttc",
-        "/System/Library/Fonts/Helvetica.ttc",
-    );
+    let fonts = [
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Italic.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Bold Italic.ttf",
+    ];
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let (font_bold, font_regular) = (
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    let fonts = [
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-    );
-    // Font đậm khớp font-weight 700 của preview; thiếu file đậm thì dùng thường.
-    let bold_path = font_bold.replace("\\:", ":");
-    let fontfile = if Path::new(&bold_path).exists() {
-        font_bold
-    } else {
-        font_regular
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-BoldOblique.ttf",
+    ];
+    let pick_font = |bold: bool, italic: bool| -> &str {
+        let idx = (bold as usize) * 2 + (italic as usize);
+        let wanted = fonts[idx];
+        if Path::new(&wanted.replace("\\:", ":")).exists() {
+            wanted
+        } else if Path::new(&fonts[2].replace("\\:", ":")).exists() {
+            fonts[2]
+        } else {
+            fonts[0]
+        }
     };
 
     let mut pills = Vec::new();
@@ -1382,6 +1419,7 @@ fn render_text_pills(
             .round()
             .max(10.0);
         let (r, g, b) = parse_hex_color(&o.color);
+        let fontfile = pick_font(o.bold, o.italic);
         let drawtext = format!(
             "drawtext=fontfile='{fontfile}':textfile='{tf_esc}':expansion=none:fontsize={fs:.0}:fontcolor=0x{r:02x}{g:02x}{b:02x}:x=(w-text_w)*{:.4}:y=(h-text_h)*{:.4},format=rgba",
             o.x.clamp(0.0, 1.0),
@@ -1441,6 +1479,9 @@ fn render_text_pills(
                 rgba,
                 bbox: (x0, y0, x1, y1),
                 font_px: fs,
+                bg_enabled: o.bg_enabled,
+                bg_rgb: parse_hex_color(&o.bg_color),
+                bg_radius_em: o.bg_radius.clamp(0.0, 1.0),
             });
         }
     }
@@ -1454,7 +1495,7 @@ fn draw_text_pill(out: &mut [u8], canvas_w: usize, canvas_h: usize, pill: &TextP
     // Padding khớp CSS preview; dọc cộng thêm nửa phần line-height 1.25 thừa.
     let pad_x = 0.45 * fs;
     let pad_y = 0.305 * fs;
-    let radius = 0.3 * fs;
+    let radius = pill.bg_radius_em * fs;
     let rx0 = bx0 as f64 - pad_x;
     let ry0 = by0 as f64 - pad_y;
     let rx1 = bx1 as f64 + 1.0 + pad_x;
@@ -1467,22 +1508,26 @@ fn draw_text_pill(out: &mut [u8], canvas_w: usize, canvas_h: usize, pill: &TextP
     let y_lo = (ry0.floor() as i64).max(0) as usize;
     let x_hi = ((rx1.ceil() as i64).max(0) as usize).min(canvas_w);
     let y_hi = ((ry1.ceil() as i64).max(0) as usize).min(canvas_h);
-    for y in y_lo..y_hi {
-        for x in x_lo..x_hi {
-            let qx = (x as f64 + 0.5 - cx).abs() - (hx - radius);
-            let qy = (y as f64 + 0.5 - cy).abs() - (hy - radius);
-            let sdf = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt()
-                + qx.max(qy).min(0.0)
-                - radius;
-            let cov = (0.5 - sdf).clamp(0.0, 1.0);
-            if cov <= 0.0 {
-                continue;
+    if pill.bg_enabled {
+        let (br, bgc, bb) = pill.bg_rgb;
+        for y in y_lo..y_hi {
+            for x in x_lo..x_hi {
+                let qx = (x as f64 + 0.5 - cx).abs() - (hx - radius);
+                let qy = (y as f64 + 0.5 - cy).abs() - (hy - radius);
+                let sdf = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt()
+                    + qx.max(qy).min(0.0)
+                    - radius;
+                let cov = (0.5 - sdf).clamp(0.0, 1.0);
+                if cov <= 0.0 {
+                    continue;
+                }
+                // Nền màu đã chọn ở alpha 0.45 như preview.
+                let a = 0.45 * cov;
+                let idx = (y * canvas_w + x) * 3;
+                out[idx] = (br * a + out[idx] as f64 * (1.0 - a)).round() as u8;
+                out[idx + 1] = (bgc * a + out[idx + 1] as f64 * (1.0 - a)).round() as u8;
+                out[idx + 2] = (bb * a + out[idx + 2] as f64 * (1.0 - a)).round() as u8;
             }
-            let keep = 1.0 - 0.45 * cov;
-            let idx = (y * canvas_w + x) * 3;
-            out[idx] = (out[idx] as f64 * keep).round() as u8;
-            out[idx + 1] = (out[idx + 1] as f64 * keep).round() as u8;
-            out[idx + 2] = (out[idx + 2] as f64 * keep).round() as u8;
         }
     }
     // Lớp chữ premultiplied: dst = src_rgb + dst * (1 - alpha).
@@ -2130,6 +2175,9 @@ mod pill_gradient_tests {
             rgba,
             bbox: (60, 40, 139, 59),
             font_px: 40.0,
+            bg_enabled: true,
+            bg_rgb: (0.0, 0.0, 0.0),
+            bg_radius_em: 0.3,
         };
         let mut out = vec![200u8; w * h * 3];
         draw_text_pill(&mut out, w, h, &pill);
