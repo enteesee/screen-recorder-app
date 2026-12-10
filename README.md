@@ -4,6 +4,11 @@
 
 Chạy native trên **macOS và Windows**: giao diện editor dùng chung (**React / TypeScript / Vite**), lõi native viết bằng **Rust (Tauri 2)**, compositor đa luồng sub-pixel + **FFmpeg**.
 
+## Mới ở v0.2.10 (bản test)
+
+- **Vùng nổi bật**: khoanh vùng trên preview theo thời điểm — vùng chọn giữ nét, nền ngoài phủ tối (dim 55% mặc định, đổi màu/độ đậm) và/hoặc làm mờ (blur tuỳ chọn, mặc định tắt), viền màu #35A7FF dày 2px bo góc 6px (đổi màu/dày/bo góc, liền/nét đứt), fade vào 180ms/ra 150ms; video chạy tiếp mặc định, tuỳ chọn đóng băng hình theo từng vùng; nhiều vùng hợp nhất mask, dim không cộng dồn. Preview và xuất khớp.
+- **Tick Zoom theo chuột** ở cài đặt Quay + inspector Camera: tắt là quay/chiếu màn hình bình thường, không sinh cụm zoom.
+
 ## Mới ở v0.2.6
 
 - **Cắt đoạn ripple + tách đoạn**: I/O hoặc Shift+kéo chọn đoạn, Ctrl+B tách, Delete/X xóa đoạn và nội dung còn lại tự dồn lại (hình, tiếng, zoom, chữ, overlay đều khớp); danh sách đoạn đã xóa khôi phục từng đoạn, Ctrl+Z hoàn tác, lưu vào project.

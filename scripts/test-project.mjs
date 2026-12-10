@@ -30,7 +30,7 @@ const original = {
   ],
   editor: {
     zoom: 2.1, stability: 0.6, zoomIn: 0.8, zoomOut: 1.6, hold: 2.4,
-    anticipate: true, zoomLead: 1.1, smoothing: 0.7, highlight: 80,
+    anticipate: true, zoomLead: 1.1, mouseZoomEnabled: false, smoothing: 0.7, highlight: 80,
     cursorStyle: "accent", cursorSize: 1.4, highlightColor: "#10b981",
     cursorVisibility: "click", cursorHideIdle: true,
     bg: "linear-gradient(135deg,#064e3b,#0d9488 55%,#0284c7)",
@@ -50,6 +50,10 @@ const original = {
     ],
     blurRegions: [
       { id: 666, start: 3, end: 9, x: 0.1, y: 0.2, w: 0.3, h: 0.15, strength: 20, mode: "pixelate" },
+    ],
+    highlightRegions: [
+      { id: 999, start: 4, end: 8, x: 0.25, y: 0.2, w: 0.5, h: 0.45, blurEnabled: true, blurStrength: 18, dimEnabled: true, dimColor: "#111827", dimOpacity: 0.55, borderColor: "#22c55e", borderWidth: 6, borderRadius: 10, borderStyle: "dashed", freezeFrame: true },
+      { id: 1000, start: 9, end: 11, x: 0.1, y: 0.1, w: 0.4, h: 0.3, blurEnabled: false, blurStrength: 12, dimEnabled: false, dimColor: "#000000", dimOpacity: 0.3, borderColor: "#35a7ff", borderWidth: 0, borderRadius: 6, borderStyle: "solid", freezeFrame: false },
     ],
     keystrokesEnabled: true, keystrokeSize: 34,
     textOverlays: [
@@ -80,6 +84,8 @@ delete legacy.editor.globalSpeed;
 delete legacy.editor.speedSegments;
 delete legacy.editor.splitPoints;
 delete legacy.editor.blurRegions;
+delete legacy.editor.highlightRegions;
+delete legacy.editor.mouseZoomEnabled;
 delete legacy.editor.keystrokesEnabled;
 delete legacy.editor.keystrokeSize;
 delete legacy.editor.exportResolution;
@@ -108,6 +114,8 @@ assert.deepStrictEqual(legacyLoaded.editor.cutRanges, []);
 assert.strictEqual(legacyLoaded.editor.globalSpeed, 1);
 assert.deepStrictEqual(legacyLoaded.editor.speedSegments, []);
 assert.deepStrictEqual(legacyLoaded.editor.blurRegions, []);
+assert.deepStrictEqual(legacyLoaded.editor.highlightRegions, []);
+assert.strictEqual(legacyLoaded.editor.mouseZoomEnabled, true);
 assert.strictEqual(legacyLoaded.editor.keystrokesEnabled, true);
 assert.strictEqual(legacyLoaded.editor.exportResolution, "source");
 assert.strictEqual(legacyLoaded.editor.rateMode, "crf");
@@ -175,4 +183,4 @@ assert.deepStrictEqual([mo.shadow, mo.muted, mo.loop, mo.trimStart], [true, true
 assert.throws(() => normalizeProject({ version: 99 }), /phiên bản mới hơn/);
 assert.throws(() => parseProject("{hỏng"), /bị hỏng/);
 
-console.log("test-project: PASS (round-trip gồm cắt/tốc độ/mờ/phím/độ phân giải, project cũ mở được với tốc độ 1x mặc định, media hỏng bị lọc/kẹp, ánh xạ ripple + tốc độ đúng)");
+console.log("test-project: PASS (round-trip gồm cắt/tốc độ/mờ/nổi bật+đóng băng/tắt zoom chuột/phím/độ phân giải, project cũ mở được với tốc độ 1x mặc định, media hỏng bị lọc/kẹp, ánh xạ ripple + tốc độ đúng)");

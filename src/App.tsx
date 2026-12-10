@@ -18,6 +18,7 @@ import {
   serializeProject,
   sourceToOutputClamped,
   type ProjectBlurRegion,
+  type ProjectHighlightRegion,
   type ProjectCutRange,
   type ProjectEditorState,
   type ProjectFile,
@@ -36,6 +37,7 @@ type CutRange = ProjectCutRange;
 type SpeedSegment = ProjectSpeedSegment;
 const SPEED_PRESETS = [0.5, 1, 1.5, 2, 4];
 type BlurRegion = ProjectBlurRegion;
+type HighlightRegion = ProjectHighlightRegion;
 type ClickPoint = { t: number; x: number; y: number };
 type PanStep = { start: number; dur: number; dx: number; dy: number };
 type ZoomCluster = {
@@ -614,6 +616,29 @@ function interpRawCursor(events: CursorEvent[], tt: number) {
 }
 
 /** Làm mượt đường chuột + khóa điểm click (±75ms) đồng nhất `export.rs::cursor_at`. */
+/** Vùng nổi bật đang đóng băng hình tại t (start <= t < end), nếu có. */
+function freezeRegionAt(regions: HighlightRegion[], t: number): HighlightRegion | null {
+  return regions.find((r) => r.freezeFrame && r.end > r.start && t >= r.start && t < r.end) ?? null;
+}
+
+/** Alpha fade vùng nổi bật: vào 180ms ease-out, ra 150ms ease-in (khớp export). */
+function highlightFadeAlpha(o: HighlightRegion, t: number): number {
+  if (t < o.start || t > o.end || o.end <= o.start) return 0;
+  const dur = o.end - o.start;
+  const fadeIn = Math.min(0.18, dur / 2);
+  const fadeOut = Math.min(0.15, dur / 2);
+  let alpha = 1;
+  if (fadeIn > 0 && t < o.start + fadeIn) {
+    const q = Math.min(1, Math.max(0, (t - o.start) / fadeIn));
+    alpha = Math.min(alpha, 1 - Math.pow(1 - q, 3));
+  }
+  if (fadeOut > 0 && t > o.end - fadeOut) {
+    const q = Math.min(1, Math.max(0, (t - (o.end - fadeOut)) / fadeOut));
+    alpha = Math.min(alpha, 1 - Math.pow(q, 3));
+  }
+  return Math.min(1, Math.max(0, alpha));
+}
+
 function cursorAt(events: CursorEvent[], clicks: CursorEvent[], t: number, smoothing: number) {
   if (!events.length) return { x: 0.5, y: 0.5 };
   let sx = 0;
@@ -754,6 +779,16 @@ export default function App() {
   const [hold, setHold] = useState(1.8);
   const [anticipate, setAnticipate] = useState(true);
   const [zoomLead, setZoomLead] = useState(0.7);
+  // Tick "Zoom theo chuột" ở cài đặt quay: tắt = quay/chiếu màn bình thường,
+  // không sinh cụm zoom ở preview lẫn bản xuất. Nhớ lựa chọn qua localStorage.
+  const [mouseZoomEnabled, setMouseZoomEnabled] = useState<boolean>(() => {
+    try {
+      const v = localStorage.getItem("ssr.mouseZoom");
+      return v === null ? true : v === "1";
+    } catch {
+      return true;
+    }
+  });
   const [highlight, setHighlight] = useState(64);
   const [smoothing, setSmoothing] = useState(0.55);
   const [paddingPct, setPaddingPct] = useState(5.0);
@@ -853,6 +888,7 @@ export default function App() {
     text: true,
     media: true,
     blur: true,
+    highlight: true,
     cut: true,
     speed: true,
   });
@@ -866,6 +902,13 @@ export default function App() {
   const [selectedSpeedId, setSelectedSpeedId] = useState<number | null>(null);
   const [blurRegions, setBlurRegions] = useState<BlurRegion[]>([]);
   const [selectedBlurId, setSelectedBlurId] = useState<number | null>(null);
+  const [highlightRegions, setHighlightRegions] = useState<HighlightRegion[]>([]);
+  const [selectedHighlightId, setSelectedHighlightId] = useState<number | null>(null);
+  // Chế độ khoanh vùng nổi bật trực tiếp trên preview (kéo chuột vẽ hình chữ nhật).
+  const [drawingHighlight, setDrawingHighlight] = useState(false);
+  const [highlightDraft, setHighlightDraft] = useState<{
+    x: number; y: number; w: number; h: number;
+  } | null>(null);
   const [crfValue, setCrfValue] = useState(23);
   const [bgImagePath, setBgImagePath] = useState("");
   const [bgPresetId, setBgPresetId] = useState("");
@@ -939,6 +982,19 @@ export default function App() {
   const tlBodyRef = useRef<HTMLDivElement>(null);
   const dragModeRef = useRef<"none" | "scrub" | "trim-start" | "trim-end" | "select">("none");
   const selectAnchorRef = useRef(0);
+  const highlightDragRef = useRef<{
+    id: number;
+    mode: "move" | "resize";
+    startX: number;
+    startY: number;
+    orig: HighlightRegion;
+    rect: DOMRect;
+  } | null>(null);
+  const highlightDrawRef = useRef<{ x: number; y: number } | null>(null);
+  const highlightRegionsRef = useRef<HighlightRegion[]>([]);
+  highlightRegionsRef.current = highlightRegions;
+  const speedRef = useRef({ globalSpeed: 1, speedSegments: [] as SpeedSegment[] });
+  speedRef.current = { globalSpeed, speedSegments };
   const blurDragRef = useRef<{
     id: number;
     mode: "move" | "resize";
@@ -987,7 +1043,10 @@ export default function App() {
       );
     });
   }, [sortedEvents, duration, activeTrimStart, activeTrimEnd, cutRanges]);
-  const clusters = useMemo(() => buildClusters(activeEvents, camCfg), [activeEvents, camCfg]);
+  const clusters = useMemo(
+    () => (mouseZoomEnabled ? buildClusters(activeEvents, camCfg) : []),
+    [activeEvents, camCfg, mouseZoomEnabled]
+  );
   const clicks = useMemo(() => sortedEvents.filter((e) => e.kind === "click"), [sortedEvents]);
   const activeClicks = useMemo(() => activeEvents.filter((e) => e.kind === "click"), [activeEvents]);
 
@@ -1009,6 +1068,7 @@ export default function App() {
         hold,
         anticipate,
         zoomLead,
+        mouseZoomEnabled,
         smoothing,
         highlight,
         cursorStyle,
@@ -1039,6 +1099,7 @@ export default function App() {
         globalSpeed,
         speedSegments,
         blurRegions,
+        highlightRegions,
         keystrokesEnabled,
         keystrokeSize,
         textOverlays,
@@ -1050,12 +1111,12 @@ export default function App() {
     }),
     [
       videoPath, duration, sourceAspect, sortedEvents, zoom, stability, zoomIn, zoomOut,
-      hold, anticipate, zoomLead, smoothing, highlight, cursorStyle, cursorSize,
+      hold, anticipate, zoomLead, mouseZoomEnabled, smoothing, highlight, cursorStyle, cursorSize,
       highlightColor, cursorVisibility, cursorHideIdle, bg, paddingPct, borderRadius, exportAspect,
       exportFormat, exportFps, compression, exportResolution, crfValue, bgImagePath, bgPresetId,
       shadowEnabled, shadowStrength, encoderPreset, rateMode, bitrateMbps,
       trimStart, trimEnd, cutRanges,
-      splitPoints, globalSpeed, speedSegments, blurRegions, keystrokesEnabled, keystrokeSize, textOverlays,
+      splitPoints, globalSpeed, speedSegments, blurRegions, highlightRegions, keystrokesEnabled, keystrokeSize, textOverlays,
       mediaOverlays, monitorIndex, roiEnabled, roi,
     ]
   );
@@ -1068,7 +1129,8 @@ export default function App() {
     cutRanges.length > 0 ||
     speedSegments.length > 0 ||
     Math.abs(globalSpeed - 1) > 0.001 ||
-    blurRegions.length > 0;
+    blurRegions.length > 0 ||
+    highlightRegions.length > 0;
   const projectDirty = hasProjectContent && currentCanonical !== lastSavedCanonical;
   const projectName = projectPath ? projectNameFromPath(projectPath) : "Project mới";
 
@@ -1197,6 +1259,8 @@ export default function App() {
     setGlobalSpeed(e.globalSpeed);
     setSpeedSegments(e.speedSegments);
     setBlurRegions(e.blurRegions);
+    setHighlightRegions(e.highlightRegions);
+    setMouseZoomEnabled(e.mouseZoomEnabled);
     setKeystrokesEnabled(e.keystrokesEnabled);
     setKeystrokeSize(e.keystrokeSize);
     setTextOverlays(e.textOverlays);
@@ -1235,6 +1299,7 @@ export default function App() {
     setSelectedTextId(null);
     setSelectedMediaId(null);
     setSelectedBlurId(null);
+    setSelectedHighlightId(null);
     setSelectedSpeedId(null);
     setSelectedClick(null);
   }
@@ -1243,6 +1308,7 @@ export default function App() {
     if (id !== null) {
       setSelectedMediaId(null);
       setSelectedBlurId(null);
+      setSelectedHighlightId(null);
       setSelectedSpeedId(null);
       setSelectedClick(null);
       setRightContextDismissed(false);
@@ -1253,6 +1319,7 @@ export default function App() {
     if (id !== null) {
       setSelectedTextId(null);
       setSelectedBlurId(null);
+      setSelectedHighlightId(null);
       setSelectedSpeedId(null);
       setSelectedClick(null);
       setRightContextDismissed(false);
@@ -1263,6 +1330,18 @@ export default function App() {
     if (id !== null) {
       setSelectedTextId(null);
       setSelectedMediaId(null);
+      setSelectedHighlightId(null);
+      setSelectedSpeedId(null);
+      setSelectedClick(null);
+      setRightContextDismissed(false);
+    }
+  }
+  function selectHighlight(id: number | null) {
+    setSelectedHighlightId(id);
+    if (id !== null) {
+      setSelectedTextId(null);
+      setSelectedMediaId(null);
+      setSelectedBlurId(null);
       setSelectedSpeedId(null);
       setSelectedClick(null);
       setRightContextDismissed(false);
@@ -1274,6 +1353,7 @@ export default function App() {
       setSelectedTextId(null);
       setSelectedMediaId(null);
       setSelectedBlurId(null);
+      setSelectedHighlightId(null);
       setSelectedClick(null);
       setRightContextDismissed(false);
     }
@@ -1284,6 +1364,7 @@ export default function App() {
       setSelectedTextId(null);
       setSelectedMediaId(null);
       setSelectedBlurId(null);
+      setSelectedHighlightId(null);
       setSelectedSpeedId(null);
       setRightContextDismissed(false);
     }
@@ -1359,6 +1440,12 @@ export default function App() {
       localStorage.setItem("ssr.recordCountdown", countdownEnabled ? "1" : "0");
     } catch { /* bỏ qua */ }
   }, [countdownEnabled]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("ssr.mouseZoom", mouseZoomEnabled ? "1" : "0");
+    } catch { /* bỏ qua */ }
+  }, [mouseZoomEnabled]);
 
   function clearCountdownTimer() {
     if (countdownTimerRef.current !== null) {
@@ -1532,6 +1619,8 @@ export default function App() {
     setGlobalSpeed(e.globalSpeed);
     setSpeedSegments(e.speedSegments);
     setBlurRegions(e.blurRegions);
+    setHighlightRegions(e.highlightRegions);
+    setMouseZoomEnabled(e.mouseZoomEnabled);
     setKeystrokesEnabled(e.keystrokesEnabled);
     setKeystrokeSize(e.keystrokeSize);
     setTextOverlays(e.textOverlays);
@@ -1887,18 +1976,50 @@ export default function App() {
           : startCut
           ? Math.min(activeTrimEnd, startCut.end + 0.001)
           : time;
-      if (Math.abs(v.currentTime - startPos) > 0.04) v.currentTime = startPos;
-      v.play().catch(() => {});
+      // Đồng hồ ảo: bình thường bám video.currentTime; khi vùng nổi bật đóng
+      // băng hình thì video dừng tại start của vùng còn playhead vẫn chạy tiếp
+      // theo tốc độ hiệu dụng, hết vùng video nhảy tới playhead và phát tiếp.
+      let virtualT = startPos;
+      let lastPerf = performance.now();
+      const startFreeze = freezeRegionAt(highlightRegionsRef.current, startPos);
+      if (startFreeze) {
+        v.pause();
+        if (Math.abs(v.currentTime - startFreeze.start) > 0.04) v.currentTime = startFreeze.start;
+      } else {
+        if (Math.abs(v.currentTime - startPos) > 0.04) v.currentTime = startPos;
+        v.play().catch(() => {});
+      }
       const tickVideo = () => {
-        let curT = v.currentTime;
+        const now = performance.now();
+        const dt = Math.min(0.25, Math.max(0, (now - lastPerf) / 1000));
+        lastPerf = now;
+        const freeze = freezeRegionAt(highlightRegionsRef.current, virtualT);
+        let curT: number;
+        if (freeze) {
+          if (!v.paused) v.pause();
+          if (Math.abs(v.currentTime - freeze.start) > 0.04) v.currentTime = freeze.start;
+          const sp = speedRef.current;
+          virtualT += dt * effectiveSpeedAt(virtualT, sp.globalSpeed, sp.speedSegments);
+          curT = virtualT;
+        } else {
+          if (v.paused && !v.ended) {
+            if (Math.abs(v.currentTime - virtualT) > 0.04) v.currentTime = virtualT;
+            v.play().catch(() => {});
+          }
+          curT = v.currentTime;
+          virtualT = curT;
+        }
         // Phát qua đoạn cắt ripple: nhảy thẳng tới cuối đoạn cắt.
         const cut = cutAt(curT, cutRanges);
         if (cut && cut.end < activeTrimEnd) {
-          v.currentTime = cut.end + 0.001;
-          curT = cut.end + 0.001;
+          virtualT = cut.end + 0.001;
+          curT = virtualT;
+          const f2 = freezeRegionAt(highlightRegionsRef.current, curT);
+          v.currentTime = f2 ? f2.start : curT;
+          if (!f2 && v.paused) v.play().catch(() => {});
         }
         const stopAt = duration > 0 ? activeTrimEnd : duration;
-        if (v.ended || (stopAt > 0 && curT >= stopAt)) {
+        if ((!freeze && v.ended) || (stopAt > 0 && curT >= stopAt)) {
           setTime(stopAt);
           v.currentTime = stopAt;
           setPlaying(false);
@@ -1915,6 +2036,19 @@ export default function App() {
     }
     setPlaying(false);
   }, [playing, duration, videoUrl, activeTrimStart, activeTrimEnd, cutRanges]);
+
+  // Đang dừng mà bật/tắt đóng băng hình: khung hình hiện đúng frame đóng băng
+  // (hoặc frame tại playhead khi tắt) ngay, không chờ seek/phát.
+  useEffect(() => {
+    if (playing) return;
+    const v = videoRef.current;
+    if (!v || !videoUrl) return;
+    const freeze = freezeRegionAt(highlightRegions, time);
+    const target = freeze ? freeze.start : time;
+    if (Math.abs(v.currentTime - target) > 0.04) v.currentTime = target;
+    // Chỉ chạy khi danh sách vùng/trạng thái phát đổi; seek đã tự đặt frame.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [highlightRegions, playing, videoUrl]);
 
   // Preview: playbackRate = tốc độ hiệu dụng tại playhead (đoạn riêng thắng
   // toàn cục), cập nhật liên tục khi playhead qua biên đoạn tốc độ.
@@ -1935,7 +2069,8 @@ export default function App() {
     setTime(clamped);
     const v = videoRef.current;
     if (v && videoUrl) {
-      v.currentTime = clamped;
+      const freeze = freezeRegionAt(highlightRegionsRef.current, clamped);
+      v.currentTime = freeze ? freeze.start : clamped;
     }
   }
 
@@ -1977,16 +2112,20 @@ export default function App() {
     setTrimEnd(dur);
   }
 
-  const cam = cameraAt(clusters, time, camCfg);
+  // Đóng băng hình: camera + con trỏ + ripple đứng yên tại start của vùng,
+  // khớp export (scene_t); chữ/media/viền vẫn theo playhead thật.
+  const activeFreeze = freezeRegionAt(highlightRegions, time);
+  const sceneTime = activeFreeze ? activeFreeze.start : time;
+  const cam = cameraAt(clusters, sceneTime, camCfg);
   const { scale, cxEff, cyEff, k } = cam;
-  const cur = cursorAt(sortedEvents, activeClicks, time, smoothing);
+  const cur = cursorAt(sortedEvents, activeClicks, sceneTime, smoothing);
 
   // Ripple preview: chỉ hiện khi dt >= 0, neo đúng điểm click trong đoạn cắt.
   const activeRipples =
     highlight > 0
       ? activeClicks
           .map((c, idx) => {
-            const dt = time - c.t / 1000;
+            const dt = sceneTime - c.t / 1000;
             if (dt < 0 || dt > RIPPLE_DURATION) return null;
             const p = dt / RIPPLE_DURATION;
             const ease = 1 - Math.pow(1 - p, 3);
@@ -2003,7 +2142,7 @@ export default function App() {
 
   let pressScale = 1;
   for (const c of activeClicks) {
-    const dt = time - c.t / 1000;
+    const dt = sceneTime - c.t / 1000;
     if (dt >= 0 && dt <= CLICK_PRESS_DURATION) {
       const s = 1 - 0.16 * Math.sin((dt / CLICK_PRESS_DURATION) * Math.PI);
       if (s < pressScale) pressScale = s;
@@ -2011,21 +2150,21 @@ export default function App() {
   }
 
   const cursorIdle = (() => {
-    if (!cursorHideIdle || time <= 1.2) return false;
-    if (activeClicks.some((c) => Math.abs(time - c.t / 1000) <= 1.2)) return false;
+    if (!cursorHideIdle || sceneTime <= 1.2) return false;
+    if (activeClicks.some((c) => Math.abs(sceneTime - c.t / 1000) <= 1.2)) return false;
     // Lần cuối chuột còn di chuyển (vị trí khác hiện tại) cách đây bao lâu?
     let lo = 0;
     let hi = sortedEvents.length;
     while (lo < hi) {
       const mid = (lo + hi) >> 1;
-      if (sortedEvents[mid].t / 1000 <= time) lo = mid + 1;
+      if (sortedEvents[mid].t / 1000 <= sceneTime) lo = mid + 1;
       else hi = mid;
     }
     let steps = 0;
     for (let i = lo - 1; i >= 0 && steps < 4000; i -= 1, steps += 1) {
       const e = sortedEvents[i];
       if (Math.hypot(e.x - cur.x, e.y - cur.y) > 0.0015) {
-        return time - e.t / 1000 > 1.2;
+        return sceneTime - e.t / 1000 > 1.2;
       }
     }
     return true;
@@ -2033,7 +2172,7 @@ export default function App() {
   const cursorVisible =
     cursorVisibility === "always" ||
     activeClicks.some((c) => {
-      const dt = time - c.t / 1000;
+      const dt = sceneTime - c.t / 1000;
       return dt >= -0.2 && dt <= 0.9;
     });
   const cursorStyleDef = CURSOR_STYLES.find((s) => s.id === cursorStyle) ?? CURSOR_STYLES[0];
@@ -2152,6 +2291,50 @@ export default function App() {
     setBlurRegions((prev) => [...prev, item].sort((a, b) => a.start - b.start));
     selectBlur(item.id);
     setStatus({ text: "Đã thêm vùng mờ — kéo trên khung hình để đặt đúng chỗ dữ liệu nhạy cảm.", tone: "ok" });
+  }
+
+  // ── Vùng nổi bật: vùng chọn giữ nét, nền ngoài vùng mờ/tối + viền màu ────
+  function patchHighlight(id: number, patch: Partial<HighlightRegion>) {
+    setHighlightRegions((prev) => prev.map((o) => (o.id === id ? { ...o, ...patch } : o)));
+  }
+  function addHighlightRegion(rect?: { x: number; y: number; w: number; h: number }) {
+    if (!videoUrl) return;
+    const start = Math.max(0, Math.min(time, Math.max(0, duration - 0.5)));
+    const item: HighlightRegion = {
+      id: Date.now() + Math.floor(Math.random() * 1000),
+      start,
+      end: Math.min(duration > 0 ? duration : start + 3, start + 3),
+      x: rect?.x ?? 0.25,
+      y: rect?.y ?? 0.25,
+      w: rect?.w ?? 0.5,
+      h: rect?.h ?? 0.45,
+      blurEnabled: false,
+      blurStrength: 12,
+      dimEnabled: true,
+      dimColor: "#000000",
+      dimOpacity: 0.55,
+      borderColor: "#35a7ff",
+      borderWidth: 2,
+      borderRadius: 6,
+      borderStyle: "solid",
+      freezeFrame: false,
+    };
+    setHighlightRegions((prev) => [...prev, item].sort((a, b) => a.start - b.start));
+    selectHighlight(item.id);
+    setStatus({
+      text: "Đã thêm vùng nổi bật — kéo để di chuyển, kéo góc để đổi cỡ, chỉnh viền/nền ở panel.",
+      tone: "ok",
+    });
+  }
+  function startDrawingHighlight() {
+    if (!videoUrl) return;
+    setDrawingHighlight(true);
+    setHighlightDraft(null);
+    highlightDrawRef.current = null;
+    setStatus({
+      text: "Kéo chuột trên khung hình để khoanh vùng muốn làm nổi bật.",
+      tone: "idle",
+    });
   }
 
   // Keycap phím tắt đang hiện tại playhead (hiện 1.4s sau khi bấm).
@@ -2391,6 +2574,7 @@ export default function App() {
     setSpeedSegments([]);
     setSelectedSpeedId(null);
     setBlurRegions([]);
+    setHighlightRegions([]);
     setSelRange(null);
     setSelectedBlurId(null);
     setMissingMediaIds([]);
@@ -2616,6 +2800,7 @@ export default function App() {
         setSpeedSegments([]);
         setSelectedSpeedId(null);
         setBlurRegions([]);
+        setHighlightRegions([]);
         setSelRange(null);
         setSelectedBlurId(null);
         setSelectedTextId(null);
@@ -2658,6 +2843,7 @@ export default function App() {
     setSpeedSegments([]);
     setSelectedSpeedId(null);
     setBlurRegions([]);
+    setHighlightRegions([]);
     setSelRange(null);
     setSelectedBlurId(null);
     setMissingMediaIds([]);
@@ -2697,6 +2883,7 @@ export default function App() {
       setSpeedSegments([]);
       setSelectedSpeedId(null);
       setBlurRegions([]);
+      setHighlightRegions([]);
       setSelRange(null);
       setSelectedBlurId(null);
       setSelectedTextId(null);
@@ -2759,6 +2946,8 @@ export default function App() {
         globalSpeed,
         speedSegments,
         blurRegions,
+        highlightRegions,
+        mouseZoomEnabled,
         keystrokesEnabled,
         keystrokeSize,
         resolution: exportResolution,
@@ -2835,22 +3024,28 @@ export default function App() {
     return idx >= 0 ? { o: mediaOverlays[idx], layerIdx: idx } : null;
   })();
   const selectedBlur = blurRegions.find((o) => o.id === selectedBlurId) ?? null;
+  const selectedHighlight =
+    highlightRegions.find((o) => o.id === selectedHighlightId) ?? null;
   const selectedSpeed = speedSegments.find((o) => o.id === selectedSpeedId) ?? null;
   const totalObjects =
     textOverlays.length +
     mediaOverlays.length +
     blurRegions.length +
+    highlightRegions.length +
     cutRanges.length +
     speedSegments.length;
 
   const objectsPanelOpen = !leftCollapsed && leftTab === "objects";
-  const activeContextKind: "text" | "media" | "blur" | "speed" | "click" | "range" | null =
+  const activeContextKind:
+    | "text" | "media" | "blur" | "highlight" | "speed" | "click" | "range" | null =
     selectedText
       ? "text"
       : selectedMediaEntry
       ? "media"
       : selectedBlur
       ? "blur"
+      : selectedHighlight
+      ? "highlight"
       : selectedSpeed
       ? "speed"
       : selectedClick
@@ -2866,6 +3061,7 @@ export default function App() {
       (activeContextKind === "text" ||
         activeContextKind === "media" ||
         activeContextKind === "blur" ||
+        activeContextKind === "highlight" ||
         activeContextKind === "speed")
     );
 
@@ -2876,6 +3072,8 @@ export default function App() {
       ? `${selectedMediaEntry?.o.kind === "video" ? "Video" : "Ảnh"}: ${selectedMediaEntry?.o.name ?? ""}`
       : activeContextKind === "blur"
       ? `Vùng mờ (${selectedBlur?.mode === "pixelate" ? "Pixelate" : "Blur"})`
+      : activeContextKind === "highlight"
+      ? "Vùng nổi bật"
       : activeContextKind === "speed"
       ? `Đoạn tốc độ ${selectedSpeed?.speed ?? 1}×`
       : activeContextKind === "click"
@@ -3270,6 +3468,182 @@ export default function App() {
         >
           Xóa vùng mờ
         </button>
+      </div>
+    );
+  }
+
+
+  function renderHighlightDetail(o: HighlightRegion) {
+    return (
+      <div className="text-detail">
+        <div className="text-times">
+          <label>
+            Từ (s)
+            <input
+              type="number"
+              className="pro-input small"
+              min={0}
+              step={0.1}
+              value={Number(o.start.toFixed(1))}
+              onChange={(e) => patchHighlight(o.id, { start: Math.max(0, Number(e.target.value) || 0) })}
+            />
+          </label>
+          <label>
+            Đến (s)
+            <input
+              type="number"
+              className="pro-input small"
+              min={0}
+              step={0.1}
+              value={Number(o.end.toFixed(1))}
+              onChange={(e) =>
+                patchHighlight(o.id, { end: Math.max(o.start + 0.1, Number(e.target.value) || 0) })
+              }
+            />
+          </label>
+        </div>
+        <label className="check-row">
+          <input
+            type="checkbox"
+            checked={o.freezeFrame}
+            onChange={(e) => patchHighlight(o.id, { freezeFrame: e.target.checked })}
+          />
+          <span>Đóng băng hình khi vùng hiện</span>
+        </label>
+        <p className="hint-text">
+          {o.freezeFrame
+            ? "Hình dừng tại thời điểm bắt đầu vùng; chữ/chèn vẫn chạy theo timeline."
+            : "Video chạy tiếp trong lúc vùng hiện (mặc định)."}
+        </p>
+        <label className="check-row">
+          <input
+            type="checkbox"
+            checked={o.blurEnabled}
+            onChange={(e) => patchHighlight(o.id, { blurEnabled: e.target.checked })}
+          />
+          <span>Làm mờ nền ngoài vùng</span>
+        </label>
+        {o.blurEnabled && (
+          <SliderRow
+            label="Cường độ mờ nền"
+            valueText={String(Math.round(o.blurStrength))}
+            min={2}
+            max={40}
+            step={1}
+            value={o.blurStrength}
+            onChange={(v) => patchHighlight(o.id, { blurStrength: v })}
+          />
+        )}
+        <label className="check-row">
+          <input
+            type="checkbox"
+            checked={o.dimEnabled}
+            onChange={(e) => patchHighlight(o.id, { dimEnabled: e.target.checked })}
+          />
+          <span>Phủ tối nền ngoài vùng (dim)</span>
+        </label>
+        <div className="text-times">
+          {o.dimEnabled && (
+            <label>
+              Màu nền
+              <input
+                type="color"
+                className="color-input"
+                value={o.dimColor}
+                onChange={(e) => patchHighlight(o.id, { dimColor: e.target.value })}
+              />
+            </label>
+          )}
+          <label>
+            Màu viền
+            <input
+              type="color"
+              className="color-input"
+              value={o.borderColor}
+              onChange={(e) => patchHighlight(o.id, { borderColor: e.target.value })}
+            />
+          </label>
+        </div>
+        {o.dimEnabled && (
+          <SliderRow
+            label="Độ đậm màu nền"
+            valueText={`${Math.round(o.dimOpacity * 100)}%`}
+            min={0}
+            max={0.85}
+            step={0.05}
+            value={o.dimOpacity}
+            onChange={(v) => patchHighlight(o.id, { dimOpacity: v })}
+          />
+        )}
+        <SliderRow
+          label="Độ dày viền"
+          valueText={o.borderWidth === 0 ? "Không viền" : `${Math.round(o.borderWidth)}px`}
+          min={0}
+          max={16}
+          step={1}
+          value={o.borderWidth}
+          onChange={(v) => patchHighlight(o.id, { borderWidth: v })}
+        />
+        <SliderRow
+          label="Bo góc vùng"
+          valueText={`${Math.round(o.borderRadius)}px`}
+          min={0}
+          max={24}
+          step={1}
+          value={o.borderRadius}
+          onChange={(v) => patchHighlight(o.id, { borderRadius: v })}
+        />
+        {(o.w * 1280 < 24 || (o.h * 1280) / Math.max(0.2, sourceAspect) < 24) && (
+          <p className="hint-text">Vùng đang rất nhỏ (dưới 24×24px) — khó nhìn rõ nội dung.</p>
+        )}
+        {o.w * o.h > 0.9 && o.w < 0.999 && (
+          <p className="hint-text">Vùng chiếm hơn 90% khung hình — highlight gần như không cần thiết.</p>
+        )}
+        {o.x <= 0.001 && o.y <= 0.001 && o.w >= 0.999 && o.h >= 0.999 && (
+          <p className="hint-text">Vùng bằng toàn màn hình: dim/blur nền không có tác dụng.</p>
+        )}
+        <div className="seg-grid cols-2">
+          <button
+            className={"seg-btn" + (o.borderStyle === "solid" ? " on" : "")}
+            onClick={() => patchHighlight(o.id, { borderStyle: "solid" })}
+          >
+            Viền liền
+          </button>
+          <button
+            className={"seg-btn" + (o.borderStyle === "dashed" ? " on" : "")}
+            onClick={() => patchHighlight(o.id, { borderStyle: "dashed" })}
+          >
+            Nét đứt
+          </button>
+        </div>
+        <div className="media-actions">
+          <button
+            className="mini-btn"
+            onClick={() => {
+              const copy: HighlightRegion = {
+                ...o,
+                id: Date.now() + Math.floor(Math.random() * 1000),
+                start: o.end,
+                end: Math.min(duration > 0 ? duration : o.end + 3, o.end + 3),
+              };
+              if (copy.end - copy.start < 0.1) return;
+              setHighlightRegions((prev) => [...prev, copy].sort((a, b) => a.start - b.start));
+              selectHighlight(copy.id);
+              seekTo(copy.start);
+            }}
+          >
+            Nhân đôi tiếp nối
+          </button>
+          <button
+            className="mini-btn danger"
+            onClick={() => {
+              setHighlightRegions((prev) => prev.filter((x) => x.id !== o.id));
+              selectHighlight(null);
+            }}
+          >
+            Xóa vùng nổi bật
+          </button>
+        </div>
       </div>
     );
   }
@@ -3958,6 +4332,26 @@ export default function App() {
 
                       <button
                         className="add-card"
+                        disabled={!videoUrl}
+                        onClick={startDrawingHighlight}
+                      >
+                        <div className="add-card-icon highlight-ic">
+                          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                            <path d="M4 9V5a1 1 0 0 1 1-1h4" />
+                            <path d="M15 4h4a1 1 0 0 1 1 1v4" />
+                            <path d="M20 15v4a1 1 0 0 1-1 1h-4" />
+                            <path d="M9 20H5a1 1 0 0 1-1-1v-4" />
+                            <rect x="9" y="9" width="6" height="6" rx="1" />
+                          </svg>
+                        </div>
+                        <div className="add-card-body">
+                          <b>Thêm vùng nổi bật</b>
+                          <span>Khoanh vùng hiện rõ, nền ngoài mờ/tối</span>
+                        </div>
+                      </button>
+
+                      <button
+                        className="add-card"
                         disabled={!videoUrl || duration <= 0}
                         onClick={addZoomPoint}
                       >
@@ -4195,6 +4589,73 @@ export default function App() {
                       )}
                     </div>
 
+
+                    {/* Nhóm Vùng nổi bật */}
+                    <div className="obj-group">
+                      <div className="obj-group-head">
+                        <button
+                          className="obj-group-toggle"
+                          onClick={() => setObjGroups((g) => ({ ...g, highlight: !g.highlight }))}
+                        >
+                          <svg className={"text-row-chev" + (objGroups.highlight ? " open" : "")} width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                            <polyline points="6 9 12 15 18 9" />
+                          </svg>
+                          <span>Vùng nổi bật</span>
+                          <span className="obj-count">{highlightRegions.length}</span>
+                        </button>
+                        <button
+                          className="mini-btn"
+                          disabled={!videoUrl}
+                          title="Khoanh vùng nổi bật trên khung hình"
+                          onClick={startDrawingHighlight}
+                        >
+                          + Nổi bật
+                        </button>
+                      </div>
+                      {objGroups.highlight && (
+                        <div className="obj-group-body">
+                          {highlightRegions.length === 0 ? (
+                            <p className="hint-text">Chưa có vùng nổi bật.</p>
+                          ) : (
+                            [...highlightRegions]
+                              .sort((a, b) => a.start - b.start)
+                              .map((o) => {
+                                const expanded = selectedHighlightId === o.id;
+                                return (
+                                  <div key={o.id} className={"text-card" + (expanded ? " on" : "")}>
+                                    <button
+                                      className="text-row"
+                                      onClick={() => {
+                                        if (expanded) selectHighlight(null);
+                                        else {
+                                          selectHighlight(o.id);
+                                          seekTo(o.start);
+                                        }
+                                      }}
+                                    >
+                                      <span
+                                        className="text-row-pill"
+                                        style={{ border: `2px ${o.borderStyle} ${o.borderColor}` }}
+                                      >
+                                        {o.freezeFrame ? "Đóng băng" : "Chạy tiếp"}
+                                        {o.blurEnabled ? " · mờ nền" : ""}
+                                      </span>
+                                      <span className="text-row-time">
+                                        {fmtTimecode(o.start)}–{fmtTimecode(o.end)}
+                                      </span>
+                                      <svg className={"text-row-chev" + (expanded ? " open" : "")} width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                        <polyline points="6 9 12 15 18 9" />
+                                      </svg>
+                                    </button>
+                                    {expanded && renderHighlightDetail(o)}
+                                  </div>
+                                );
+                              })
+                          )}
+                        </div>
+                      )}
+                    </div>
+
                     {/* Nhóm Đoạn cắt (ripple) */}
                     <div className="obj-group">
                       <div className="obj-group-head">
@@ -4381,6 +4842,24 @@ export default function App() {
                 {leftTab === "record" && (
                   <>
                     <div className="panel-section">
+                      <div className="insp-title">Zoom theo chuột</div>
+                      <label className="check-row">
+                        <input
+                          type="checkbox"
+                          checked={mouseZoomEnabled}
+                          disabled={recording || countdownStage !== "idle"}
+                          onChange={(e) => setMouseZoomEnabled(e.target.checked)}
+                        />
+                        <span>Zoom theo chuột / click</span>
+                      </label>
+                      <p className="hint-text">
+                        {mouseZoomEnabled
+                          ? "Camera tự phóng to và lia theo từng cú click như hiện tại."
+                          : "Tắt: chỉ quay màn hình bình thường, không zoom theo chuột."}
+                      </p>
+                    </div>
+
+                    <div className="panel-section">
                       <div className="insp-title">Đếm ngược trước khi quay</div>
                       <label className="check-row">
                         <input
@@ -4528,7 +5007,8 @@ export default function App() {
               if (
                 !target.closest(".text-overlay") &&
                 !target.closest(".media-overlay") &&
-                !target.closest(".blur-region")
+                !target.closest(".blur-region") &&
+                !target.closest(".highlight-region")
               ) {
                 clearObjectSelection();
               }
@@ -4597,6 +5077,232 @@ export default function App() {
                             }}
                           />
                         ))}
+                        {(() => {
+                          // Hợp nhất mask mọi vùng đang hiện: nền ngoài MỌI vùng chỉ
+                          // dim/blur 1 lần (mạnh nhất), không cộng dồn — khớp export.
+                          const active = highlightRegions.filter(
+                            (o) => time >= o.start && time <= o.end
+                          );
+                          if (active.length === 0) return null;
+                          let dim: { color: string; opacity: number } | null = null;
+                          let blurPx = 0;
+                          for (const o of active) {
+                            const fade = highlightFadeAlpha(o, time);
+                            const full = o.x <= 0.001 && o.y <= 0.001 && o.w >= 0.999 && o.h >= 0.999;
+                            if (full) continue;
+                            if (o.dimEnabled) {
+                              const eff = o.dimOpacity * fade;
+                              if (eff > 0.001 && (!dim || eff > dim.opacity)) {
+                                dim = { color: o.dimColor, opacity: eff };
+                              }
+                            }
+                            if (o.blurEnabled) {
+                              blurPx = Math.max(blurPx, (o.blurStrength * fade) / 1.6);
+                            }
+                          }
+                          if (!dim && blurPx < 0.5) return null;
+                          const xs = [0, 1, ...active.flatMap((o) => [o.x, o.x + o.w])]
+                            .map((v) => Math.min(1, Math.max(0, v)))
+                            .sort((a, b) => a - b)
+                            .filter((v, i, arr) => i === 0 || v - arr[i - 1] > 1e-6);
+                          const ys = [0, 1, ...active.flatMap((o) => [o.y, o.y + o.h])]
+                            .map((v) => Math.min(1, Math.max(0, v)))
+                            .sort((a, b) => a - b)
+                            .filter((v, i, arr) => i === 0 || v - arr[i - 1] > 1e-6);
+                          const cells: { x: number; y: number; w: number; h: number }[] = [];
+                          for (let yi = 0; yi + 1 < ys.length; yi += 1) {
+                            for (let xi = 0; xi + 1 < xs.length; xi += 1) {
+                              const cx = (xs[xi] + xs[xi + 1]) / 2;
+                              const cy = (ys[yi] + ys[yi + 1]) / 2;
+                              const inside = active.some(
+                                (o) => cx >= o.x && cx < o.x + o.w && cy >= o.y && cy < o.y + o.h
+                              );
+                              if (!inside) {
+                                cells.push({
+                                  x: xs[xi],
+                                  y: ys[yi],
+                                  w: xs[xi + 1] - xs[xi],
+                                  h: ys[yi + 1] - ys[yi],
+                                });
+                              }
+                            }
+                          }
+                          const stripStyle = {
+                            background: dim ? hexToRgba(dim.color, dim.opacity) : "transparent",
+                            backdropFilter: blurPx >= 0.5 ? `blur(${blurPx.toFixed(1)}px)` : undefined,
+                            WebkitBackdropFilter:
+                              blurPx >= 0.5 ? `blur(${blurPx.toFixed(1)}px)` : undefined,
+                          } as const;
+                          return (
+                            <div className="highlight-layer">
+                              {cells.map((c, i) => (
+                                <div
+                                  key={i}
+                                  className="highlight-strip"
+                                  style={{
+                                    ...stripStyle,
+                                    left: `${c.x * 100}%`,
+                                    top: `${c.y * 100}%`,
+                                    width: `${c.w * 100}%`,
+                                    height: `${c.h * 100}%`,
+                                  }}
+                                />
+                              ))}
+                            </div>
+                          );
+                        })()}
+                        {highlightRegions
+                          .filter(
+                            (o) => (time >= o.start && time <= o.end) || selectedHighlightId === o.id
+                          )
+                          .map((o) => {
+                            const active = time >= o.start && time <= o.end;
+                            const fade = active ? highlightFadeAlpha(o, time) : 1;
+                            return (
+                              <div key={o.id} className="highlight-layer">
+                                <div
+                                  className={
+                                    "highlight-region" + (selectedHighlightId === o.id ? " selected" : "")
+                                  }
+                                  title="Vùng nổi bật — kéo để di chuyển, kéo góc để đổi cỡ"
+                                  style={{
+                                    left: `${o.x * 100}%`,
+                                    top: `${o.y * 100}%`,
+                                    width: `${o.w * 100}%`,
+                                    height: `${o.h * 100}%`,
+                                    border:
+                                      o.borderWidth > 0
+                                        ? `${(o.borderWidth / 12.8).toFixed(3)}cqw ${o.borderStyle} ${hexToRgba(o.borderColor, fade)}`
+                                        : undefined,
+                                    borderRadius: `${(o.borderRadius / 12.8).toFixed(3)}cqw`,
+                                  }}
+                                  onPointerDown={(e) => {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    selectHighlight(o.id);
+                                    const screenEl = e.currentTarget.closest(".screen") as HTMLElement;
+                                    highlightDragRef.current = {
+                                      id: o.id,
+                                      mode: "move",
+                                      startX: e.clientX,
+                                      startY: e.clientY,
+                                      orig: o,
+                                      rect: screenEl.getBoundingClientRect(),
+                                    };
+                                    e.currentTarget.setPointerCapture(e.pointerId);
+                                  }}
+                                  onPointerMove={(e) => {
+                                    const d = highlightDragRef.current;
+                                    if (!d || d.id !== o.id) return;
+                                    const dx = (e.clientX - d.startX) / Math.max(1, d.rect.width) / scale;
+                                    const dy = (e.clientY - d.startY) / Math.max(1, d.rect.height) / scale;
+                                    if (d.mode === "resize") {
+                                      patchHighlight(o.id, {
+                                        w: clampNum(d.orig.w + dx, 0.03, 1 - d.orig.x),
+                                        h: clampNum(d.orig.h + dy, 0.03, 1 - d.orig.y),
+                                      });
+                                    } else {
+                                      patchHighlight(o.id, {
+                                        x: clampNum(d.orig.x + dx, 0, 1 - d.orig.w),
+                                        y: clampNum(d.orig.y + dy, 0, 1 - d.orig.h),
+                                      });
+                                    }
+                                  }}
+                                  onPointerUp={() => {
+                                    highlightDragRef.current = null;
+                                  }}
+                                  onPointerCancel={() => {
+                                    highlightDragRef.current = null;
+                                  }}
+                                >
+                                  {selectedHighlightId === o.id && (
+                                    <div
+                                      className="media-resize-handle"
+                                      title="Kéo để đổi cỡ vùng nổi bật"
+                                      onPointerDown={(e) => {
+                                        e.preventDefault();
+                                        e.stopPropagation();
+                                        const screenEl = e.currentTarget.closest(".screen") as HTMLElement;
+                                        highlightDragRef.current = {
+                                          id: o.id,
+                                          mode: "resize",
+                                          startX: e.clientX,
+                                          startY: e.clientY,
+                                          orig: o,
+                                          rect: screenEl.getBoundingClientRect(),
+                                        };
+                                        e.currentTarget.parentElement!.setPointerCapture(e.pointerId);
+                                      }}
+                                    />
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        {drawingHighlight && (
+                          <div
+                            className="highlight-draw-overlay"
+                            title="Kéo chuột để khoanh vùng nổi bật"
+                            onPointerDown={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              const fx = (e.clientX - rect.left) / Math.max(1, rect.width);
+                              const fy = (e.clientY - rect.top) / Math.max(1, rect.height);
+                              const sx = clampNum(cxEff + (fx - 0.5) / scale, 0, 1);
+                              const sy = clampNum(cyEff + (fy - 0.5) / scale, 0, 1);
+                              highlightDrawRef.current = { x: sx, y: sy };
+                              setHighlightDraft({ x: sx, y: sy, w: 0, h: 0 });
+                              e.currentTarget.setPointerCapture(e.pointerId);
+                            }}
+                            onPointerMove={(e) => {
+                              const a = highlightDrawRef.current;
+                              if (!a) return;
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              const fx = (e.clientX - rect.left) / Math.max(1, rect.width);
+                              const fy = (e.clientY - rect.top) / Math.max(1, rect.height);
+                              const sx = clampNum(cxEff + (fx - 0.5) / scale, 0, 1);
+                              const sy = clampNum(cyEff + (fy - 0.5) / scale, 0, 1);
+                              setHighlightDraft({
+                                x: Math.min(a.x, sx),
+                                y: Math.min(a.y, sy),
+                                w: Math.abs(sx - a.x),
+                                h: Math.abs(sy - a.y),
+                              });
+                            }}
+                            onPointerUp={() => {
+                              const draft = highlightDraft;
+                              highlightDrawRef.current = null;
+                              setDrawingHighlight(false);
+                              setHighlightDraft(null);
+                              if (draft && draft.w >= 0.03 && draft.h >= 0.03) {
+                                addHighlightRegion(draft);
+                              } else {
+                                setStatus({
+                                  text: "Khoanh vùng quá nhỏ — đã hủy. Bấm Thêm vùng nổi bật rồi kéo rộng hơn.",
+                                  tone: "err",
+                                });
+                              }
+                            }}
+                            onPointerCancel={() => {
+                              highlightDrawRef.current = null;
+                              setDrawingHighlight(false);
+                              setHighlightDraft(null);
+                            }}
+                          >
+                            {highlightDraft && (
+                              <div
+                                className="highlight-draft"
+                                style={{
+                                  left: `${highlightDraft.x * 100}%`,
+                                  top: `${highlightDraft.y * 100}%`,
+                                  width: `${highlightDraft.w * 100}%`,
+                                  height: `${highlightDraft.h * 100}%`,
+                                }}
+                              />
+                            )}
+                          </div>
+                        )}
                         {blurRegions
                           .filter((o) => (time >= o.start && time <= o.end) || selectedBlurId === o.id)
                           .map((o) => (
@@ -5519,6 +6225,35 @@ export default function App() {
                   </div>
                 </div>
 
+
+                {/* Lane: Vùng nổi bật */}
+                <div className="tl-lane compact">
+                  <span className="lane-label">Nổi bật</span>
+                  <div className="lane-track">
+                    {duration > 0 &&
+                      highlightRegions.map((o) => (
+                        <button
+                          key={o.id}
+                          className={"tl-highlight-block" + (selectedHighlightId === o.id ? " active" : "")}
+                          title={`Vùng nổi bật${o.freezeFrame ? " (đóng băng hình)" : ""} · ${fmtTimecode(o.start)} – ${fmtTimecode(o.end)}`}
+                          style={{
+                            left: `${(o.start / duration) * 100}%`,
+                            width: `${Math.max(2, ((o.end - o.start) / duration) * 100)}%`,
+                            borderColor: o.borderColor,
+                          }}
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            selectHighlight(o.id);
+                            seekTo(o.start);
+                          }}
+                        >
+                          {o.freezeFrame ? "Đóng băng" : "Nổi bật"}
+                        </button>
+                      ))}
+                  </div>
+                </div>
+
                 {/* Playhead */}
                 {duration > 0 && (
                   <div
@@ -5630,6 +6365,8 @@ export default function App() {
                               : "ẢNH"
                             : activeContextKind === "blur"
                             ? "VÙNG MỜ"
+                            : activeContextKind === "highlight"
+                            ? "NỔI BẬT"
                             : activeContextKind === "speed"
                             ? "TỐC ĐỘ"
                             : activeContextKind === "click"
@@ -5655,6 +6392,9 @@ export default function App() {
                       selectedMediaEntry &&
                       renderMediaDetail(selectedMediaEntry.o, selectedMediaEntry.layerIdx)}
                     {activeContextKind === "blur" && selectedBlur && renderBlurDetail(selectedBlur)}
+                    {activeContextKind === "highlight" &&
+                      selectedHighlight &&
+                      renderHighlightDetail(selectedHighlight)}
                     {activeContextKind === "speed" &&
                       selectedSpeed &&
                       renderSpeedDetail(selectedSpeed)}
@@ -5828,7 +6568,9 @@ export default function App() {
                               <span className="quick-link-text">
                                 <b>Camera & Zoom</b>
                                 <span>
-                                  {zoom.toFixed(2)}× · {anticipate ? `đón đầu ${zoomLead.toFixed(1)}s` : `vào ${zoomIn.toFixed(1)}s`}
+                                  {mouseZoomEnabled
+                                    ? `${zoom.toFixed(2)}× · ${anticipate ? `đón đầu ${zoomLead.toFixed(1)}s` : `vào ${zoomIn.toFixed(1)}s`}`
+                                    : "Tắt zoom theo chuột"}
                                 </span>
                               </span>
                               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -5870,6 +6612,21 @@ export default function App() {
                     {rightTab === "camera" && (
                       <div className="insp-section">
                         <div className="insp-title">Camera & Zoom</div>
+                        <label className="check-row">
+                          <input
+                            type="checkbox"
+                            checked={mouseZoomEnabled}
+                            onChange={(e) => setMouseZoomEnabled(e.target.checked)}
+                          />
+                          <span>Zoom theo chuột / click</span>
+                        </label>
+                        {!mouseZoomEnabled && (
+                          <p className="hint-text">
+                            Đang tắt: video chiếu/quay màn hình bình thường, không cụm zoom nào
+                            được sinh hay áp dụng. Bật lại để dùng các chỉnh camera dưới đây.
+                          </p>
+                        )}
+                        <div className={mouseZoomEnabled ? "" : "ctrl-disabled"}>
                         <SliderRow
                           label="Độ sâu zoom"
                           valueText={`${zoom.toFixed(2)}×`}
@@ -5946,6 +6703,7 @@ export default function App() {
                               {clusters.length} cụm từ {activeClicks.length} click
                             </b>
                           </div>
+                        </div>
                         </div>
                       </div>
                     )}

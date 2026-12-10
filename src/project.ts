@@ -35,6 +35,41 @@ export type ProjectBlurRegion = {
   strength: number;
   mode: "blur" | "pixelate";
 };
+/** Vùng nổi bật: vùng chọn giữ nét + viền màu, nền NGOÀI vùng bị làm mờ
+ *  (tùy chọn) và/hoặc phủ màu tối. x/y/w/h chuẩn hóa 0–1 theo MÀN HÌNH NGUỒN
+ *  (screen space) như vùng mờ nên bám theo nội dung khi camera zoom/pan. */
+export type ProjectHighlightRegion = {
+  id: number;
+  start: number;
+  end: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  /** Làm mờ nền ngoài vùng — tuỳ chọn bổ sung, mặc định TẮT.
+   *  Hiệu ứng chính là dim nền + viền; dim/blur độc lập nhau. */
+  blurEnabled: boolean;
+  /** Cường độ mờ nền 1–40 (thang canvas 1280, mặc định 12). */
+  blurStrength: number;
+  /** Phủ tối/màu nền ngoài vùng — mặc định BẬT. */
+  dimEnabled: boolean;
+  /** Màu phủ nền ngoài vùng (#rrggbb). */
+  dimColor: string;
+  /** Độ đậm màu phủ nền 0–0.85 (mặc định 0.55). */
+  dimOpacity: number;
+  /** Màu viền vùng (#rrggbb, mặc định #35a7ff). */
+  borderColor: string;
+  /** Độ dày viền px ở thang canvas 1280 (mặc định 2, 0 = không viền). */
+  borderWidth: number;
+  /** Bo góc vùng px ở thang canvas 1280 (mặc định 6). */
+  borderRadius: number;
+  borderStyle: "solid" | "dashed";
+  /** Đóng băng hình nguồn tại start trong lúc vùng hiện (mặc định false =
+   *  video chạy tiếp). Chữ/media chèn vẫn theo timeline; camera/con trỏ đóng
+   *  băng cùng khung hình. */
+  freezeFrame: boolean;
+};
+
 export type ProjectTextOverlay = {
   id: number;
   text: string;
@@ -84,6 +119,8 @@ export type ProjectEditorState = {
   hold: number;
   anticipate: boolean;
   zoomLead: number;
+  /** Zoom theo chuột/click: tắt = quay/chiếu màn hình bình thường, không cụm zoom. */
+  mouseZoomEnabled: boolean;
   // Con trỏ & highlight
   smoothing: number;
   highlight: number;
@@ -128,6 +165,8 @@ export type ProjectEditorState = {
   speedSegments: ProjectSpeedSegment[];
   /** Vùng làm mờ dữ liệu nhạy cảm theo thời điểm. */
   blurRegions: ProjectBlurRegion[];
+  /** Vùng nổi bật (nền ngoài vùng mờ/tối, vùng chọn giữ nét + viền màu). */
+  highlightRegions: ProjectHighlightRegion[];
   /** Hiện tổ hợp phím tắt (keycap) trong preview + bản xuất. */
   keystrokesEnabled: boolean;
   keystrokeSize: number;
@@ -286,6 +325,36 @@ export function normalizeProject(raw: unknown): ProjectFile {
       };
     });
 
+  const hex = (v: unknown, fallback: string): string =>
+    typeof v === "string" && /^#[0-9a-fA-F]{6}$/.test(v) ? v : fallback;
+  const hlRaw = Array.isArray(e.highlightRegions) ? e.highlightRegions : [];
+  const highlightRegions: ProjectHighlightRegion[] = hlRaw
+    .filter((x): x is Record<string, unknown> => !!x && typeof x === "object")
+    .map((x, i) => {
+      const start = Math.max(0, num(x.start, 0));
+      const endRaw = num(x.end, start + 3);
+      const hx = clamp(num(x.x, 0.25), 0, 0.98);
+      const hy = clamp(num(x.y, 0.25), 0, 0.98);
+      return {
+        id: num(x.id, i + 1),
+        start,
+        end: endRaw > start ? endRaw : start + 0.1,
+        x: hx,
+        y: hy,
+        w: clamp(num(x.w, 0.5), 0.02, 1 - hx),
+        h: clamp(num(x.h, 0.5), 0.02, 1 - hy),
+        blurEnabled: bool(x.blurEnabled, false),
+        blurStrength: clamp(num(x.blurStrength, 12), 1, 40),
+        dimEnabled: bool(x.dimEnabled, true),
+        dimColor: hex(x.dimColor, "#000000"),
+        dimOpacity: clamp(num(x.dimOpacity, 0.55), 0, 0.85),
+        borderColor: hex(x.borderColor, "#35a7ff"),
+        borderWidth: clamp(num(x.borderWidth, 2), 0, 16),
+        borderRadius: clamp(num(x.borderRadius, 6), 0, 32),
+        borderStyle: x.borderStyle === "dashed" ? ("dashed" as const) : ("solid" as const),
+        freezeFrame: bool(x.freezeFrame, false),
+      };
+    });
 
   return {
     version: 1,
@@ -303,6 +372,7 @@ export function normalizeProject(raw: unknown): ProjectFile {
       hold: clamp(num(e.hold, 1.8), 0, 10),
       anticipate: bool(e.anticipate, true),
       zoomLead: clamp(num(e.zoomLead, 0.7), 0.3, 1.5),
+      mouseZoomEnabled: bool(e.mouseZoomEnabled, true),
       smoothing: clamp(num(e.smoothing, 0.55), 0, 1),
       highlight: clamp(num(e.highlight, 64), 0, 200),
       cursorStyle: str(e.cursorStyle, "classic"),
@@ -341,6 +411,7 @@ export function normalizeProject(raw: unknown): ProjectFile {
       globalSpeed: clampSpeed(num(e.globalSpeed, 1)),
       speedSegments,
       blurRegions,
+      highlightRegions,
       keystrokesEnabled: bool(e.keystrokesEnabled, true),
       keystrokeSize: clamp(num(e.keystrokeSize, 30), 16, 64),
       textOverlays,

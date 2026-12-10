@@ -763,6 +763,8 @@ body,
 .add-card-icon.media-ic { background: rgba(99, 102, 241, 0.18); color: #818cf8; }
 .add-card-icon.blur-ic { background: rgba(244, 63, 94, 0.15); color: #f43f5e; }
 .add-card-icon.zoom-ic { background: rgba(245, 158, 11, 0.16); color: #f59e0b; }
+.add-card-icon.highlight-ic { background: rgba(245, 158, 11, 0.16); color: #f59e0b; }
+.ctrl-disabled { opacity: 0.45; pointer-events: none; }
 
 .add-card-body {
   flex: 1;
@@ -1763,6 +1765,28 @@ body,
   border-color: #a5b4fc;
 }
 
+.tl-highlight-block {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  min-width: 14px;
+  border-radius: 5px;
+  border: 1.5px solid rgba(245, 158, 11, 0.8);
+  background: rgba(245, 158, 11, 0.22);
+  color: var(--tl-text-fg);
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0 5px;
+}
+
+.tl-highlight-block.active {
+  background: rgba(245, 158, 11, 0.48);
+}
+
 /* Status bar */
 .status-bar {
   height: 26px;
@@ -2713,6 +2737,46 @@ body,
 
 .blur-region.selected {
   outline: 1.5px dashed rgba(248, 113, 113, 0.95);
+}
+
+.highlight-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  pointer-events: none;
+}
+
+.highlight-strip {
+  position: absolute;
+  pointer-events: none;
+}
+
+.highlight-region {
+  position: absolute;
+  z-index: 6;
+  cursor: move;
+  pointer-events: auto;
+  box-sizing: border-box;
+}
+
+.highlight-region.selected {
+  outline: 1.5px dashed rgba(255, 255, 255, 0.85);
+  outline-offset: 3px;
+}
+
+.highlight-draw-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 50;
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.highlight-draft {
+  position: absolute;
+  border: 2px dashed #f59e0b;
+  background: rgba(245, 158, 11, 0.14);
+  pointer-events: none;
 }
 
 .keycap-overlay {

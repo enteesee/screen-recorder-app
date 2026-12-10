@@ -262,6 +262,69 @@ pub struct BlurRegion {
     pub mode: String,
 }
 
+/// Vùng nổi bật: vùng chọn (screen space) giữ nét + viền màu; nền NGOÀI vùng
+/// bị làm mờ (tùy chọn) và/hoặc phủ màu tối để vùng chọn hiện rõ hơn.
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HighlightRegion {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub start: f64,
+    #[serde(default)]
+    pub end: f64,
+    #[serde(default)]
+    pub x: f64,
+    #[serde(default)]
+    pub y: f64,
+    #[serde(default)]
+    pub w: f64,
+    #[serde(default)]
+    pub h: f64,
+    /// Làm mờ nền ngoài vùng — tuỳ chọn bổ sung, mặc định TẮT.
+    #[serde(default)]
+    pub blur_enabled: bool,
+    /// Cường độ mờ nền 1..40 (thang canvas 1280, như vùng mờ).
+    #[serde(default)]
+    pub blur_strength: f64,
+    /// Phủ tối/màu nền ngoài vùng — mặc định BẬT (thiếu -> true).
+    #[serde(default = "default_true")]
+    pub dim_enabled: bool,
+    /// Màu phủ nền ngoài vùng #rrggbb.
+    #[serde(default)]
+    pub dim_color: String,
+    /// Độ đậm màu phủ nền 0..0.85.
+    #[serde(default)]
+    pub dim_opacity: f64,
+    /// Màu viền #rrggbb.
+    #[serde(default)]
+    pub border_color: String,
+    /// Độ dày viền px ở thang canvas 1280 (0 = không viền).
+    #[serde(default)]
+    pub border_width: f64,
+    /// Bo góc vùng px ở thang canvas 1280 (mặc định frontend 6).
+    #[serde(default)]
+    pub border_radius: f64,
+    /// "solid" | "dashed"
+    #[serde(default)]
+    pub border_style: String,
+    /// Đóng băng hình nguồn tại start khi vùng hiện (mặc định false = chạy tiếp).
+    #[serde(default)]
+    pub freeze_frame: bool,
+}
+
+/// Thời điểm "cảnh" để lấy frame nguồn + camera + con trỏ: nếu đang trong một
+/// vùng nổi bật bật đóng băng hình thì giữ nguyên tại start của vùng đó;
+/// ngược lại là chính t. Chữ/media/viền vẫn đánh giá theo t thật.
+pub fn freeze_scene_time(regions: &[HighlightRegion], t: f64) -> f64 {
+    for r in regions {
+        if r.freeze_frame && r.end > r.start && t >= r.start && t < r.end {
+            return r.start;
+        }
+    }
+    t
+}
+
 /// Chuẩn hóa đoạn cắt: kẹp vào [trim_start, trim_end], gộp chồng lấn, bỏ đoạn ngắn.
 pub fn normalize_cuts(cuts: &[CutRange], trim_start: f64, trim_end: f64) -> Vec<(f64, f64)> {
     let mut v: Vec<(f64, f64)> = cuts
@@ -583,6 +646,10 @@ pub struct ExportOptions {
     /// Đoạn tốc độ riêng, ghi đè toàn cục trong khoảng của nó.
     pub speed_segments: Vec<SpeedSegment>,
     pub blur_regions: Vec<BlurRegion>,
+    /// Vùng nổi bật (nền ngoài vùng mờ/tối + viền màu).
+    pub highlight_regions: Vec<HighlightRegion>,
+    /// Zoom theo chuột/click: false = không sinh cụm zoom, quay màn bình thường.
+    pub mouse_zoom_enabled: bool,
     /// Hiện tổ hợp phím tắt (keycap) từ sự kiện kind="key".
     pub keystrokes_enabled: bool,
     pub keystroke_size: f64,
@@ -630,6 +697,8 @@ impl Default for ExportOptions {
             global_speed: 1.0,
             speed_segments: Vec::new(),
             blur_regions: Vec::new(),
+            highlight_regions: Vec::new(),
+            mouse_zoom_enabled: true,
             keystrokes_enabled: true,
             keystroke_size: 30.0,
             resolution: "source".into(),
@@ -645,8 +714,8 @@ impl Default for ExportOptions {
     }
 }
 
-/// Parse màu #rrggbb -> (r,g,b); sai định dạng thì về vàng mặc định.
-pub fn parse_hex_color(s: &str) -> (f64, f64, f64) {
+/// Parse màu #rrggbb -> (r,g,b); sai định dạng thì về màu dự phòng cho trước.
+pub fn parse_hex_color_or(s: &str, fallback: (f64, f64, f64)) -> (f64, f64, f64) {
     let h = s.trim().trim_start_matches('#');
     if h.len() == 6 {
         if let Ok(v) = u32::from_str_radix(h, 16) {
@@ -657,7 +726,12 @@ pub fn parse_hex_color(s: &str) -> (f64, f64, f64) {
             );
         }
     }
-    (250.0, 204.0, 21.0)
+    fallback
+}
+
+/// Parse màu #rrggbb -> (r,g,b); sai định dạng thì về vàng mặc định.
+pub fn parse_hex_color(s: &str) -> (f64, f64, f64) {
+    parse_hex_color_or(s, (250.0, 204.0, 21.0))
 }
 
 /// Chuột có đang trong cửa sổ hiện quanh một cú click không (chế độ "chỉ hiện khi click").
@@ -978,6 +1052,20 @@ pub fn build_clusters(events: &[CursorEvent], cfg: &CameraConfig) -> Vec<ZoomClu
     }
 
     clusters
+}
+
+/// Cụm zoom theo tick "Zoom theo chuột": tắt -> rỗng (camera đứng yên 1x,
+/// không đoạn zoom nào được sinh hay áp dụng ở preview lẫn bản xuất).
+pub fn zoom_clusters(
+    events: &[CursorEvent],
+    cfg: &CameraConfig,
+    mouse_zoom_enabled: bool,
+) -> Vec<ZoomCluster> {
+    if mouse_zoom_enabled {
+        build_clusters(events, cfg)
+    } else {
+        Vec::new()
+    }
 }
 
 /// Nội suy tâm mục tiêu liên tục C2 theo danh sách `PanStep` đã ổn định của cụm.
@@ -2741,6 +2829,314 @@ fn draw_blur_region(
     }
 }
 
+
+/// Box blur tách trục cửa sổ trượt O(w*h) (không phụ thuộc bán kính) — nền
+/// ngoài vùng nổi bật chiếm gần hết khung nên không dùng bản naive của vùng mờ.
+fn box_blur_rgb(src: &[u8], w: usize, h: usize, r: usize) -> Vec<u8> {
+    if w == 0 || h == 0 || r == 0 {
+        return src.to_vec();
+    }
+    let n = (2 * r + 1) as u32;
+    let mut tmp = vec![0u8; w * h * 3];
+    // Ngang: cửa sổ [x-r, x+r] kẹp biên (lặp pixel mép).
+    for y in 0..h {
+        let row = y * w * 3;
+        let mut sum = [0u32; 3];
+        for dx in -(r as i64)..=(r as i64) {
+            let sx = dx.clamp(0, w as i64 - 1) as usize;
+            for c in 0..3 {
+                sum[c] += src[row + sx * 3 + c] as u32;
+            }
+        }
+        for x in 0..w {
+            let d = row + x * 3;
+            for c in 0..3 {
+                tmp[d + c] = (sum[c] / n) as u8;
+            }
+            let sub = (x as i64 - r as i64).clamp(0, w as i64 - 1) as usize;
+            let add = (x as i64 + 1 + r as i64).clamp(0, w as i64 - 1) as usize;
+            for c in 0..3 {
+                sum[c] = sum[c] - src[row + sub * 3 + c] as u32 + src[row + add * 3 + c] as u32;
+            }
+        }
+    }
+    // Dọc: cùng cửa sổ trượt trên tmp.
+    let mut out = vec![0u8; w * h * 3];
+    for x in 0..w {
+        let mut sum = [0u32; 3];
+        for dy in -(r as i64)..=(r as i64) {
+            let sy = dy.clamp(0, h as i64 - 1) as usize;
+            let i = (sy * w + x) * 3;
+            for c in 0..3 {
+                sum[c] += tmp[i + c] as u32;
+            }
+        }
+        for y in 0..h {
+            let d = (y * w + x) * 3;
+            for c in 0..3 {
+                out[d + c] = (sum[c] / n) as u8;
+            }
+            let sub = (y as i64 - r as i64).clamp(0, h as i64 - 1) as usize;
+            let add = (y as i64 + 1 + r as i64).clamp(0, h as i64 - 1) as usize;
+            for c in 0..3 {
+                sum[c] = sum[c]
+                    - tmp[(sub * w + x) * 3 + c] as u32
+                    + tmp[(add * w + x) * 3 + c] as u32;
+            }
+        }
+    }
+    out
+}
+
+/// Vẽ vùng nổi bật lên frame đã composite: nền NGOÀI vùng (trong khung màn
+/// hình) bị blur (nếu bật) rồi phủ màu tối theo độ đậm; vùng chọn giữ nguyên
+/// nét và được kẻ viền màu/độ dày/kiểu đã chọn. Tọa độ screen space qua camera
+/// như vùng mờ — preview dùng 4 dải backdrop-filter + hộp viền tương đương.
+#[allow(clippy::too_many_arguments)]
+/// Alpha fade của vùng nổi bật tại t: fade-in 180ms ease-out, fade-out
+/// 150ms ease-in, áp đồng bộ cho dim + blur + viền (khớp preview).
+pub fn highlight_fade_alpha(region: &HighlightRegion, t: f64) -> f64 {
+    if t < region.start || t > region.end || region.end <= region.start {
+        return 0.0;
+    }
+    let dur = region.end - region.start;
+    let fade_in = 0.180_f64.min(dur / 2.0);
+    let fade_out = 0.150_f64.min(dur / 2.0);
+    let mut alpha: f64 = 1.0;
+    if fade_in > 0.0 && t < region.start + fade_in {
+        let q = ((t - region.start) / fade_in).clamp(0.0, 1.0);
+        alpha = alpha.min(1.0 - (1.0 - q).powi(3)); // ease-out
+    }
+    if fade_out > 0.0 && t > region.end - fade_out {
+        let q = ((t - (region.end - fade_out)) / fade_out).clamp(0.0, 1.0);
+        alpha = alpha.min(1.0 - q.powi(3)); // ease-in khi biến mất
+    }
+    alpha.clamp(0.0, 1.0)
+}
+
+/// Vẽ TẤT CẢ vùng nổi bật đang hiện trong 1 lần hợp nhất mask: pixel nằm
+/// trong BẤT KỲ vùng nào cũng giữ nét; nền ngoài mọi vùng chỉ bị blur 1 lần
+/// (cường độ mạnh nhất) + dim 1 lần (đậm nhất) — nhiều vùng không cộng dồn
+/// độ tối. Viền từng vùng vẽ riêng sau cùng (bo góc, nét liền/đứt, fade).
+#[allow(clippy::too_many_arguments)]
+fn draw_highlight_regions(
+    out: &mut [u8],
+    canvas_w: usize,
+    canvas_h: usize,
+    pad_x: usize,
+    pad_y: usize,
+    inner_w: usize,
+    inner_h: usize,
+    cam: &CameraState,
+    regions: &[&HighlightRegion],
+    t: f64,
+) {
+    if inner_w == 0 || inner_h == 0 || canvas_w == 0 || canvas_h == 0 || regions.is_empty() {
+        return;
+    }
+    let ix0 = pad_x as i64;
+    let iy0 = pad_y as i64;
+    let ix1 = (pad_x + inner_w) as i64;
+    let iy1 = (pad_y + inner_h) as i64;
+    let scale_px = canvas_w as f64 / 1280.0;
+
+    // Hình chữ nhật từng vùng trong toạ độ canvas (kẹp trong khung màn hình,
+    // không tự đổi tỷ lệ vùng của user).
+    struct Rect {
+        x0: i64,
+        y0: i64,
+        x1: i64,
+        y1: i64,
+        radius: f64,
+        alpha: f64,
+        full_screen: bool,
+    }
+    let rects: Vec<Rect> = regions
+        .iter()
+        .map(|region| {
+            let fx0 = 0.5 + (region.x - cam.cx_eff) * cam.scale;
+            let fy0 = 0.5 + (region.y - cam.cy_eff) * cam.scale;
+            let fx1 = 0.5 + (region.x + region.w - cam.cx_eff) * cam.scale;
+            let fy1 = 0.5 + (region.y + region.h - cam.cy_eff) * cam.scale;
+            Rect {
+                x0: ((pad_x as f64 + fx0 * inner_w as f64).floor() as i64).clamp(ix0, ix1),
+                y0: ((pad_y as f64 + fy0 * inner_h as f64).floor() as i64).clamp(iy0, iy1),
+                x1: ((pad_x as f64 + fx1 * inner_w as f64).ceil() as i64).clamp(ix0, ix1),
+                y1: ((pad_y as f64 + fy1 * inner_h as f64).ceil() as i64).clamp(iy0, iy1),
+                radius: region.border_radius.clamp(0.0, 32.0) * scale_px,
+                alpha: highlight_fade_alpha(region, t),
+                full_screen: region.x <= 0.001
+                    && region.y <= 0.001
+                    && region.w >= 0.999
+                    && region.h >= 0.999,
+            }
+        })
+        .collect();
+    let inside_any = |px: i64, py: i64| -> bool {
+        rects.iter().any(|r| {
+            if px < r.x0 || px >= r.x1 || py < r.y0 || py >= r.y1 {
+                return false;
+            }
+            let hw = (r.x1 - r.x0) as f64 / 2.0;
+            let hh = (r.y1 - r.y0) as f64 / 2.0;
+            let rad = r.radius.min(hw).min(hh);
+            if rad <= 0.5 {
+                return true;
+            }
+            let cx = (r.x0 + r.x1) as f64 / 2.0;
+            let cy = (r.y0 + r.y1) as f64 / 2.0;
+            let qx = ((px as f64 + 0.5 - cx).abs() - (hw - rad)).max(0.0);
+            let qy = ((py as f64 + 0.5 - cy).abs() - (hh - rad)).max(0.0);
+            (qx * qx + qy * qy).sqrt() <= rad
+        })
+    };
+
+    // Dim/blur mạnh nhất trong các vùng (vùng toàn màn hình không đóng góp
+    // dim/blur vì vô tác dụng). Blur chỉ tính 1 lần cho cả frame.
+    let mut dim_best: Option<(f64, (f64, f64, f64))> = None;
+    let mut blur_strength = 0.0f64;
+    for (region, rect) in regions.iter().zip(rects.iter()) {
+        if rect.full_screen || rect.alpha <= 0.001 {
+            continue;
+        }
+        if region.dim_enabled {
+            let eff = region.dim_opacity.clamp(0.0, 0.85) * rect.alpha;
+            if eff > 0.001 && dim_best.map_or(true, |(best, _)| eff > best) {
+                dim_best = Some((eff, parse_hex_color_or(&region.dim_color, (0.0, 0.0, 0.0))));
+            }
+        }
+        if region.blur_enabled {
+            blur_strength = blur_strength.max(region.blur_strength.clamp(1.0, 40.0) * rect.alpha);
+        }
+    }
+    let blurred: Option<Vec<u8>> = if blur_strength > 0.5 {
+        let r = ((blur_strength * scale_px.max(0.35)).round() as usize).clamp(1, 64);
+        let mut src = vec![0u8; inner_w * inner_h * 3];
+        for y in 0..inner_h {
+            let srow = ((pad_y + y) * canvas_w + pad_x) * 3;
+            src[y * inner_w * 3..(y + 1) * inner_w * 3]
+                .copy_from_slice(&out[srow..srow + inner_w * 3]);
+        }
+        Some(box_blur_rgb(&src, inner_w, inner_h, r))
+    } else {
+        None
+    };
+    if blurred.is_some() || dim_best.is_some() {
+        for y in 0..inner_h {
+            let py = iy0 + y as i64;
+            for x in 0..inner_w {
+                let px = ix0 + x as i64;
+                if inside_any(px, py) {
+                    continue;
+                }
+                let d = (py as usize * canvas_w + px as usize) * 3;
+                if let Some(blurred) = &blurred {
+                    let src_i = (y * inner_w + x) * 3;
+                    out[d..d + 3].copy_from_slice(&blurred[src_i..src_i + 3]);
+                }
+                if let Some((opacity, (dr, dg, db))) = dim_best {
+                    let dim = [dr, dg, db];
+                    for c in 0..3 {
+                        out[d + c] = (out[d + c] as f64 * (1.0 - opacity) + dim[c] * opacity)
+                            .round() as u8;
+                    }
+                }
+            }
+        }
+    }
+
+    // Viền từng vùng: đi dọc chu vi hình chữ nhật bo góc, đóng dấu đĩa bán
+    // kính t/2 (nét đứt theo độ dài cung). Viền nằm trong mép vùng.
+    for (region, rect) in regions.iter().zip(rects.iter()) {
+        if region.border_width <= 0.01 || rect.x1 <= rect.x0 || rect.y1 <= rect.y0 {
+            continue;
+        }
+        if rect.alpha <= 0.001 {
+            continue;
+        }
+        let t_px = (region.border_width.clamp(0.0, 16.0) * scale_px)
+            .round()
+            .clamp(1.0, ((rect.x1 - rect.x0).min(rect.y1 - rect.y0) as f64 / 2.0).max(1.0));
+        let (br, bgc, bb) = parse_hex_color_or(&region.border_color, (53.0, 167.0, 255.0));
+        let border = [br, bgc, bb];
+        let dashed = region.border_style == "dashed";
+        let dash = (t_px * 3.0).max(6.0);
+        let period = dash * 2.0;
+        let half = t_px / 2.0;
+        let (x0, y0, x1, y1) = (
+            rect.x0 as f64,
+            rect.y0 as f64,
+            rect.x1 as f64,
+            rect.y1 as f64,
+        );
+        let rad = rect
+            .radius
+            .min((x1 - x0) / 2.0)
+            .min((y1 - y0) / 2.0)
+            .max(0.0);
+        let rc = (rad - half).max(0.0); // bán kính đường tâm viền
+        // Các đoạn chu vi: (điểm đầu, điểm cuối) thẳng + cung góc.
+        // Sinh điểm mẫu mỗi ~0.5px kèm độ dài cung tích lũy.
+        let mut pts: Vec<(f64, f64, f64)> = Vec::new();
+        let mut arc = 0.0f64;
+        let push_seg = |pts: &mut Vec<(f64, f64, f64)>, arc: &mut f64, ax: f64, ay: f64, bx: f64, by: f64| {
+            let len = ((bx - ax).powi(2) + (by - ay).powi(2)).sqrt();
+            let steps = (len / 0.5).ceil().max(1.0) as usize;
+            for i in 0..steps {
+                let f = i as f64 / steps as f64;
+                pts.push((ax + (bx - ax) * f, ay + (by - ay) * f, *arc + len * f));
+            }
+            *arc += len;
+        };
+        let push_arc = |pts: &mut Vec<(f64, f64, f64)>, arc: &mut f64, cx: f64, cy: f64, a0: f64, a1: f64| {
+            if rc <= 0.01 {
+                return;
+            }
+            let len = rc * (a1 - a0).abs();
+            let steps = (len / 0.5).ceil().max(1.0) as usize;
+            for i in 0..steps {
+                let f = i as f64 / steps as f64;
+                let a = a0 + (a1 - a0) * f;
+                pts.push((cx + rc * a.cos(), cy + rc * a.sin(), *arc + len * f));
+            }
+            *arc += len;
+        };
+        let (l, tp, rgt, bt) = (x0 + half, y0 + half, x1 - half, y1 - half);
+        push_seg(&mut pts, &mut arc, l + rc, tp, rgt - rc, tp);
+        push_arc(&mut pts, &mut arc, rgt - rc, tp + rc, -std::f64::consts::FRAC_PI_2, 0.0);
+        push_seg(&mut pts, &mut arc, rgt, tp + rc, rgt, bt - rc);
+        push_arc(&mut pts, &mut arc, rgt - rc, bt - rc, 0.0, std::f64::consts::FRAC_PI_2);
+        push_seg(&mut pts, &mut arc, rgt - rc, bt, l + rc, bt);
+        push_arc(&mut pts, &mut arc, l + rc, bt - rc, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
+        push_seg(&mut pts, &mut arc, l, bt - rc, l, tp + rc);
+        push_arc(&mut pts, &mut arc, l + rc, tp + rc, std::f64::consts::PI, 3.0 * std::f64::consts::FRAC_PI_2);
+        let stamp_r = half.ceil() as i64;
+        for (cx, cy, dist) in pts {
+            if dashed && dist.rem_euclid(period) >= dash {
+                continue;
+            }
+            for dy in -stamp_r..=stamp_r {
+                for dx in -stamp_r..=stamp_r {
+                    if (dx * dx + dy * dy) as f64 > half * half + 0.01 {
+                        continue;
+                    }
+                    let px = cx.round() as i64 + dx;
+                    let py = cy.round() as i64 + dy;
+                    if px < ix0 || px >= ix1 || py < iy0 || py >= iy1 {
+                        continue;
+                    }
+                    let d = (py as usize * canvas_w + px as usize) * 3;
+                    for c in 0..3 {
+                        out[d + c] = (out[d + c] as f64 * (1.0 - rect.alpha)
+                            + border[c] * rect.alpha)
+                            .round() as u8;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Dựng các "chữ" keycap từ sự kiện phím tắt: hiện 1.4s, gộp lần lặp cùng
 /// tổ hợp trong cửa sổ. Tái dùng pipeline pill chữ nên preview/export khớp.
 fn keystroke_overlays(events: &[CursorEvent], size: f64) -> Vec<TextOverlay> {
@@ -2907,7 +3303,7 @@ pub fn run_export(
         .filter(|e| e.kind == "click")
         .collect();
     let cam_cfg = opts.camera.sanitized();
-    let clusters = build_clusters(&active_events, &cam_cfg);
+    let clusters = zoom_clusters(&active_events, &cam_cfg, opts.mouse_zoom_enabled);
     let smoothing = opts.smoothing.clamp(0.0, 1.0);
     // Mốc hoạt động chuột cho ẩn-khi-đứng-yên (rỗng khi tắt option).
     let cursor_activity = if opts.cursor_hide_idle {
@@ -3389,7 +3785,10 @@ pub fn run_export(
             Some(v) => v,
             None => break,
         };
-        let desired_idx = ((t - trim_start) * export_fps as f64).floor().max(0.0) as u64;
+        // Đóng băng hình (vùng nổi bật bật freezeFrame): frame nguồn + camera +
+        // con trỏ giữ tại start của vùng; chữ/media/viền vẫn theo t thật.
+        let scene_t = freeze_scene_time(&opts.highlight_regions, t);
+        let desired_idx = ((scene_t - trim_start) * export_fps as f64).floor().max(0.0) as u64;
         while !decoder_eof
             && (src_holder.is_none() || (src_holder_idx as u64) < desired_idx)
         {
@@ -3464,7 +3863,7 @@ pub fn run_export(
             }
         };
 
-        let cam = camera_at(&clusters, t, &cam_cfg);
+        let cam = camera_at(&clusters, scene_t, &cam_cfg);
 
         // 1. Sub-pixel bilinear zoom/pan + nền gradient + bóng đổ + mặt nạ bo góc.
         render_screen_parallel(
@@ -3483,7 +3882,20 @@ pub fn run_export(
             n_threads,
         );
 
-        // 1b. Vùng mờ dữ liệu nhạy cảm (screen space, bám camera).
+        // 1a. Vùng nổi bật: hợp nhất mask mọi vùng đang hiện (dim/blur nền
+        // ngoài vùng 1 lần, không cộng dồn) + viền từng vùng (screen space).
+        let active_highlight: Vec<&HighlightRegion> = opts
+            .highlight_regions
+            .iter()
+            .filter(|r| r.end > r.start && t >= r.start && t <= r.end)
+            .collect();
+        draw_highlight_regions(
+            &mut out_buf, canvas_w, canvas_h, pad_x, pad_y, inner_w, inner_h,
+            &cam, &active_highlight, t,
+        );
+
+        // 1b. Vùng mờ dữ liệu nhạy cảm (screen space, bám camera) — vẽ sau
+        // vùng nổi bật để che dữ liệu nhạy cảm thắng hiệu ứng làm rõ.
         for region in &opts.blur_regions {
             if region.end > region.start && t >= region.start && t <= region.end {
                 draw_blur_region(
@@ -3496,7 +3908,7 @@ pub fn run_export(
         // 2. Vòng tròn ripple cho tất cả cú click đang kích hoạt (dt >= 0).
         if opts.highlight > 0 {
             for &c in &clicks {
-                let dt = t - (c.t as f64 / 1000.0);
+                let dt = scene_t - (c.t as f64 / 1000.0);
                 if !(0.0..=RIPPLE_DURATION).contains(&dt) {
                     continue;
                 }
@@ -3555,13 +3967,13 @@ pub fn run_export(
         // 4. Con trỏ sub-pixel + nhún nhẹ khi click (ẩn ngoài cửa sổ click nếu
         //    chọn; fade/ẩn khi đứng yên quá 1.2s nếu bật cursorHideIdle).
         if let Some(ref sprite) = cursor_sprite {
-            let cursor_alpha = cursor_idle_alpha(&cursor_activity, t, opts.cursor_hide_idle);
-            if cursor_alpha > 0.004 && cursor_visible_at(&clicks, t, &opts.cursor_visibility) {
-            let (cx_raw, cy_raw) = cursor_at(&moves, &clicks, t, smoothing);
+            let cursor_alpha = cursor_idle_alpha(&cursor_activity, scene_t, opts.cursor_hide_idle);
+            if cursor_alpha > 0.004 && cursor_visible_at(&clicks, scene_t, &opts.cursor_visibility) {
+            let (cx_raw, cy_raw) = cursor_at(&moves, &clicks, scene_t, smoothing);
             let fx = 0.5 + (cx_raw - cam.cx_eff) * cam.scale;
             let fy = 0.5 + (cy_raw - cam.cy_eff) * cam.scale;
             if (-0.06..=1.06).contains(&fx) && (-0.06..=1.06).contains(&fy) {
-                let ps = press_scale_at(&clicks, t);
+                let ps = press_scale_at(&clicks, scene_t);
                 let tip_x = pad_x as f64 + fx * inner_w as f64;
                 let tip_y = pad_y as f64 + fy * inner_h as f64;
                 draw_cursor_subpixel(
@@ -3829,6 +4241,147 @@ mod ripple_blur_key_tests {
         assert_eq!(overlays.len(), 2);
         assert_eq!(overlays[0].text, "Ctrl+S");
         assert!((overlays[0].end - 3.2).abs() < 1e-9);
+    }
+
+    fn hl_region() -> HighlightRegion {
+        HighlightRegion {
+            id: 1, start: 2.0, end: 5.0,
+            x: 0.25, y: 0.25, w: 0.5, h: 0.5,
+            blur_enabled: true, blur_strength: 8.0,
+            dim_enabled: true, dim_color: "#000000".into(), dim_opacity: 0.5,
+            border_color: "#ff0000".into(), border_width: 4.0, border_radius: 6.0,
+            border_style: "solid".into(), freeze_frame: false,
+        }
+    }
+
+    #[test]
+    fn highlight_keeps_inside_sharp_dims_and_borders_outside() {
+        // Canvas 128x128, vùng chọn giữa 64x64. Trong vùng: trắng nguyên vẹn
+        // (trừ viền đỏ ở mép); ngoài vùng: phủ đen 50% -> xám ~128.
+        let (w, h) = (128usize, 128usize);
+        let mut out = vec![255u8; w * h * 3];
+        let cam = CameraState {
+            k: 0.0, scale: 1.0, cx_eff: 0.5, cy_eff: 0.5,
+            left: 0.0, top: 0.0, view_w: 1.0,
+        };
+        draw_highlight_regions(&mut out, w, h, 0, 0, w, h, &cam, &[&hl_region()], 3.5);
+        let px = |x: usize, y: usize| {
+            let i = (y * w + x) * 3;
+            [out[i], out[i + 1], out[i + 2]]
+        };
+        assert_eq!(px(64, 64), [255, 255, 255], "tâm vùng chọn phải giữ nét");
+        let corner = px(4, 4);
+        assert!(
+            corner.iter().all(|&v| (110..=145).contains(&v)),
+            "ngoài vùng phải tối đi ~50%, got {corner:?}"
+        );
+        // Viền dày 4px ở thang 1280 -> 4*128/1280 = 0.4 -> tối thiểu 1px tại mép vùng (32,64).
+        assert_eq!(px(33, 64), [255, 0, 0], "mép vùng phải là viền đỏ");
+    }
+
+    #[test]
+    fn highlight_no_blur_no_dim_only_border() {
+        // Tắt blur + độ đậm 0: nền ngoài vùng nguyên vẹn, chỉ còn viền.
+        let (w, h) = (128usize, 128usize);
+        let mut out = vec![200u8; w * h * 3];
+        let cam = CameraState {
+            k: 0.0, scale: 1.0, cx_eff: 0.5, cy_eff: 0.5,
+            left: 0.0, top: 0.0, view_w: 1.0,
+        };
+        let mut region = hl_region();
+        region.blur_enabled = false;
+        region.dim_enabled = false;
+        region.dim_opacity = 0.0;
+        region.border_style = "dashed".into();
+        draw_highlight_regions(&mut out, w, h, 0, 0, w, h, &cam, &[&region], 3.5);
+        let px = |x: usize, y: usize| out[(y * w + x) * 3];
+        assert_eq!(px(4, 4), 200, "ngoài vùng không được đổi khi tắt blur + dim");
+        assert_eq!(px(64, 64), 200);
+        // Nét đứt: đầu cạnh trên có viền, đoạn hở sau dash thì không.
+        assert_eq!(out[(33 * w + 33) * 3], 255, "đầu nét đứt phải có viền đỏ (R=255)");
+        assert_eq!(px(32 + 8, 33), 200, "khe nét đứt phải trống");
+    }
+
+    #[test]
+    fn highlight_blur_softens_outside_checkerboard() {
+        // Bàn cờ ngoài vùng + blur mạnh, không dim: ngoài vùng thành xám đều,
+        // trong vùng vẫn giữ bàn cờ tương phản cao.
+        let (w, h) = (128usize, 128usize);
+        let mut out = vec![0u8; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let v = if (x + y) % 2 == 0 { 255 } else { 0 };
+                let i = (y * w + x) * 3;
+                out[i] = v;
+                out[i + 1] = v;
+                out[i + 2] = v;
+            }
+        }
+        let cam = CameraState {
+            k: 0.0, scale: 1.0, cx_eff: 0.5, cy_eff: 0.5,
+            left: 0.0, top: 0.0, view_w: 1.0,
+        };
+        let mut region = hl_region();
+        region.blur_strength = 40.0;
+        region.dim_enabled = false;
+        region.dim_opacity = 0.0;
+        region.border_width = 0.0;
+        draw_highlight_regions(&mut out, w, h, 0, 0, w, h, &cam, &[&region], 3.5);
+        let outside = out[(8 * w + 8) * 3];
+        assert!((90..=165).contains(&outside), "nền ngoài phải mờ thành xám, got {outside}");
+        let inside_a = out[(64 * w + 64) * 3];
+        let inside_b = out[(64 * w + 65) * 3];
+        assert!(
+            (inside_a as i32 - inside_b as i32).abs() > 200,
+            "trong vùng phải giữ tương phản gốc {inside_a}/{inside_b}"
+        );
+    }
+
+
+    #[test]
+    fn highlight_two_regions_dim_not_cumulative_and_fade() {
+        // 2 vùng cùng dim 55%: nền ngoài cả hai chỉ tối 55% (hợp nhất mask),
+        // không cộng dồn thành ~80%.
+        let (w, h) = (128usize, 128usize);
+        let mut out = vec![255u8; w * h * 3];
+        let cam = CameraState {
+            k: 0.0, scale: 1.0, cx_eff: 0.5, cy_eff: 0.5,
+            left: 0.0, top: 0.0, view_w: 1.0,
+        };
+        let mut a = hl_region();
+        a.blur_enabled = false;
+        a.dim_opacity = 0.55;
+        a.border_width = 0.0;
+        let mut b = a.clone();
+        b.id = 2;
+        b.x = 0.55;
+        draw_highlight_regions(&mut out, w, h, 0, 0, w, h, &cam, &[&a, &b], 3.5);
+        let corner = out[(4 * w + 4) * 3];
+        assert!((105..=125).contains(&corner), "dim 55% một lần -> ~115, got {corner}");
+        // Fade: đầu vùng alpha nhỏ, giữa vùng = 1, cuối vùng nhỏ dần.
+        assert!(highlight_fade_alpha(&a, 2.0) < 0.05);
+        assert_eq!(highlight_fade_alpha(&a, 3.5), 1.0);
+        assert!(highlight_fade_alpha(&a, 4.99) < 0.2);
+        assert_eq!(highlight_fade_alpha(&a, 5.5), 0.0);
+    }
+
+    #[test]
+    fn freeze_scene_time_and_mouse_zoom_gate() {
+        let mut region = hl_region();
+        // Mặc định chạy tiếp: scene time = t thật.
+        assert_eq!(freeze_scene_time(&[region.clone()], 3.5), 3.5);
+        region.freeze_frame = true;
+        assert_eq!(freeze_scene_time(&[region.clone()], 3.5), 2.0, "đóng băng tại start");
+        assert_eq!(freeze_scene_time(&[region.clone()], 5.0), 5.0, "hết vùng thì chạy tiếp");
+        assert_eq!(freeze_scene_time(&[region], 1.0), 1.0);
+
+        // Tick zoom chuột tắt -> không cụm zoom nào; bật -> như cũ.
+        let events = vec![CursorEvent {
+            t: 2000, x: 0.5, y: 0.5, kind: "click".into(), key: None,
+        }];
+        let cfg = CameraConfig::default();
+        assert!(zoom_clusters(&events, &cfg, false).is_empty());
+        assert_eq!(zoom_clusters(&events, &cfg, true).len(), 1);
     }
 }
 
