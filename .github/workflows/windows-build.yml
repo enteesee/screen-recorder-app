@@ -179,7 +179,7 @@ jobs:
             Write-Host "Creating GitHub Release $tag..."
             gh release create $tag @assets `
               --repo "$env:GITHUB_REPOSITORY" `
-              --title "Quay Màn Hình Thông Minh $tag" `
+              --title "Smart Screen Recorder $tag" `
               --notes-file $notesFile `
               --target "$env:GITHUB_SHA"
             if ($LASTEXITCODE -ne 0) {
